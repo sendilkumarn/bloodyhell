@@ -24,10 +24,9 @@ afterthought. If you want a terminal to actually use day to day, use Ghostty.
 
 `ichor` is an independent implementation written from scratch in Blood. It shares
 **no source code, assets, configuration format or branding** with Ghostty — only
-the ambition. The two necessarily agree on the public terminal standards
-(ECMA-48 / DEC VT / xterm sequences, the Kitty keyboard and graphics protocols,
-OSC 8 / 52 / 133, Sixel), because those are open specifications that every
-terminal implements.
+the ambition. The two necessarily agree on the public terminal standards (ECMA-48 / DEC VT /
+xterm sequences, the Kitty keyboard protocol, OSC 8 / 52 / 133), because those
+are open specifications that every terminal implements.
 
 Ghostty is MIT licensed; none of it is vendored, copied or translated here.
 
@@ -286,3 +285,21 @@ It is provided as is, without warranty of any kind, express or implied. You are
 responsible for whatever happens in a shell you open with it.
 
 If you want a terminal to depend on, use [Ghostty](https://github.com/ghostty-org/ghostty).
+
+## What is not implemented
+
+Be aware of the gap between what the `vt` core parses and what `ichor` draws.
+`vt` understands the Kitty graphics protocol and Sixel, and will decode and
+store those images — but **`ichor` does not render them**. Nothing paints an
+image to the window yet, so a program that emits inline graphics gets a correct
+parse and a blank space.
+
+Also missing or unverified:
+
+- **Splits.** Veins are tabs only; there is no pane splitting.
+- **Ligatures and complex shaping** are untested.
+- **Mouse selection accuracy** is unverified. Pointer hit-testing offsets by the
+  window padding but not the chrome strip; this looks correct because the events
+  are viewport-relative, but nobody has confirmed it by dragging.
+- **Wide CJK and emoji** are handled by `vt` but have not been checked on screen.
+- **Performance** has not been measured under load.
