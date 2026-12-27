@@ -1,0 +1,184 @@
+namespace ichor
+
+/// Resolve the primary marrow file path from environment variables:
+/// 1. `$ICHOR_MARROW`
+/// 2. `$ICHOR_CONFIG`
+/// 3. `$HELLTERM_CONFIG` (legacy fallback)
+/// 4. `$XDG_CONFIG_HOME/ichor/marrow`
+/// 5. `$HOME/.config/ichor/marrow`
+pub fn resolve_marrow_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("ICHOR_MARROW") is .Some(p) {
+        return .Some(move p)
+    }
+    if std.sys.Env.var_non_empty("ICHOR_CONFIG") is .Some(p) {
+        return .Some(move p)
+    }
+    if std.sys.Env.var_non_empty("HELLTERM_CONFIG") is .Some(p) {
+        return .Some(move p)
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return .Some("$xdg/ichor/marrow")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Some("$home/.config/ichor/marrow")
+    }
+    .None
+}
+
+priv fn marrow_candidate_paths() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(primary) = resolve_marrow_path() else {
+        return out
+    }
+    out.push(move primary)
+
+    let has_explicit: bool = std.sys.Env.var_non_empty("ICHOR_MARROW").is_some()
+        || std.sys.Env.var_non_empty("ICHOR_CONFIG").is_some()
+        || std.sys.Env.var_non_empty("HELLTERM_CONFIG").is_some()
+    if has_explicit {
+        return out
+    }
+
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        out.push("$xdg/ichor/config")
+        out.push("$xdg/hellterm/config")
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        out.push("$home/.config/ichor/config")
+        out.push("$home/.config/hellterm/config")
+    }
+    out
+}
+
+/// Load marrow from the resolved path (checking legacy fallback locations when no
+/// explicit env var is set), falling back to defaults when no file exists or
+/// reporting a diagnostic to stderr on parse/I/O errors.
+pub fn load_marrow() -> ichor.marrow.Marrow needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let candidates: Vec<str> = marrow_candidate_paths()
+    for path in candidates {
+        let loaded: Option<ichor.marrow.Marrow> = try {
+            let res: ichor.marrow.ParseResult = ichor.marrow.load_file(path)?
+            for w in res.warnings {
+                let line: u64 = w.line
+                let msg: str = w.message
+                std.sys.Stdio.eprintln("ichor: marrow warning (line $line): $msg")
+            }
+            .Some(move res.marrow)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    .None
+                } else {
+                    std.sys.Stdio.eprintln("ichor: failed to read marrow '$path': $kind")
+                    .Some(ichor.marrow.Marrow.default())
+                }
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("ichor: marrow '$path' is not valid UTF-8; using defaults")
+                .Some(ichor.marrow.Marrow.default())
+            },
+            ichor.marrow.ParseError { line, detail, .. } => {
+                std.sys.Stdio.eprintln("ichor: marrow error in '$path' line $line: $detail; using defaults")
+                .Some(ichor.marrow.Marrow.default())
+            },
+        }
+        if move loaded is .Some(m) {
+            return move m
+        }
+    }
+    ichor.marrow.Marrow.default()
+}
+
+/// Resolve the configured serum name, logging available serums and falling back
+/// to the default `"arterial"` serum when unknown.
+pub fn resolve_serum(m: ichor.marrow.Marrow) -> ichor.serum.Serum needs { std.sys.Stdio } {
+    match ichor.serum.lookup(m.serum) {
+        .Some(s) => s,
+        .None => {
+            let bad: str = m.serum
+            let available: str = std.text.join(ichor.serum.names(), ", ")
+            let def: str = ichor.serum.DEFAULT_SERUM_NAME
+            std.sys.Stdio.eprintln("ichor: unknown serum '$bad' (available: $available); using '$def'")
+            ichor.serum.default_serum()
+        },
+    }
+}
+
+/// Entry point: load marrow, resolve serum, draw the initial terminal vein,
+/// and run the native desktop window.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let m: ichor.marrow.Marrow = load_marrow()
+    let ser: ichor.serum.Serum = resolve_serum(m)
+
+    provide { pty.PtySys, std.os.Libc, ui.WindowHost } {
+        let body_res: Result<ichor.heart.Body, std.sys.IoError> = try {
+            ichor.heart.Body.new(m, ser)?
+        }
+        match move body_res {
+            .Ok(body) => ichor.heart.run(move body),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("ichor: failed to start shell: $e")
+                1u8
+            },
+        }
+    }
+}
+
+test "resolve_marrow_path follows ICHOR_MARROW, ICHOR_CONFIG, HELLTERM_CONFIG, XDG_CONFIG_HOME, and HOME precedence" {
+    provide { std.sys.Env.Test } {
+        assert resolve_marrow_path().is_none()
+
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        assert resolve_marrow_path() == .Some("/Users/tester/.config/ichor/marrow")
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/etc/xdg")
+        assert resolve_marrow_path() == .Some("/etc/xdg/ichor/marrow")
+
+        std.sys.Env.Test.set("HELLTERM_CONFIG", "/legacy/hellterm.conf")
+        assert resolve_marrow_path() == .Some("/legacy/hellterm.conf")
+
+        std.sys.Env.Test.set("ICHOR_CONFIG", "/custom/ichor.conf")
+        assert resolve_marrow_path() == .Some("/custom/ichor.conf")
+
+        std.sys.Env.Test.set("ICHOR_MARROW", "/custom/ichor.marrow")
+        assert resolve_marrow_path() == .Some("/custom/ichor.marrow")
+    }
+}
+
+test "load_marrow and resolve_serum handle present, missing, and invalid marrow files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        // Missing marrow file falls back cleanly to defaults without stderr noise.
+        std.sys.Env.Test.set("ICHOR_MARROW", "/missing.marrow")
+        let def_m: ichor.marrow.Marrow = load_marrow()
+        assert def_m == ichor.marrow.Marrow.default()
+        assert resolve_serum(def_m) == ichor.serum.arterial()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        // Valid marrow file overrides font size, serum, and motion.
+        std.sys.write_text("/valid.marrow", "serum = plasma\nfont_size = 17\nmotion = calm\n")?
+        std.sys.Env.Test.set("ICHOR_MARROW", "/valid.marrow")
+        let loaded: ichor.marrow.Marrow = load_marrow()
+        assert loaded.font_size == 17.0f32
+        assert loaded.motion == .Calm
+        assert resolve_serum(loaded) == ichor.serum.plasma()
+
+        // Unknown serum logs available serums and falls back to arterial.
+        let unknown_m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            serum: "nonexistent-serum",
+            ..ichor.marrow.Marrow.default()
+        }
+        assert resolve_serum(unknown_m) == ichor.serum.arterial()
+        let serum_err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert serum_err.contains("unknown serum 'nonexistent-serum'")
+        assert serum_err.contains("arterial")
+        assert serum_err.contains("venous")
+        assert serum_err.contains("plasma")
+        assert serum_err.contains("oxide")
+
+        // Broken marrow file logs diagnostic to stderr and falls back safely to defaults.
+        std.sys.write_text("/broken.marrow", "font_size = not_a_number\n")?
+        std.sys.Env.Test.set("ICHOR_MARROW", "/broken.marrow")
+        let fallback: ichor.marrow.Marrow = load_marrow()
+        assert fallback == ichor.marrow.Marrow.default()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("marrow error")
+    }
+}

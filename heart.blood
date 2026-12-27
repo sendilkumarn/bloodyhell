@@ -1,0 +1,2094 @@
+namespace ichor.heart
+
+/// Default logical window dimensions in points.
+pub const DEFAULT_WINDOW_WIDTH: f32 = 900.0f32
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 580.0f32
+
+/// Height of the top chrome strip in logical points. Always reserved, never zero:
+/// on macOS the window buttons are drawn over the top-left of the window, so a grid
+/// starting at y=0 loses the left of its first row behind them. The strip clears the
+/// buttons (~28..40pt) with margin, and the vein bar lives inside it.
+pub const VEIN_BAR_HEIGHT: f32 = 44.0f32
+
+/// Horizontal inset past the macOS window buttons for anything drawn in the chrome
+/// strip, so vein titles never collide with them.
+pub const WINDOW_BUTTON_INSET_X: f32 = 78.0f32
+
+/// Layout constants for the vein bar and sliding Clamp underline.
+priv const VEIN_BAR_PAD_X: f32 = 6.0f32
+priv const VEIN_BAR_GAP: f32 = 4.0f32
+priv const VEIN_SLOT_MIN_WIDTH: f32 = 84.0f32
+priv const VEIN_SLOT_MAX_WIDTH: f32 = 180.0f32
+priv const VEIN_UNDERLINE_HEIGHT: f32 = 2.0f32
+
+/// Font size increment/decrement step in points for `Dilate` / `Constrict`.
+pub const FONT_SIZE_STEP: f32 = 1.0f32
+
+/// Periodic safety poll interval for PTY output and child exit checks.
+pub const PUMP_INTERVAL_MS: i64 = 16i64
+
+/// Frame cadence for active cardiac and reactive motions (~60 Hz).
+pub const MOTION_INTERVAL_MS: i64 = 16i64
+
+/// Number of clot lines moved per discrete wheel notch when mouse tracking is off.
+pub const WHEEL_SCROLL_LINES: i64 = 3i64
+
+/// Fallback window title when the active vein has not set one.
+pub const DEFAULT_TITLE: str = "ichor"
+
+/// Stable UI keys for the root container and terminal viewport container.
+pub const ROOT_KEY: str = "ichor_root"
+pub const TERMINAL_KEY: str = "ichor_terminal"
+
+/// Stable `ui.Id` of the terminal viewport container used for keyboard focus.
+pub fn terminal_view_id() -> ui.Id {
+    ui.key(ROOT_KEY).child(TERMINAL_KEY)
+}
+
+/// Nerve signals dispatched through `ui.app` into `on`.
+@derive(Eq)
+pub enum Signal {
+    /// Pump all veins' PTYs and drain VT symptoms.
+    Pump,
+    /// Advance active motions (systole, bleed, flush, clamp) to the current clock.
+    Tick,
+    /// Window dimensions, backing scale, or focus state changed.
+    WindowChanged(ui.WindowInfo),
+    /// The user requested to close the window.
+    WindowCloseRequested,
+    /// Execute a high-level reflex from `ichor.pulse`.
+    Reflex(ichor.pulse.Reflex),
+    /// Activate vein at `index`.
+    SwitchVein(u64),
+    /// Clamp vein at `index` (clamping the last vein quits).
+    ClampVeinAt(u64),
+    /// Transfuse clipboard text into the active vein (respecting bracketed paste).
+    TransfuseText(str),
+    /// Key press or repeat delivered to the terminal viewport.
+    KeyDown { key: ui.KeyIn, mods: ui.Mods, repeat: bool },
+    /// Key release delivered to the terminal viewport.
+    KeyUp { key: ui.KeyIn, mods: ui.Mods },
+    /// Committed printable/IME UTF-8 text delivered to the terminal viewport.
+    TextInput(str),
+    /// Pointer button pressed on the terminal viewport.
+    PointerDown { button: ui.Button, clicks: u32, x: f32, y: f32, mods: ui.Mods },
+    /// Pointer button released on the terminal viewport.
+    PointerUp { button: ui.Button, x: f32, y: f32, mods: ui.Mods },
+    /// Pointer moved over (or captured by) the terminal viewport.
+    PointerMove { x: f32, y: f32, mods: ui.Mods },
+    /// Mouse wheel / trackpad scroll on the terminal viewport.
+    Wheel { dx: f32, dy: f32, precise: bool, x: f32, y: f32, mods: ui.Mods },
+    /// Pointer capture cancelled.
+    PointerCancel,
+    /// Terminal viewport keyboard focus changed.
+    FocusChanged(bool),
+}
+
+/// Top-level organism state owning all live terminal veins, marrow settings,
+/// active palette, font size, focus, and retained per-vein perfusion caches.
+///
+/// Structurally linear because `veins` owns `ichor.vein.Vein` values:
+/// consume cleanly with `Body.clamp_all(move b)` on shutdown.
+pub struct Body {
+    pub veins: Vec<ichor.vein.Vein>,
+    pub active_vein: u64,
+    pub marrow: ichor.marrow.Marrow,
+    pub palette: vt.Palette,
+    pub font_size: f32,
+    pub focused: bool,
+    pub serum: ichor.serum.Serum,
+    pub bindings: Vec<ichor.pulse.Binding>,
+    pub metrics: ichor.perfuse.CellMetrics,
+    pub window_w: f32,
+    pub window_h: f32,
+    pub scale: f32,
+    pub palpitation_count: u64,
+    pub clipboard: str,
+    pub should_quit: bool,
+    pub needs_redraw: bool,
+    pub vein_caches: Vec<ichor.perfuse.PerfusionCache>,
+    pub vein_titles: Vec<str>,
+    pub vein_cwds: Vec<str>,
+    pub now_ns: u64,
+    priv pointer: ichor.pulse.PointerState,
+    priv host_metrics: Option<ui.FontMetrics>,
+    priv systole_epoch_ns: u64,
+    priv systole_phase_bias_ns: u64,
+    priv last_cursor_alpha: f32,
+    priv flush_start_ns: Option<u64>,
+    priv clamp_from_pos: f32,
+    priv clamp_to_pos: f32,
+    priv clamp_start_ns: Option<u64>,
+    priv selecting: bool,
+    priv selection_anchor: vt.AbsPoint,
+    priv selection_kind: vt.SelectionKind,
+    priv needs_focus: bool,
+    priv metrics_dirty: bool,
+    priv pending_clipboard_write: Option<str>,
+    priv pending_transfuse_request: bool,
+}
+
+/// Construct initial organism state and draw the first terminal vein.
+pub fn Body.new(
+    marrow: ichor.marrow.Marrow,
+    serum: ichor.serum.Serum,
+) -> Body needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let font_size: f32 = marrow.font_size
+    let metrics: ichor.perfuse.CellMetrics = ichor.perfuse.fallback_cell_metrics(font_size)
+    let grid: vt.GridSize = ichor.perfuse.derive_grid_size(
+        DEFAULT_WINDOW_WIDTH,
+        DEFAULT_WINDOW_HEIGHT,
+        marrow.window_padding,
+        metrics,
+    )
+    let first: ichor.vein.Vein = ichor.vein.Vein.spawn(marrow, grid.rows, grid.cols)?
+    let veins: Vec<ichor.vein.Vein> = Vec.with_capacity(1u64)
+    veins.push(move first)
+    Body.from_veins(move veins, marrow, serum)
+}
+
+/// Construct organism state from pre-built veins (useful for headless testing
+/// without spawning any shell process).
+pub fn Body.from_veins(
+    move veins: Vec<ichor.vein.Vein>,
+    marrow: ichor.marrow.Marrow,
+    serum: ichor.serum.Serum,
+) -> Body {
+    let palette: vt.Palette = serum.to_palette()
+    let font_size: f32 = marrow.font_size
+    let metrics: ichor.perfuse.CellMetrics = ichor.perfuse.fallback_cell_metrics(font_size)
+    let vein_caches: Vec<ichor.perfuse.PerfusionCache> = Vec.with_capacity(veins.len())
+    let vein_titles: Vec<str> = Vec.with_capacity(veins.len())
+    let vein_cwds: Vec<str> = Vec.with_capacity(veins.len())
+
+    let bleed_on: bool = marrow.motion.allows_effects()
+    let i: u64 = 0u64
+    while i < veins.len() {
+        let cache: ichor.perfuse.PerfusionCache = ichor.perfuse.PerfusionCache.new()
+        let _ = cache.sync_and_clear(mut veins[i].terminal, palette, 0u64, bleed_on)
+        vein_caches.push(move cache)
+        vein_titles.push(veins[i].terminal.title())
+        vein_cwds.push(veins[i].terminal.cwd())
+        i += 1u64
+    }
+
+    let initial_alpha: f32 = if marrow.motion.allows_systole() && marrow.cursor_blink {
+        ichor.perfuse.systole_alpha(0u64)
+    } else {
+        1.0f32
+    }
+
+    Body {
+        veins: move veins,
+        active_vein: 0u64,
+        marrow: marrow.clone(),
+        palette: move palette,
+        font_size,
+        focused: true,
+        serum: serum.clone(),
+        bindings: ichor.pulse.default_bindings(),
+        metrics,
+        window_w: DEFAULT_WINDOW_WIDTH,
+        window_h: DEFAULT_WINDOW_HEIGHT,
+        scale: 1.0f32,
+        palpitation_count: 0u64,
+        clipboard: "",
+        should_quit: false,
+        needs_redraw: true,
+        vein_caches: move vein_caches,
+        vein_titles: move vein_titles,
+        vein_cwds: move vein_cwds,
+        now_ns: 0u64,
+        pointer: ichor.pulse.PointerState.new(),
+        host_metrics: .None,
+        systole_epoch_ns: 0u64,
+        systole_phase_bias_ns: 0u64,
+        last_cursor_alpha: initial_alpha,
+        flush_start_ns: .None,
+        clamp_from_pos: 0.0f32,
+        clamp_to_pos: 0.0f32,
+        clamp_start_ns: .None,
+        selecting: false,
+        selection_anchor: vt.AbsPoint { abs_row: 0u64, col: 0u64 },
+        selection_kind: .Char,
+        needs_focus: true,
+        metrics_dirty: true,
+        pending_clipboard_write: .None,
+        pending_transfuse_request: false,
+    }
+}
+
+/// Active window title following the active vein's title (falling back to `"ichor"`).
+pub fn Body.window_title(b: Body) -> str {
+    if b.active_vein < b.veins.len() {
+        if b.active_vein < b.vein_titles.len() && !b.vein_titles[b.active_vein].is_empty() {
+            return b.vein_titles[b.active_vein].clone()
+        }
+        let term_title: str = b.veins[b.active_vein].terminal.title()
+        if !term_title.is_empty() {
+            return move term_title
+        }
+    }
+    DEFAULT_TITLE
+}
+
+/// Display label for vein `idx` in the vein bar.
+pub fn Body.vein_title(b: Body, idx: u64) -> str {
+    if idx < b.vein_titles.len() && !b.vein_titles[idx].is_empty() {
+        return b.vein_titles[idx].clone()
+    }
+    if idx < b.veins.len() {
+        let t: str = b.veins[idx].terminal.title()
+        if !t.is_empty() {
+            return move t
+        }
+    }
+    let num: u64 = idx + 1u64
+    "Vein $num"
+}
+
+/// Height currently occupied by the vein bar (0 when 0 or 1 vein is active).
+pub fn Body.vein_bar_height(b: Body) -> f32 {
+    VEIN_BAR_HEIGHT
+}
+
+/// Derived grid size for the current window size, vein bar height, padding, and cell metrics.
+pub fn Body.grid_size(b: Body) -> vt.GridSize {
+    ichor.perfuse.derive_grid_size_with_chrome(
+        b.window_w,
+        b.window_h,
+        b.marrow.window_padding,
+        b.vein_bar_height(),
+        b.metrics,
+    )
+}
+
+/// Font face slots selected for `b.marrow.font_family`.
+pub fn Body.font_faces(b: Body) -> ichor.perfuse.FontFaces {
+    ichor.perfuse.FontFaces.for_family(b.marrow.font_family)
+}
+
+/// True when Systole cursor pulsing is currently active on the focused active vein.
+pub fn Body.systole_active(b: Body) -> bool {
+    if !b.marrow.motion.allows_systole() || !b.focused || !b.marrow.cursor_blink {
+        return false
+    }
+    if b.active_vein >= b.veins.len() {
+        return false
+    }
+    let cur: vt.Cursor = b.veins[b.active_vein].terminal.cursor()
+    cur.visible && cur.blink
+}
+
+/// Current Systole cursor alpha for the active vein at `b.now_ns`.
+/// Always returns `1.0` when focused under `motion = still`.
+pub fn Body.cursor_alpha(b: Body) -> f32 {
+    let pulse_mode: ichor.perfuse.CursorPulseMode = if !b.focused {
+        .Unfocused
+    } else if b.marrow.cursor_blink
+        && (b.active_vein >= b.veins.len() || b.veins[b.active_vein].terminal.cursor().blink)
+    {
+        .FocusedBeating
+    } else {
+        .FocusedSteady
+    }
+    let phase_ns: u64 = ichor.perfuse.elapsed_ns_since(b.now_ns, b.systole_epoch_ns)
+        .wrapping_add(b.systole_phase_bias_ns)
+    ichor.perfuse.cursor_alpha_for_motion(b.marrow.motion, phase_ns, pulse_mode)
+}
+
+/// Current Flush intensity in `[0.0, 1.0]` at `b.now_ns`. Always `0.0` under `calm`/`still`.
+pub fn Body.flush_amount(b: Body) -> f32 {
+    if !b.marrow.motion.allows_effects() {
+        return 0.0f32
+    }
+    match b.flush_start_ns {
+        .Some(t0) => ichor.perfuse.flush_amount(ichor.perfuse.elapsed_ns_since(b.now_ns, t0)),
+        .None => 0.0f32,
+    }
+}
+
+/// Current viewport/root ground color, warmed toward `serum.venous` while Flush is active.
+pub fn Body.ground_color(b: Body) -> ui.Color {
+    let bg: ui.Color = ichor.perfuse.rgb_to_ui(b.palette.get(.Background))
+    if !b.marrow.motion.allows_effects() {
+        return bg
+    }
+    match b.flush_start_ns {
+        .Some(t0) => {
+            ichor.perfuse.flush_ground_color(
+                bg,
+                ichor.perfuse.rgb_to_ui(b.serum.venous),
+                ichor.perfuse.elapsed_ns_since(b.now_ns, t0),
+            )
+        },
+        .None => bg,
+    }
+}
+
+/// Current visual fractional vein index for the Clamp underline at `b.now_ns`.
+/// Always equals `b.active_vein` immediately under `calm`/`still`.
+pub fn Body.clamp_position(b: Body) -> f32 {
+    if !b.marrow.motion.allows_effects() {
+        return b.active_vein.to_f32()
+    }
+    match b.clamp_start_ns {
+        .Some(t0) => {
+            ichor.perfuse.clamp_lerp(
+                b.clamp_from_pos,
+                b.clamp_to_pos,
+                ichor.perfuse.elapsed_ns_since(b.now_ns, t0),
+            )
+        },
+        .None => b.active_vein.to_f32(),
+    }
+}
+
+/// True when the active vein's cache has at least one cell still mid-Bleed.
+pub fn Body.has_active_bleed(b: Body) -> bool {
+    b.marrow.motion.allows_effects()
+        && b.active_vein < b.vein_caches.len()
+        && b.vein_caches[b.active_vein].has_active_bleed()
+}
+
+/// True when any animation (Systole, Bleed, Flush, or Clamp) currently needs frame ticks.
+/// Always `false` when `marrow.motion == .Still`.
+pub fn Body.has_active_motion(b: Body) -> bool {
+    if b.marrow.motion.is_still() {
+        return false
+    }
+    if b.systole_active() {
+        return true
+    }
+    if !b.marrow.motion.allows_effects() {
+        return false
+    }
+    b.flush_start_ns.is_some() || b.clamp_start_ns.is_some() || b.has_active_bleed()
+}
+
+/// Advance monotonic time to `now_ns`, prune expired Bleed/Flush/Clamp animations,
+/// and mark `b.needs_redraw = true` only when visual motion state actually changed.
+/// Returns `true` when a redraw is needed; guaranteed zero-work `false` under `motion = still`.
+pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
+    if now_ns > b.now_ns {
+        b.now_ns = now_ns
+    }
+    if b.marrow.motion.is_still() {
+        return false
+    }
+
+    let changed: bool = false
+
+    if b.marrow.motion.allows_effects() {
+        if b.flush_start_ns is .Some(t0) {
+            changed = true
+            if ichor.perfuse.elapsed_ns_since(b.now_ns, t0) >= ichor.perfuse.FLUSH_DURATION_NS {
+                b.flush_start_ns = .None
+            }
+        }
+        if b.clamp_start_ns is .Some(t0) {
+            changed = true
+            if ichor.perfuse.elapsed_ns_since(b.now_ns, t0) >= ichor.perfuse.CLAMP_DURATION_NS {
+                b.clamp_start_ns = .None
+                b.clamp_from_pos = b.active_vein.to_f32()
+                b.clamp_to_pos = b.active_vein.to_f32()
+            }
+        }
+        if b.active_vein < b.vein_caches.len() {
+            if b.vein_caches[b.active_vein].prune_bleed(b.now_ns) {
+                changed = true
+            }
+        }
+    }
+
+    if b.systole_active() {
+        let next_alpha: f32 = b.cursor_alpha()
+        if next_alpha != b.last_cursor_alpha {
+            b.last_cursor_alpha = next_alpha
+            changed = true
+        }
+    }
+
+    if changed {
+        b.needs_redraw = true
+    }
+    changed
+}
+
+/// Append a pre-created `Vein` and activate it.
+pub fn Body.add_vein(
+    mut b: Body,
+    move v: ichor.vein.Vein,
+) needs { pty.PtySys } {
+    let prev_chrome: f32 = b.vein_bar_height()
+    let prev_pos: f32 = b.clamp_position()
+    let had_multiple: bool = b.veins.len() > 0u64
+    let title: str = v.terminal.title()
+    let cwd: str = v.terminal.cwd()
+    let cache: ichor.perfuse.PerfusionCache = ichor.perfuse.PerfusionCache.new()
+    let _ = cache.sync_and_clear(mut v.terminal, b.palette, b.now_ns, b.marrow.motion.allows_effects())
+
+    b.veins.push(move v)
+    b.vein_caches.push(move cache)
+    b.vein_titles.push(move title)
+    b.vein_cwds.push(move cwd)
+    let next_idx: u64 = b.veins.len() - 1u64
+    b.active_vein = next_idx
+    if b.marrow.motion.allows_effects() && had_multiple && b.veins.len() > 1u64 {
+        b.clamp_from_pos = prev_pos
+        b.clamp_to_pos = next_idx.to_f32()
+        b.clamp_start_ns = .Some(b.now_ns)
+    } else {
+        b.clamp_from_pos = next_idx.to_f32()
+        b.clamp_to_pos = next_idx.to_f32()
+        b.clamp_start_ns = .None
+    }
+    b.selecting = false
+    b.needs_focus = true
+    b.needs_redraw = true
+
+    if b.vein_bar_height() != prev_chrome {
+        resize_all_veins(mut b)
+    }
+}
+
+/// Pump every live vein, drain VT symptoms, clamp any veins that flatlined,
+/// and return `true` when any vein produced bytes or changed visual state.
+pub fn Body.pump_all(
+    mut b: Body,
+    mut cmds: ui.Cmds<Signal>,
+) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let any_bytes: bool = false
+    let any_visual: bool = false
+    let i: u64 = 0u64
+
+    while i < b.veins.len() {
+        let n: u64 = b.veins[i].pump()
+        if n > 0u64 {
+            any_bytes = true
+        }
+
+        let symptoms: Vec<ichor.vein.Symptom> = b.veins[i].drain()
+        let flatlined: bool = false
+        for sym in move symptoms {
+            match move sym {
+                .Titled(title) => {
+                    if i < b.vein_titles.len() {
+                        b.vein_titles[i] = move title
+                    }
+                    any_visual = true
+                },
+                .Cwd(cwd) => {
+                    if i < b.vein_cwds.len() {
+                        b.vein_cwds[i] = move cwd
+                    }
+                },
+                .Palpitation => {
+                    b.palpitation_count += 1u64
+                    if b.marrow.motion.allows_effects() {
+                        b.flush_start_ns = .Some(b.now_ns)
+                        any_visual = true
+                    }
+                },
+                .Transfusion(req) => {
+                    apply_transfusion_symptom(mut b, move req)
+                },
+                .Flatline(_) => {
+                    flatlined = true
+                },
+            }
+        }
+
+        if flatlined {
+            clamp_vein_at(mut b, i, mut cmds)
+            any_visual = true
+            continue
+        }
+
+        if i < b.vein_caches.len() {
+            if b.vein_caches[i].sync_and_clear(
+                mut b.veins[i].terminal,
+                b.palette,
+                b.now_ns,
+                b.marrow.motion.allows_effects(),
+            ) {
+                if i == b.active_vein {
+                    any_visual = true
+                }
+            }
+        }
+
+        i += 1u64
+    }
+
+    if any_bytes || any_visual {
+        b.needs_redraw = true
+    }
+    any_bytes || any_visual
+}
+
+/// Consume `Body` and cleanly clamp every live vein's PTY.
+pub fn Body.clamp_all(move b: Body) needs { pty.PtySys, std.os.Libc } {
+    let Body { veins, .. } = move b
+    veins.drain_with() { move v =>
+        let _ = v.close()
+    }
+}
+
+/// Perfuse the application UI (optional vein bar + active terminal viewport).
+pub fn draw(b: Body, mut v: ui.View<Signal>) {
+    let base_bg_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.palette.get(.Background))
+    let bg_ui: ui.Color = b.ground_color()
+    let fg_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.palette.get(.Foreground))
+    let root_style: ui.StyleId = v.style(ui.Style.plain().with_bg(bg_ui))
+
+    v.col(ROOT_KEY, ui.Box.fill().with_style(root_style)) { mut v =>
+        draw_vein_bar(b, mut v, base_bg_ui, fg_ui)
+
+        v.stack(TERMINAL_KEY, ui.Box.fill().with_style(root_style)) { mut v =>
+            if b.active_vein < b.veins.len() && b.active_vein < b.vein_caches.len() {
+                let faces: ichor.perfuse.FontFaces = b.font_faces()
+                let measured: ichor.perfuse.CellMetrics = ichor.perfuse.measure_cell_metrics(
+                    mut v,
+                    b.font_size,
+                    faces.regular,
+                    b.host_metrics,
+                )
+                // Single source of truth. `b.metrics` also sizes the grid, resizes the
+                // PTY and drives pointer hit-testing, so drawing from any other value
+                // makes every glyph shift the moment host font metrics resolve. The
+                // in-draw measurement is only a fallback for an invalid `b.metrics`.
+                let use_metrics: ichor.perfuse.CellMetrics = if b.metrics.is_valid() {
+                    b.metrics
+                } else if measured.is_valid() {
+                    measured
+                } else {
+                    b.metrics
+                }
+                let bg_override: Option<ui.Color> = if b.flush_amount() > 0.0f32 {
+                    .Some(bg_ui)
+                } else {
+                    .None
+                }
+                let opts: ichor.perfuse.PerfusionOptions = ichor.perfuse.PerfusionOptions {
+                    origin_x: b.marrow.window_padding,
+                    origin_y: b.marrow.window_padding,
+                    metrics: use_metrics,
+                    faces,
+                    focused: b.focused,
+                    blink_on: true,
+                    cursor_alpha: b.cursor_alpha(),
+                    bg_override,
+                    bleed_now_ns: b.now_ns,
+                    bleed_fresh: ichor.perfuse.rgb_to_ui(ichor.serum.FRESH_RGB),
+                    motion: b.marrow.motion,
+                    selection_bg: ichor.perfuse.rgb_to_ui(b.serum.selection_bg),
+                    selection_fg: ichor.perfuse.rgb_to_ui(b.serum.selection_fg),
+                }
+                ichor.perfuse.draw_viewport_cached(
+                    mut v,
+                    b.vein_caches[b.active_vein],
+                    b.veins[b.active_vein].terminal,
+                    b.palette,
+                    opts,
+                )
+            }
+        }
+        v.on_input(|move ev| input_event_to_reply(move ev))
+    }
+}
+
+/// Process one `Signal`, mutating `b` and emitting `ui.Cmds<Signal>`.
+pub fn on(
+    mut b: Body,
+    move sig: Signal,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if b.needs_focus {
+        b.needs_focus = false
+        cmds.focus(terminal_view_id())
+    }
+
+    match move sig {
+        .Pump => {
+            let _ = b.pump_all(mut cmds)
+        },
+        .Tick => {
+            let _ = b.advance_motion(b.now_ns)
+        },
+        .WindowChanged(info) => {
+            let size_changed: bool = info.w > 0.0f32 && info.h > 0.0f32
+                && (info.w != b.window_w || info.h != b.window_h)
+            let scale_changed: bool = info.scale > 0.0f32 && info.scale != b.scale
+            let focus_changed: bool = info.focused != b.focused
+
+            if info.w > 0.0f32 && std.f32.is_finite(info.w) {
+                b.window_w = info.w
+            }
+            if info.h > 0.0f32 && std.f32.is_finite(info.h) {
+                b.window_h = info.h
+            }
+            if info.scale > 0.0f32 && std.f32.is_finite(info.scale) {
+                b.scale = info.scale
+            }
+            if focus_changed {
+                handle_focus_change(mut b, info.focused)
+            }
+            if size_changed || scale_changed {
+                resize_all_veins(mut b)
+                b.needs_redraw = true
+            }
+        },
+        .WindowCloseRequested => {
+            clamp_all_veins_in_place(mut b)
+            b.should_quit = true
+            cmds.quit()
+        },
+        .Reflex(reflex) => {
+            handle_reflex(mut b, reflex, mut cmds)
+        },
+        .SwitchVein(idx) => {
+            if idx < b.veins.len() && idx != b.active_vein {
+                switch_active_vein(mut b, idx, mut cmds)
+            }
+        },
+        .ClampVeinAt(idx) => {
+            if idx < b.veins.len() {
+                clamp_vein_at(mut b, idx, mut cmds)
+            }
+        },
+        .TransfuseText(text) => {
+            transfuse_text_into_active(mut b, text)
+        },
+        .KeyDown { key, mods, repeat } => {
+            dispatch_pulse(
+                mut b,
+                make_input_event(.Key { key, repeat }, 0.0f32, 0.0f32, mods),
+                mut cmds,
+            )
+        },
+        .KeyUp { key, mods } => {
+            dispatch_pulse(
+                mut b,
+                make_input_event(.KeyUp { key }, 0.0f32, 0.0f32, mods),
+                mut cmds,
+            )
+        },
+        .TextInput(text) => {
+            dispatch_pulse(
+                mut b,
+                make_input_event(.Text { text: move text }, 0.0f32, 0.0f32, ui.Mods {}),
+                mut cmds,
+            )
+        },
+        .PointerDown { button, clicks, x, y, mods } => {
+            cmds.focus(terminal_view_id())
+            dispatch_pointer_down(mut b, button, clicks, x, y, mods, mut cmds)
+        },
+        .PointerUp { button, x, y, mods } => {
+            dispatch_pointer_up(mut b, button, x, y, mods, mut cmds)
+        },
+        .PointerMove { x, y, mods } => {
+            dispatch_pointer_move(mut b, x, y, mods, mut cmds)
+        },
+        .Wheel { dx, dy, precise, x, y, mods } => {
+            dispatch_wheel(mut b, dx, dy, precise, x, y, mods, mut cmds)
+        },
+        .PointerCancel => {
+            b.pointer.reset()
+            b.selecting = false
+        },
+        .FocusChanged(focused) => {
+            handle_focus_change(mut b, focused)
+        },
+    }
+}
+
+/// Declare the desktop window (with live active vein title), PTY readiness fds,
+/// and periodic pump/blink timers on `ui.app.Shell`.
+pub fn shell(b: Body, mut sh: ui.app.Shell<ui.app.Main, Signal>) {
+    let ui_theme: ui.tokens.Theme = match b.serum.scheme {
+        .Dark => ui.tokens.Theme.Dark,
+        .Light => ui.tokens.Theme.Light,
+    }
+    let spec: ui.app.WindowSpec = ui.app.WindowSpec {
+        kind: ui.app.WindowKind.Standard {
+            initial_size: ui.app.Size.new(b.window_w, b.window_h),
+            min: .Some(ui.app.Size.new(240.0f32, 160.0f32)),
+        },
+        theme: ui_theme,
+    }
+    sh.window_with(ui.app.MAIN, b.window_title(), spec)
+    sh.on_change(|info| Signal.WindowChanged(info))
+    sh.on_close(Signal.WindowCloseRequested)
+
+    let i: u64 = 0u64
+    while i < b.veins.len() {
+        if b.veins[i].wait_handle() is .Some(handle) {
+            if handle is .PosixFd(fd) {
+                sh.fd(fd, Signal.Pump)
+            }
+        }
+        i += 1u64
+    }
+
+    sh.every("ichor_pump", std.time.millis(PUMP_INTERVAL_MS), Signal.Pump)
+    if b.has_active_motion() {
+        sh.every("ichor_motion", std.time.millis(MOTION_INTERVAL_MS), Signal.Tick)
+    }
+}
+
+/// Run the windowed ichor desktop application via `ui.app.Runner`.
+/// Returns `0` on clean exit and `2` if the desktop window failed to open.
+pub fn run(
+    move body: Body,
+) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let r: ui.app.Runner<ui.app.Main, Signal> = ui.app.Runner.open<ui.app.Main, Signal>()
+    defer r.close()
+
+    let b: Body = move body
+    let faces: ichor.perfuse.FontFaces = b.font_faces()
+    if faces.regular == ichor.perfuse.FACE_TERM_REGULAR {
+        r.font(ichor.perfuse.FACE_TERM_REGULAR, b.marrow.font_family, 0u8)
+        r.font(ichor.perfuse.FACE_TERM_BOLD, b.marrow.font_family, ui.FACE_BOLD)
+    }
+
+    let opened: bool = false
+    let exit_code: u8 = 0u8
+
+    while !b.should_quit {
+        let keep_going: bool = step_runner_turn(mut r, mut b)
+
+        if !opened {
+            if r.has_open_error(ui.app.MAIN) {
+                exit_code = 2u8
+                break
+            }
+            if r.is_open(ui.app.MAIN) {
+                opened = true
+            }
+        }
+
+        if !keep_going || b.should_quit {
+            break
+        }
+
+        // Sync real host font metrics whenever the window opens or font size changes.
+        if b.metrics_dirty && r.is_open(ui.app.MAIN) {
+            sync_host_font_metrics(mut r, mut b)
+        }
+
+        // Flush pending clipboard write / transfusion requests against the live host window.
+        flush_host_clipboard(mut r, mut b)
+
+        if b.needs_redraw {
+            b.needs_redraw = false
+            r.invalidate(ui.app.MAIN)
+        }
+    }
+
+    b.clamp_all()
+    exit_code
+}
+
+priv fn step_runner_turn(
+    mut r: ui.app.Runner<ui.app.Main, Signal>,
+    mut b: Body,
+) -> bool needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if r.should_exit() {
+        return false
+    }
+    let clean: bool = false
+    defer { if !clean { r.abort_turn() } }
+
+    let shell_retries: u8 = 0u8
+    let shell_mode: u8 = 1u8
+    let probe_slot: u64 = 0u64
+    let probe_info: ui.WindowInfo = ui.WindowInfo {}
+    let pump: ui.app.TurnPump<Signal> = ui.app.TurnPump<Signal>.Done
+
+    loop {
+        if shell_mode != 0u8 {
+            let mode: u8 = shell_mode
+            shell_mode = 0u8
+            if mode == 3u8 {
+                r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info)
+            } else {
+                r.sh.clear()
+            }
+            shell(b, mut r.sh)
+            if mode == 1u8 {
+                r.reconcile_windows()
+                pump = r.begin_pre_shell()
+            } else if mode == 3u8 {
+                pump = r.finish_shell_change(probe_slot, probe_info)
+            }
+        }
+        match move pump {
+            .Done => {
+                if r.is_post_route() { break }
+                if r.should_exit() { clean = true; return false }
+                if r.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        shell_mode = 1u8
+                        pump = .Done
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    let sp: ui.app.TurnPump<Signal> = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if r.check_quit_after_step() { clean = true; return false }
+                if r.open_count() == 0u64 { r.sample_clock() }
+                let qp: ui.app.TurnPump<Signal> = r.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                r.reconcile_wakes()
+                r.begin_post_route()
+                pump = r.poll_and_begin_route()
+            },
+            .Draw { slot } => {
+                let host_ns: u64 = r.now_ns()
+                if host_ns > b.now_ns {
+                    b.now_ns = host_ns
+                }
+                let leased: Option<ui.app.WindowSlot<ui.app.Main, Signal>> = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    draw(b, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+            },
+            .On { slot, msg } => {
+                let host_ns: u64 = r.now_ns()
+                if host_ns > b.now_ns {
+                    b.now_ns = host_ns
+                }
+                let sink: ui.Cmds<Signal> = r.begin_on_any(slot)
+                on(mut b, move msg, mut sink)
+                pump = r.end_on_any(slot, move sink)
+            },
+            .ShellChange { slot, info } => {
+                probe_slot = slot
+                probe_info = info
+                shell_mode = 3u8
+                pump = .Done
+            },
+        }
+    }
+
+    clean = true
+    !r.should_exit()
+}
+
+// ============================================================================
+// Private helpers
+// ============================================================================
+
+priv fn clamp_vein_slot_width(text_w: f32) -> f32 {
+    let raw: f32 = if std.f32.is_finite(text_w) && text_w > 0.0f32 {
+        text_w + 46.0f32
+    } else {
+        VEIN_SLOT_MIN_WIDTH
+    }
+    if raw < VEIN_SLOT_MIN_WIDTH {
+        VEIN_SLOT_MIN_WIDTH
+    } else if raw > VEIN_SLOT_MAX_WIDTH {
+        VEIN_SLOT_MAX_WIDTH
+    } else {
+        raw
+    }
+}
+
+/// Interpolate the active vein underline `(x, width)` across measured vein slots
+/// at fractional index `pos`.
+pub fn interpolate_vein_underline(slot_xs: [f32], slot_ws: [f32], pos: f32) -> (f32, f32) {
+    let n: u64 = slot_xs.len()
+    if n == 0u64 || slot_ws.len() != n {
+        return (0.0f32, 0.0f32)
+    }
+    let max_pos: f32 = (n - 1u64).to_f32()
+    let p: f32 = if !std.f32.is_finite(pos) || pos <= 0.0f32 {
+        0.0f32
+    } else if pos >= max_pos {
+        max_pos
+    } else {
+        pos
+    }
+    let lo: u64 = std.f32.floor(p).to_u64()
+    let hi: u64 = if lo + 1u64 < n { lo + 1u64 } else { lo }
+    let frac: f32 = p - lo.to_f32()
+    let x: f32 = slot_xs[lo] + ((slot_xs[hi] - slot_xs[lo]) * frac)
+    let w: f32 = slot_ws[lo] + ((slot_ws[hi] - slot_ws[lo]) * frac)
+    (x, w)
+}
+
+priv fn draw_vein_bar(
+    b: Body,
+    mut v: ui.View<Signal>,
+    bg_ui: ui.Color,
+    fg_ui: ui.Color,
+) {
+    let bar_bg: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.packed_deep)
+    let venous_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.venous)
+    let buffy_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.buffy)
+    let active_bg: ui.Color = bg_ui
+    let inactive_bg: ui.Color = bar_bg
+    let hover_bg: ui.Color = ui.Color.mix_srgb(bar_bg, venous_ui, 0.45f32)
+    let bar_font: ui.Font = ui.Font.sized(12.0f32, ui.FACE_REGULAR)
+
+    let bar_style: ui.StyleId = v.style(ui.Style.plain().with_bg(bar_bg))
+    let active_style: ui.StyleId = v.style(
+        ui.Style.plain()
+            .with_bg(active_bg)
+            .with_hover_bg(active_bg)
+            .with_color(fg_ui)
+            .with_font(bar_font)
+            .with_radius(4.0f32)
+            .with_pad_xy(8.0f32, 3.0f32),
+    )
+    let inactive_style: ui.StyleId = v.style(
+        ui.Style.plain()
+            .with_bg(inactive_bg)
+            .with_hover_bg(hover_bg)
+            .with_color(buffy_ui)
+            .with_font(bar_font)
+            .with_radius(4.0f32)
+            .with_pad_xy(8.0f32, 3.0f32),
+    )
+    let clamp_style: ui.StyleId = v.style(
+        ui.Style.plain()
+            .with_hover_bg(hover_bg)
+            .with_color(buffy_ui)
+            .with_font(bar_font)
+            .with_radius(4.0f32)
+            .with_pad_xy(5.0f32, 2.0f32),
+    )
+    let draw_style: ui.StyleId = v.style(
+        ui.Style.plain()
+            .with_hover_bg(hover_bg)
+            .with_color(fg_ui)
+            .with_font(bar_font)
+            .with_radius(4.0f32)
+            .with_pad_xy(8.0f32, 2.0f32),
+    )
+
+    let slot_xs: Vec<f32> = Vec.with_capacity(b.veins.len())
+    let slot_ws: Vec<f32> = Vec.with_capacity(b.veins.len())
+    let cur_x: f32 = VEIN_BAR_PAD_X
+    let k: u64 = 0u64
+    while k < b.veins.len() {
+        let label: str = b.vein_title(k)
+        let w: f32 = clamp_vein_slot_width(v.measure_text(label, bar_font))
+        slot_xs.push(cur_x)
+        slot_ws.push(w)
+        cur_x += w + VEIN_BAR_GAP
+        k += 1u64
+    }
+
+    let (ul_x, ul_w): (f32, f32) = interpolate_vein_underline(
+        slot_xs.view_of(),
+        slot_ws.view_of(),
+        b.clamp_position(),
+    )
+
+    let stack_box: ui.Box = ui.Box {
+        style: bar_style,
+        w: .Fill,
+        h: .Fixed { pt: VEIN_BAR_HEIGHT },
+    }
+    let bar_box: ui.Box = ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: VEIN_BAR_HEIGHT },
+        gap: VEIN_BAR_GAP,
+        align: .Center,
+        pad: ui.Insets {
+            left: WINDOW_BUTTON_INSET_X,
+            top: 2.0f32,
+            right: VEIN_BAR_PAD_X,
+            bottom: 3.0f32,
+        },
+    }
+    v.stack("ichor_veinbar_stack", stack_box) { mut v =>
+        v.row("ichor_veinbar", bar_box) { mut v =>
+            let i: u64 = 0u64
+            while i < b.veins.len() {
+                let is_active: bool = i == b.active_vein
+                let label: str = b.vein_title(i)
+                let pill_style: ui.StyleId = if is_active { active_style } else { inactive_style }
+                let slot_w: f32 = slot_ws[i]
+                v.row_at("vein_item", i, ui.Box { w: .Fixed { pt: slot_w }, h: .Hug, gap: 2.0f32, align: .Center }) { mut v =>
+                    v.button_box("sel", label, .Fill, .Hug, pill_style, Signal.SwitchVein(i))
+                    v.button_styled("x", "×", clamp_style, Signal.ClampVeinAt(i))
+                }
+                i += 1u64
+            }
+            v.button_styled("draw_vein", "+", draw_style, Signal.Reflex(.Draw))
+        }
+
+        // Vein bar bottom border (venous chrome) and sliding active vein underline (Clamp).
+        v.col("ichor_veinbar_underline", ui.Box.fill()) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: 0.0f32, y: VEIN_BAR_HEIGHT - 1.0f32, w: b.window_w, h: 1.0f32 },
+                fill: venous_ui,
+            })
+            if ul_w > 0.0f32 {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect {
+                        x: ul_x,
+                        y: VEIN_BAR_HEIGHT - VEIN_UNDERLINE_HEIGHT,
+                        w: ul_w,
+                        h: VEIN_UNDERLINE_HEIGHT,
+                    },
+                    fill: fg_ui,
+                })
+            }
+        }
+    }
+}
+
+priv fn input_event_to_reply(move ev: ui.InputEvent) -> ui.Reply<Signal> {
+    match move ev.kind {
+        .Key { key, repeat } => .Send(Signal.KeyDown { key, mods: ev.mods, repeat }),
+        .KeyUp { key } => .Send(Signal.KeyUp { key, mods: ev.mods }),
+        .Text { text } => .Send(Signal.TextInput(move text)),
+        .Down { button, clicks } => .Send(Signal.PointerDown { button, clicks, x: ev.x, y: ev.y, mods: ev.mods }),
+        .Up { button } => .Send(Signal.PointerUp { button, x: ev.x, y: ev.y, mods: ev.mods }),
+        .Move => .Send(Signal.PointerMove { x: ev.x, y: ev.y, mods: ev.mods }),
+        .Wheel { dx, dy, precise } => .Send(Signal.Wheel { dx, dy, precise, x: ev.x, y: ev.y, mods: ev.mods }),
+        .Cancel => .Send(Signal.PointerCancel),
+        .Focus => .Send(Signal.FocusChanged(true)),
+        .Blur => .Send(Signal.FocusChanged(false)),
+        _ => .Pass,
+    }
+}
+
+priv fn make_input_event(move kind: ui.InputKind, x: f32, y: f32, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent {
+        kind: move kind,
+        x,
+        y,
+        rect: ui.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 },
+        mods,
+        time_ns: 0u64,
+    }
+}
+
+priv fn pulse_grid_metrics(b: Body) -> ichor.pulse.GridMetrics {
+    b.metrics.to_pulse_metrics(b.marrow.window_padding, b.marrow.window_padding, b.scale)
+}
+
+priv fn dispatch_pulse(
+    mut b: Body,
+    ev: ui.InputEvent,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if b.active_vein >= b.veins.len() {
+        return
+    }
+    let imp: ichor.pulse.Impulse = ichor.pulse.handle_input_event(
+        b.veins[b.active_vein].terminal,
+        ev,
+        pulse_grid_metrics(b),
+        b.marrow.option_as_alt,
+        b.bindings.view_of(),
+        mut b.pointer,
+    )
+    match move imp {
+        .Reflex(reflex) => {
+            handle_reflex(mut b, reflex, mut cmds)
+        },
+        .Bytes(bytes) => {
+            if b.veins[b.active_vein].terminal.viewport_offset() > 0u64 {
+                b.veins[b.active_vein].terminal.scroll(.Bottom)
+                sync_active_cache(mut b)
+            }
+            if b.marrow.motion.allows_systole() {
+                b.systole_epoch_ns = b.now_ns
+                b.systole_phase_bias_ns = ichor.perfuse.SYSTOLE_UPSTROKE_NS
+                b.last_cursor_alpha = ichor.perfuse.SYSTOLE_PEAK_ALPHA
+            }
+            let _ = b.veins[b.active_vein].write(bytes.view_of())
+            b.needs_redraw = true
+        },
+        .None => {},
+    }
+}
+
+priv fn dispatch_pointer_down(
+    mut b: Body,
+    button: ui.Button,
+    clicks: u32,
+    x: f32,
+    y: f32,
+    mods: ui.Mods,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if b.active_vein >= b.veins.len() {
+        return
+    }
+    let tracking_active: bool = !(b.veins[b.active_vein].terminal.modes().mouse_tracking is .None)
+    if tracking_active {
+        dispatch_pulse(mut b, make_input_event(.Down { button, clicks }, x, y, mods), mut cmds)
+        return
+    }
+
+    b.pointer.held_button = .Some(button)
+    if button is .Left {
+        if point_to_abs_cell(b, x, y) is .Some(pt) {
+            let kind: vt.SelectionKind = if mods.opt {
+                .Block
+            } else if clicks >= 3u32 {
+                .Line
+            } else if clicks == 2u32 {
+                .Word
+            } else {
+                .Char
+            }
+            b.selecting = true
+            b.selection_anchor = pt
+            b.selection_kind = kind
+            if clicks >= 2u32 {
+                b.veins[b.active_vein].terminal.set_selection(vt.Selection {
+                    anchor: pt,
+                    focus: pt,
+                    kind,
+                })
+            } else {
+                b.veins[b.active_vein].terminal.clear_selection()
+            }
+            b.needs_redraw = true
+        }
+    }
+}
+
+priv fn dispatch_pointer_move(
+    mut b: Body,
+    x: f32,
+    y: f32,
+    mods: ui.Mods,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if b.active_vein >= b.veins.len() {
+        return
+    }
+    let tracking_active: bool = !(b.veins[b.active_vein].terminal.modes().mouse_tracking is .None)
+    if tracking_active {
+        dispatch_pulse(mut b, make_input_event(.Move, x, y, mods), mut cmds)
+        return
+    }
+
+    if b.selecting && b.pointer.held_button == .Some(.Left) {
+        if point_to_abs_cell(b, x, y) is .Some(pt) {
+            b.veins[b.active_vein].terminal.set_selection(vt.Selection {
+                anchor: b.selection_anchor,
+                focus: pt,
+                kind: b.selection_kind,
+            })
+            b.needs_redraw = true
+        }
+    }
+}
+
+priv fn dispatch_pointer_up(
+    mut b: Body,
+    button: ui.Button,
+    x: f32,
+    y: f32,
+    mods: ui.Mods,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if b.active_vein >= b.veins.len() {
+        return
+    }
+    let tracking_active: bool = !(b.veins[b.active_vein].terminal.modes().mouse_tracking is .None)
+    if tracking_active {
+        dispatch_pulse(mut b, make_input_event(.Up { button }, x, y, mods), mut cmds)
+        return
+    }
+    if b.pointer.held_button == .Some(button) {
+        b.pointer.held_button = .None
+    }
+    if button is .Left {
+        b.selecting = false
+    }
+}
+
+priv fn dispatch_wheel(
+    mut b: Body,
+    dx: f32,
+    dy: f32,
+    precise: bool,
+    x: f32,
+    y: f32,
+    mods: ui.Mods,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if b.active_vein >= b.veins.len() {
+        return
+    }
+    let imp: ichor.pulse.Impulse = ichor.pulse.handle_input_event(
+        b.veins[b.active_vein].terminal,
+        make_input_event(.Wheel { dx, dy, precise }, x, y, mods),
+        pulse_grid_metrics(b),
+        b.marrow.option_as_alt,
+        b.bindings.view_of(),
+        mut b.pointer,
+    )
+    match move imp {
+        .Reflex(reflex) => handle_reflex(mut b, reflex, mut cmds),
+        .Bytes(bytes) => {
+            let _ = b.veins[b.active_vein].write(bytes.view_of())
+            b.needs_redraw = true
+        },
+        .None => {
+            if !b.veins[b.active_vein].terminal.is_alt_screen() && std.f32.is_finite(dy) && dy != 0.0f32 {
+                // dy < 0 scrolls up into the clot (+delta); dy > 0 scrolls down (-delta).
+                let delta: i64 = if dy < 0.0f32 { WHEEL_SCROLL_LINES } else { 0i64 - WHEEL_SCROLL_LINES }
+                b.veins[b.active_vein].terminal.scroll(.Delta(delta))
+                sync_active_cache(mut b)
+                b.needs_redraw = true
+            }
+        },
+    }
+}
+
+priv fn handle_reflex(
+    mut b: Body,
+    reflex: ichor.pulse.Reflex,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    match reflex {
+        .Aspirate => {
+            if b.active_vein < b.veins.len() {
+                let text: str = b.veins[b.active_vein].terminal.selected_text()
+                if !text.is_empty() {
+                    b.clipboard = text.clone()
+                    b.pending_clipboard_write = .Some(move text)
+                }
+            }
+        },
+        .Transfuse => {
+            b.pending_transfuse_request = true
+        },
+        .Draw => {
+            draw_new_vein(mut b, mut cmds)
+        },
+        .Clamp => {
+            if b.active_vein < b.veins.len() {
+                clamp_vein_at(mut b, b.active_vein, mut cmds)
+            } else {
+                b.should_quit = true
+                cmds.quit()
+            }
+        },
+        .NextVein => {
+            if b.veins.len() > 1u64 {
+                let next: u64 = (b.active_vein + 1u64) % b.veins.len()
+                switch_active_vein(mut b, next, mut cmds)
+            }
+        },
+        .PrevVein => {
+            if b.veins.len() > 1u64 {
+                let prev: u64 = if b.active_vein == 0u64 { b.veins.len() - 1u64 } else { b.active_vein - 1u64 }
+                switch_active_vein(mut b, prev, mut cmds)
+            }
+        },
+        .Dilate => {
+            set_font_size(mut b, b.font_size + FONT_SIZE_STEP)
+        },
+        .Constrict => {
+            set_font_size(mut b, b.font_size - FONT_SIZE_STEP)
+        },
+        .Normalize => {
+            set_font_size(mut b, b.marrow.font_size)
+        },
+        .ScrollPageUp => {
+            if b.active_vein < b.veins.len() {
+                b.veins[b.active_vein].terminal.scroll(.PageUp)
+                sync_active_cache(mut b)
+                b.needs_redraw = true
+            }
+        },
+        .ScrollPageDown => {
+            if b.active_vein < b.veins.len() {
+                b.veins[b.active_vein].terminal.scroll(.PageDown)
+                sync_active_cache(mut b)
+                b.needs_redraw = true
+            }
+        },
+        .ScrollToTop => {
+            if b.active_vein < b.veins.len() {
+                b.veins[b.active_vein].terminal.scroll(.Top)
+                sync_active_cache(mut b)
+                b.needs_redraw = true
+            }
+        },
+        .ScrollToBottom => {
+            if b.active_vein < b.veins.len() {
+                b.veins[b.active_vein].terminal.scroll(.Bottom)
+                sync_active_cache(mut b)
+                b.needs_redraw = true
+            }
+        },
+        .Flush => {
+            if b.active_vein < b.veins.len() {
+                b.veins[b.active_vein].terminal.clear_scrollback()
+                sync_active_cache(mut b)
+                b.needs_redraw = true
+            }
+        },
+    }
+}
+
+priv fn draw_new_vein(
+    mut b: Body,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc } {
+    let next_chrome: f32 = VEIN_BAR_HEIGHT
+    let grid: vt.GridSize = ichor.perfuse.derive_grid_size_with_chrome(
+        b.window_w,
+        b.window_h,
+        b.marrow.window_padding,
+        next_chrome,
+        b.metrics,
+    )
+    let spawned: Result<ichor.vein.Vein, std.sys.IoError> = try {
+        ichor.vein.Vein.spawn(b.marrow, grid.rows, grid.cols)?
+    }
+    match move spawned {
+        .Ok(v) => {
+            b.add_vein(move v)
+            cmds.focus(terminal_view_id())
+        },
+        .Err(_) => {},
+    }
+}
+
+priv fn clamp_vein_at(
+    mut b: Body,
+    idx: u64,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if idx >= b.veins.len() {
+        return
+    }
+    let prev_chrome: f32 = b.vein_bar_height()
+
+    try {
+        let v: ichor.vein.Vein = b.veins.remove(idx)?
+        let _ = v.close()
+    } catch {
+        std.NotFound => {
+            std.sys.Stdio.eprintln("ichor: failed to clamp vein $idx: vein index out of bounds")
+            return
+        },
+    }
+    try {
+        let _ = b.vein_caches.remove(idx)?
+    } catch {
+        std.NotFound => {
+            std.sys.Stdio.eprintln("ichor: failed to remove perfusion cache for vein $idx")
+        },
+    }
+    try {
+        let _ = b.vein_titles.remove(idx)?
+    } catch {
+        std.NotFound => {
+            std.sys.Stdio.eprintln("ichor: failed to remove title entry for vein $idx")
+        },
+    }
+    try {
+        let _ = b.vein_cwds.remove(idx)?
+    } catch {
+        std.NotFound => {
+            std.sys.Stdio.eprintln("ichor: failed to remove cwd entry for vein $idx")
+        },
+    }
+
+    b.selecting = false
+    b.pointer.reset()
+
+    if b.veins.len() == 0u64 {
+        b.active_vein = 0u64
+        b.clamp_from_pos = 0.0f32
+        b.clamp_to_pos = 0.0f32
+        b.clamp_start_ns = .None
+        b.should_quit = true
+        cmds.quit()
+        return
+    }
+
+    if idx < b.active_vein {
+        b.active_vein -= 1u64
+    } else if b.active_vein >= b.veins.len() {
+        b.active_vein = b.veins.len() - 1u64
+    }
+    b.clamp_from_pos = b.active_vein.to_f32()
+    b.clamp_to_pos = b.active_vein.to_f32()
+    b.clamp_start_ns = .None
+
+    if b.vein_bar_height() != prev_chrome {
+        resize_all_veins(mut b)
+    } else {
+        sync_active_cache(mut b)
+    }
+    b.needs_redraw = true
+    cmds.focus(terminal_view_id())
+}
+
+priv fn clamp_all_veins_in_place(mut b: Body) needs { pty.PtySys, std.os.Libc } {
+    while b.veins.len() > 0u64 {
+        match try b.veins.pop() {
+            .Ok(v) => {
+                let _ = v.close()
+            },
+            .Err(_) => break,
+        }
+    }
+    b.vein_caches.clear()
+    b.vein_titles.clear()
+    b.vein_cwds.clear()
+    b.active_vein = 0u64
+}
+
+priv fn set_font_size(mut b: Body, target: f32) needs { pty.PtySys } {
+    let clamped: f32 = if target < ichor.marrow.MIN_FONT_SIZE {
+        ichor.marrow.MIN_FONT_SIZE
+    } else if target > ichor.marrow.MAX_FONT_SIZE {
+        ichor.marrow.MAX_FONT_SIZE
+    } else {
+        target
+    }
+    if clamped == b.font_size {
+        return
+    }
+    b.font_size = clamped
+    b.host_metrics = .None
+    b.metrics = ichor.perfuse.fallback_cell_metrics(clamped)
+    b.metrics_dirty = true
+    resize_all_veins(mut b)
+    b.needs_redraw = true
+}
+
+priv fn resize_all_veins(mut b: Body) needs { pty.PtySys } {
+    let grid: vt.GridSize = b.grid_size()
+    let px_w: u32 = std.f32.floor(grid.cols.to_f32() * b.metrics.cell_width * b.scale).to_u32_sat()
+    let px_h: u32 = std.f32.floor(grid.rows.to_f32() * b.metrics.cell_height * b.scale).to_u32_sat()
+    let px: Option<vt.PixelSize> = if px_w > 0u32 && px_h > 0u32 {
+        .Some(vt.PixelSize { width: px_w, height: px_h })
+    } else {
+        .None
+    }
+
+    let i: u64 = 0u64
+    while i < b.veins.len() {
+        b.veins[i].resize_with_pixels(grid.rows, grid.cols, px)
+        if i < b.vein_caches.len() {
+            let _ = b.vein_caches[i].sync_and_clear(
+                mut b.veins[i].terminal,
+                b.palette,
+                b.now_ns,
+                b.marrow.motion.allows_effects(),
+            )
+        }
+        i += 1u64
+    }
+}
+
+priv fn switch_active_vein(
+    mut b: Body,
+    next_idx: u64,
+    mut cmds: ui.Cmds<Signal>,
+) {
+    let from_pos: f32 = b.clamp_position()
+    let prev_active: u64 = b.active_vein
+    b.active_vein = next_idx
+    if b.marrow.motion.allows_effects() && b.veins.len() > 1u64 && next_idx != prev_active {
+        b.clamp_from_pos = from_pos
+        b.clamp_to_pos = next_idx.to_f32()
+        b.clamp_start_ns = .Some(b.now_ns)
+    } else {
+        b.clamp_from_pos = next_idx.to_f32()
+        b.clamp_to_pos = next_idx.to_f32()
+        b.clamp_start_ns = .None
+    }
+    b.selecting = false
+    b.pointer.reset()
+    sync_active_cache(mut b)
+    b.needs_redraw = true
+    cmds.focus(terminal_view_id())
+}
+
+priv fn sync_active_cache(mut b: Body) {
+    if b.active_vein < b.veins.len() && b.active_vein < b.vein_caches.len() {
+        let _ = b.vein_caches[b.active_vein].sync_and_clear(
+            mut b.veins[b.active_vein].terminal,
+            b.palette,
+            b.now_ns,
+            b.marrow.motion.allows_effects(),
+        )
+    }
+}
+
+priv fn handle_focus_change(mut b: Body, focused: bool) needs { pty.PtySys, std.os.Libc } {
+    if focused == b.focused {
+        return
+    }
+    b.focused = focused
+    if focused {
+        if b.marrow.motion.allows_systole() {
+            b.systole_epoch_ns = b.now_ns
+            b.systole_phase_bias_ns = ichor.perfuse.SYSTOLE_UPSTROKE_NS
+            b.last_cursor_alpha = ichor.perfuse.SYSTOLE_PEAK_ALPHA
+        } else {
+            b.last_cursor_alpha = 1.0f32
+        }
+    } else {
+        b.last_cursor_alpha = 0.55f32
+        b.pointer.reset()
+        b.selecting = false
+    }
+    if b.active_vein < b.veins.len() {
+        let report: std.bytes.Bytes = b.veins[b.active_vein].terminal.encode_focus(focused)
+        if report.len() > 0u64 {
+            let _ = b.veins[b.active_vein].write(report.view_of())
+        }
+    }
+    b.needs_redraw = true
+}
+
+priv fn transfuse_text_into_active(mut b: Body, text: str) needs { pty.PtySys, std.os.Libc } {
+    if text.is_empty() || b.active_vein >= b.veins.len() {
+        return
+    }
+    let encoded: std.bytes.Bytes = b.veins[b.active_vein].terminal.encode_paste(text)
+    if encoded.len() > 0u64 {
+        if b.veins[b.active_vein].terminal.viewport_offset() > 0u64 {
+            b.veins[b.active_vein].terminal.scroll(.Bottom)
+            sync_active_cache(mut b)
+        }
+        let _ = b.veins[b.active_vein].write(encoded.view_of())
+        b.needs_redraw = true
+    }
+}
+
+priv fn apply_transfusion_symptom(mut b: Body, move req: ichor.vein.ClipboardRequest) {
+    match move req {
+        .Set { data, .. } => {
+            let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move data)
+            let text: str = bytes.into_str_lossy()
+            b.clipboard = text.clone()
+            b.pending_clipboard_write = .Some(move text)
+        },
+        .Clear { .. } => {
+            b.clipboard = ""
+            b.pending_clipboard_write = .Some("")
+        },
+        .Query { .. } => {},
+    }
+}
+
+priv fn point_to_abs_cell(b: Body, x: f32, y: f32) -> Option<vt.AbsPoint> {
+    if b.active_vein >= b.veins.len() || !b.metrics.is_valid() {
+        return .None
+    }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        return .None
+    }
+    let size: vt.GridSize = b.veins[b.active_vein].terminal.size()
+    if size.rows == 0u64 || size.cols == 0u64 {
+        return .None
+    }
+    let rel_x: f32 = x - b.marrow.window_padding
+    let rel_y: f32 = y - b.marrow.window_padding
+    if rel_x < 0.0f32 { rel_x = 0.0f32 }
+    if rel_y < 0.0f32 { rel_y = 0.0f32 }
+
+    let col_raw: u64 = std.f32.floor(rel_x / b.metrics.cell_width).to_u64()
+    let row_raw: u64 = std.f32.floor(rel_y / b.metrics.cell_height).to_u64()
+    let col: u64 = if col_raw >= size.cols { size.cols - 1u64 } else { col_raw }
+    let row: u64 = if row_raw >= size.rows { size.rows - 1u64 } else { row_raw }
+    let vp_top: u64 = ichor.perfuse.viewport_top_abs_row(b.veins[b.active_vein].terminal)
+    .Some(vt.AbsPoint { abs_row: vp_top + row, col })
+}
+
+priv fn sync_host_font_metrics(
+    mut r: ui.app.Runner<ui.app.Main, Signal>,
+    mut b: Body,
+) needs { ui.WindowHost, pty.PtySys } {
+    let faces: ichor.perfuse.FontFaces = b.font_faces()
+    let family: str = b.marrow.font_family
+    let pt: f32 = b.font_size
+    let got_fm: Option<ui.FontMetrics> = .None
+    let got_w: f32 = 0.0f32
+
+    let _ = r.with_window(ui.app.MAIN) { mut win =>
+        got_fm = win.font_metrics(pt, faces.regular)
+        got_w = win.measure_text(ichor.perfuse.CELL_MEASURE_SAMPLE, pt, 0u8, family)
+    }
+
+    b.metrics_dirty = false
+    if got_fm is .Some(fm) {
+        b.host_metrics = .Some(fm)
+        let measured: ichor.perfuse.CellMetrics = ichor.perfuse.cell_metrics_from_font(
+            pt,
+            got_w,
+            ichor.perfuse.CELL_MEASURE_SAMPLE_LEN,
+            fm,
+        )
+        if measured.is_valid() && measured != b.metrics {
+            b.metrics = measured
+            resize_all_veins(mut b)
+            b.needs_redraw = true
+        }
+    }
+}
+
+priv fn flush_host_clipboard(
+    mut r: ui.app.Runner<ui.app.Main, Signal>,
+    mut b: Body,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if !r.is_open(ui.app.MAIN) {
+        return
+    }
+    let write_opt: Option<str> = std.mem.replace(mut b.pending_clipboard_write, .None)
+    if move write_opt is .Some(text) {
+        let _ = r.with_window(ui.app.MAIN) { mut win =>
+            let _ = win.clipboard_write(text)
+        }
+    }
+    if b.pending_transfuse_request {
+        b.pending_transfuse_request = false
+        let read_opt: Option<str> = .None
+        let _ = r.with_window(ui.app.MAIN) { mut win =>
+            read_opt = win.clipboard_read()
+        }
+        let clip: str = read_opt ?? b.clipboard.clone()
+        if !clip.is_empty() {
+            transfuse_text_into_active(mut b, clip)
+        }
+    }
+}
+
+// ============================================================================
+// Tests (windowless: pure body transitions + headless Scene draw check)
+// ============================================================================
+
+priv fn cmds_has_quit(mut cmds: ui.Cmds<Signal>) -> bool {
+    let found: bool = false
+    while cmds.pop() is .Some(eff) {
+        if eff is .Quit {
+            found = true
+        }
+    }
+    found
+}
+
+test "veins draw, switch, clamp, and clamping the last vein quits" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let ser: ichor.serum.Serum = ichor.serum.default_serum()
+
+        let t0: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
+        t0.feed_str("\x1b]2;alpha\x07")
+        let v0: ichor.vein.Vein = ichor.vein.Vein.new(move t0, .None)
+
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(move v0)
+        let body: Body = Body.from_veins(move veins, m, ser)
+
+        assert body.veins.len() == 1u64
+        assert body.active_vein == 0u64
+        assert body.window_title() == "alpha"
+        assert body.vein_bar_height() == VEIN_BAR_HEIGHT
+
+        // Add second and third veins with distinct titles.
+        let t1: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
+        t1.feed_str("\x1b]2;beta\x07")
+        body.add_vein(ichor.vein.Vein.new(move t1, .None))
+        assert body.veins.len() == 2u64
+        assert body.active_vein == 1u64
+        assert body.window_title() == "beta"
+        assert body.vein_bar_height() == VEIN_BAR_HEIGHT
+
+        let t2: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
+        t2.feed_str("\x1b]2;gamma\x07")
+        body.add_vein(ichor.vein.Vein.new(move t2, .None))
+        assert body.veins.len() == 3u64
+        assert body.active_vein == 2u64
+        assert body.window_title() == "gamma"
+
+        // NextVein wraps 2 -> 0 -> 1; PrevVein wraps 1 -> 0 -> 2.
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut body, Signal.Reflex(.NextVein), mut cmds)
+        assert body.active_vein == 0u64
+        assert body.window_title() == "alpha"
+
+        on(mut body, Signal.Reflex(.NextVein), mut cmds)
+        assert body.active_vein == 1u64
+        assert body.window_title() == "beta"
+
+        on(mut body, Signal.Reflex(.PrevVein), mut cmds)
+        assert body.active_vein == 0u64
+        assert body.window_title() == "alpha"
+
+        on(mut body, Signal.Reflex(.PrevVein), mut cmds)
+        assert body.active_vein == 2u64
+        assert body.window_title() == "gamma"
+
+        on(mut body, Signal.SwitchVein(1u64), mut cmds)
+        assert body.active_vein == 1u64
+        assert body.window_title() == "beta"
+
+        // Clamp middle vein (beta) -> stays live with 2 veins, active shifts to gamma (index 1).
+        let c1: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut body, Signal.Reflex(.Clamp), mut c1)
+        assert body.veins.len() == 2u64
+        assert !body.should_quit
+        assert !cmds_has_quit(mut c1)
+        assert body.window_title() == "gamma"
+
+        // Clamp first vein (alpha) via ClampVeinAt(0) -> 1 vein left (gamma), vein bar hides.
+        let c2: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut body, Signal.ClampVeinAt(0u64), mut c2)
+        assert body.veins.len() == 1u64
+        assert body.active_vein == 0u64
+        assert body.window_title() == "gamma"
+        assert body.vein_bar_height() == VEIN_BAR_HEIGHT
+        assert !body.should_quit
+        assert !cmds_has_quit(mut c2)
+
+        // Clamping the last vein emits Quit and marks should_quit.
+        let c3: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut body, Signal.Reflex(.Clamp), mut c3)
+        assert body.veins.len() == 0u64
+        assert body.should_quit == true
+        assert cmds_has_quit(mut c3)
+        assert body.window_title() == DEFAULT_TITLE
+
+        body.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "window title updates from OSC title symptoms and reflexes control font, clot, aspirate, and resize" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let ser: ichor.serum.Serum = ichor.serum.default_serum()
+        let term: vt.Terminal = ichor.vein.build_terminal(m, 5u64, 40u64)
+
+        // Push 60 lines so the clot has plenty of history even after font/window resizes.
+        let line: u64 = 0u64
+        while line < 60u64 {
+            term.feed_str("line-$line\r\n")
+            line += 1u64
+        }
+        term.feed_str("\x1b]2;dynamic-title\x07")
+
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move term, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // Pump drains Titled symptom and updates window title.
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.window_title() == "dynamic-title"
+
+        // Font reflexes adjust font_size and normalize to marrow default.
+        let orig_size: f32 = body.font_size
+        on(mut body, Signal.Reflex(.Dilate), mut cmds)
+        assert body.font_size == orig_size + FONT_SIZE_STEP
+        on(mut body, Signal.Reflex(.Constrict), mut cmds)
+        assert body.font_size == orig_size
+        on(mut body, Signal.Reflex(.Dilate), mut cmds)
+        on(mut body, Signal.Reflex(.Dilate), mut cmds)
+        on(mut body, Signal.Reflex(.Normalize), mut cmds)
+        assert body.font_size == m.font_size
+
+        // Scroll reflexes navigate the clot and Flush wipes it.
+        assert body.veins[0].terminal.scrollback_len() > 0u64
+        on(mut body, Signal.Reflex(.ScrollToTop), mut cmds)
+        assert body.veins[0].terminal.viewport_offset() == body.veins[0].terminal.scrollback_len()
+        on(mut body, Signal.Reflex(.ScrollPageDown), mut cmds)
+        assert body.veins[0].terminal.viewport_offset() < body.veins[0].terminal.scrollback_len()
+        on(mut body, Signal.Reflex(.ScrollPageUp), mut cmds)
+        assert body.veins[0].terminal.viewport_offset() == body.veins[0].terminal.scrollback_len()
+        on(mut body, Signal.Reflex(.ScrollToBottom), mut cmds)
+        assert body.veins[0].terminal.viewport_offset() == 0u64
+        on(mut body, Signal.Reflex(.Flush), mut cmds)
+        assert body.veins[0].terminal.scrollback_len() == 0u64
+
+        // Aspirate extracts selected text into clipboard.
+        body.veins[0].terminal.feed_str("\x1b[2J\x1b[Hcopy-me")
+        body.veins[0].terminal.set_selection(vt.Selection {
+            anchor: vt.AbsPoint { abs_row: 0u64, col: 0u64 },
+            focus: vt.AbsPoint { abs_row: 0u64, col: 6u64 },
+            kind: .Char,
+        })
+        on(mut body, Signal.Reflex(.Aspirate), mut cmds)
+        assert body.clipboard == "copy-me"
+
+        // WindowChanged updates dimensions, focus, and resizes the terminal grid.
+        let prev_size: vt.GridSize = body.veins[0].terminal.size()
+        on(mut body, Signal.WindowChanged(ui.WindowInfo {
+            w: 400.0f32,
+            h: 300.0f32,
+            scale: 2.0f32,
+            focused: false,
+        }), mut cmds)
+        assert body.focused == false
+        assert body.window_w == 400.0f32
+        assert body.window_h == 300.0f32
+        assert body.scale == 2.0f32
+        assert body.veins[0].terminal.size() == body.grid_size()
+        assert body.veins[0].terminal.size() != prev_size
+
+        body.clamp_all()
+    }
+}
+
+test "pumping a live vein requests redraw when bytes arrive and clamps flatlined last vein" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let args: Vec<str> = Vec.new<str>()
+        args.push("hello-heart-pump")
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/echo",
+            shell_args: move args,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ser: ichor.serum.Serum = ichor.serum.default_serum()
+        let body: Body = Body.new(m, ser)?
+        body.needs_redraw = false
+
+        let saw_redraw: bool = false
+        let saw_quit: bool = false
+        let attempts: u64 = 0u64
+
+        while attempts < 100u64 && !body.should_quit {
+            if body.veins.len() > 0u64 {
+                let n: u64 = body.veins[0].pump_within(std.time.millis(20i64))
+                if n > 0u64 {
+                    saw_redraw = true
+                }
+            }
+            let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+            on(mut body, Signal.Pump, mut cmds)
+            if body.needs_redraw {
+                saw_redraw = true
+                body.needs_redraw = false
+            }
+            if cmds_has_quit(mut cmds) {
+                saw_quit = true
+            }
+            attempts += 1u64
+        }
+
+        assert saw_redraw
+        assert body.should_quit
+        assert saw_quit
+        body.clamp_all()
+    }
+}
+
+test "heart draw builds a valid ui.Scene frame with FakeShell and OutlineText" {
+    provide { pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let ser: ichor.serum.Serum = ichor.serum.default_serum()
+        let t0: vt.Terminal = ichor.vein.build_terminal(m, 10u64, 40u64)
+        t0.feed_str("\x1b[31;1michor\x1b[0m ready")
+        let t1: vt.Terminal = ichor.vein.build_terminal(m, 10u64, 40u64)
+        t1.feed_str("second vein")
+
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t0, .None))
+        veins.push(ichor.vein.Vein.new(move t1, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+
+        let scene: ui.Scene<Signal> = ui.Scene.open<Signal>(256u64, 800.0f32, 480.0f32)
+        let fake: ui.FakeShell = ui.FakeShell {}
+        let text: ui.OutlineText = ui.OutlineText {}
+
+        let dummy: () = ()
+        let _ = scene.step_with(dummy, mut fake, text) { _, mut v => draw(body, mut v) }
+        assert fake.presented == 1u64
+        assert fake.runs > 0u64
+        assert fake.quads > 0u64
+
+        body.clamp_all()
+    }
+}
+
+test "motion = full drives systole, bleed, flush, and clamp animations" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            motion: .Full,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ser: ichor.serum.Serum = ichor.serum.default_serum()
+        let t0: vt.Terminal = ichor.vein.build_terminal(m, 6u64, 30u64)
+        let t1: vt.Terminal = ichor.vein.build_terminal(m, 6u64, 30u64)
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t0, .None))
+        veins.push(ichor.vein.Vein.new(move t1, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // Systole beats across the 833 ms cardiac curve including the dicrotic notch.
+        assert std.f32.abs(body.cursor_alpha() - 0.35f32) < 1e-4f32
+        assert body.advance_motion(90_000_000u64) == true
+        assert std.f32.abs(body.cursor_alpha() - 1.0f32) < 1e-4f32
+        assert body.advance_motion(320_000_000u64) == true
+        assert std.f32.abs(body.cursor_alpha() - 0.68f32) < 1e-4f32
+
+        // Flush on Symptom.Palpitation warms ground toward venous at 210 ms and returns by 420 ms.
+        body.veins[0].terminal.feed_str("\x07hello")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.palpitation_count == 1u64
+        assert body.has_active_bleed()
+        assert body.vein_caches[0].bleed_started_at(0u64, 0u64) == .Some(320_000_000u64)
+
+        // At +210 ms (530 ms total): flush is at peak (1.0 -> venous), bleed has settled (> 180 ms).
+        let _ = body.advance_motion(530_000_000u64)
+        assert std.f32.abs(body.flush_amount() - 1.0f32) < 1e-4f32
+        assert body.ground_color() == ichor.perfuse.rgb_to_ui(ser.venous)
+        assert !body.has_active_bleed()
+
+        // At +420 ms (740 ms total): flush completes and returns to packed ground.
+        let _ = body.advance_motion(740_000_000u64)
+        assert body.flush_amount() == 0.0f32
+        assert body.ground_color() == ichor.perfuse.rgb_to_ui(ser.bg)
+
+        // Clamp slides active vein underline from 0 -> 1 over 160 ms ease-out.
+        on(mut body, Signal.SwitchVein(1u64), mut cmds)
+        assert body.active_vein == 1u64
+        assert std.f32.abs(body.clamp_position() - 0.0f32) < 1e-4f32
+        let _ = body.advance_motion(820_000_000u64) // +80 ms = 0.875 ease-out cubic
+        assert std.f32.abs(body.clamp_position() - 0.875f32) < 1e-4f32
+        let _ = body.advance_motion(900_000_000u64) // +160 ms = 1.0
+        assert std.f32.abs(body.clamp_position() - 1.0f32) < 1e-4f32
+
+        body.clamp_all()
+    }
+}
+
+test "motion = calm keeps systole only and disables bleed, flush, and clamp motion" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            motion: .Calm,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ser: ichor.serum.Serum = ichor.serum.default_serum()
+        let t0: vt.Terminal = ichor.vein.build_terminal(m, 6u64, 30u64)
+        let t1: vt.Terminal = ichor.vein.build_terminal(m, 6u64, 30u64)
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t0, .None))
+        veins.push(ichor.vein.Vein.new(move t1, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // Systole still beats under calm.
+        assert body.has_active_motion()
+        assert body.advance_motion(90_000_000u64) == true
+        assert std.f32.abs(body.cursor_alpha() - 1.0f32) < 1e-4f32
+        assert body.advance_motion(320_000_000u64) == true
+        assert std.f32.abs(body.cursor_alpha() - 0.68f32) < 1e-4f32
+
+        // Bleed and Flush stay inactive even on new output and Palpitation.
+        body.veins[0].terminal.feed_str("\x07fresh text")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.palpitation_count == 1u64
+        assert !body.has_active_bleed()
+        assert body.flush_amount() == 0.0f32
+        assert body.ground_color() == ichor.perfuse.rgb_to_ui(ser.bg)
+
+        // Clamp snaps immediately with no slide.
+        on(mut body, Signal.SwitchVein(1u64), mut cmds)
+        assert body.clamp_position() == 1.0f32
+
+        body.clamp_all()
+    }
+}
+
+test "motion = still produces genuinely static output and zero idle work" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            motion: .Still,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ser: ichor.serum.Serum = ichor.serum.default_serum()
+        let t0: vt.Terminal = ichor.vein.build_terminal(m, 6u64, 30u64)
+        let t1: vt.Terminal = ichor.vein.build_terminal(m, 6u64, 30u64)
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t0, .None))
+        veins.push(ichor.vein.Vein.new(move t1, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        body.needs_redraw = false
+
+        // No motion active; cursor held steady at 1.0 across arbitrary timestamps.
+        assert !body.has_active_motion()
+        assert body.cursor_alpha() == 1.0f32
+
+        // Advancing time produces zero redraws and identical frame stamps.
+        let opts0: ichor.perfuse.PerfusionOptions = ichor.perfuse.PerfusionOptions {
+            metrics: body.metrics,
+            cursor_alpha: body.cursor_alpha(),
+            bleed_now_ns: body.now_ns,
+            motion: body.marrow.motion,
+            selection_bg: ichor.perfuse.rgb_to_ui(ser.selection_bg),
+            selection_fg: ichor.perfuse.rgb_to_ui(ser.selection_fg),
+        }
+        let stamp0: u64 = ichor.perfuse.frame_stamp(body.vein_caches[0], body.veins[0].terminal, opts0)
+
+        assert body.advance_motion(90_000_000u64) == false
+        assert body.advance_motion(320_000_000u64) == false
+        assert body.advance_motion(1_000_000_000u64) == false
+        assert !body.needs_redraw
+        assert body.cursor_alpha() == 1.0f32
+
+        // Idle Pump does zero cache rebuild work and leaves needs_redraw false.
+        on(mut body, Signal.Pump, mut cmds)
+        assert !body.needs_redraw
+        assert body.vein_caches[0].last_rebuilt_rows == 0u64
+
+        let opts1: ichor.perfuse.PerfusionOptions = ichor.perfuse.PerfusionOptions {
+            metrics: body.metrics,
+            cursor_alpha: body.cursor_alpha(),
+            bleed_now_ns: body.now_ns,
+            motion: body.marrow.motion,
+            selection_bg: ichor.perfuse.rgb_to_ui(ser.selection_bg),
+            selection_fg: ichor.perfuse.rgb_to_ui(ser.selection_fg),
+        }
+        let stamp1: u64 = ichor.perfuse.frame_stamp(body.vein_caches[0], body.veins[0].terminal, opts1)
+        assert stamp0 == stamp1
+
+        // Bell and new text trigger neither Flush nor Bleed; switching veins snaps immediately.
+        body.veins[0].terminal.feed_str("\x07static output")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.palpitation_count == 1u64
+        assert !body.has_active_bleed()
+        assert body.flush_amount() == 0.0f32
+        assert body.ground_color() == ichor.perfuse.rgb_to_ui(ser.bg)
+        assert !body.has_active_motion()
+
+        on(mut body, Signal.SwitchVein(1u64), mut cmds)
+        assert body.clamp_position() == 1.0f32
+        assert !body.has_active_motion()
+
+        // Shell declares no motion timer when motion = still.
+        let sh: ui.app.Shell<ui.app.Main, Signal> = ui.app.Shell.new<ui.app.Main, Signal>()
+        shell(body, mut sh)
+        assert !body.has_active_motion()
+
+        body.clamp_all()
+    }
+}
