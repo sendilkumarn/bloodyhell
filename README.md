@@ -303,3 +303,7 @@ Also missing or unverified:
   are viewport-relative, but nobody has confirmed it by dragging.
 - **Wide CJK and emoji** are handled by `vt` but have not been checked on screen.
 - **Performance** has not been measured under load.
+
+## License
+
+[MIT](LICENSE), the same licence as [Ghostty](https://github.com/ghostty-org/ghostty).
