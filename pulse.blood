@@ -1,0 +1,1034 @@
+namespace ichor.pulse
+
+/// Body-level reflexes intercepted before input reaches the child PTY.
+@derive(Copy, Eq, Hash, Show)
+pub enum Reflex {
+    Aspirate,
+    Transfuse,
+    Draw,
+    Clamp,
+    NextVein,
+    PrevVein,
+    Dilate,
+    Constrict,
+    Normalize,
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollToTop,
+    ScrollToBottom,
+    Flush,
+}
+
+/// Whether a reflex should fire again on OS key auto-repeat.
+pub fn Reflex.is_repeatable(r: Reflex) -> bool {
+    match r {
+        .Dilate | .Constrict | .NextVein | .PrevVein | .ScrollPageUp | .ScrollPageDown => true,
+        .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .Flush => false,
+    }
+}
+
+/// Outcome of routing one window input event through the terminal pulse layer.
+@derive(Eq, Show)
+pub enum Impulse {
+    /// A reflex keybinding matched; handle in the heart and never forward to the child.
+    Reflex(Reflex),
+    /// Non-empty encoded bytes to write to the child PTY.
+    Bytes(Vec<u8>),
+    /// Event produced neither a reflex nor bytes for the child.
+    None,
+}
+
+/// One entry in the data-driven reflex keybinding table.
+@derive(Copy, Eq, Hash, Show)
+pub struct Binding {
+    pub key: ui.KeyIn,
+    pub mods: ui.Mods = ui.Mods {},
+    pub reflex: Reflex,
+}
+
+/// Viewport geometry used to map pointer coordinates in logical points to
+/// 0-based terminal cell coordinates and 0-based physical pixel coordinates.
+@derive(Copy, Eq, Show)
+pub struct GridMetrics {
+    pub origin_x: f32 = 0.0f32,
+    pub origin_y: f32 = 0.0f32,
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub scale: f32 = 1.0f32,
+}
+
+/// True when `m` has finite, strictly positive cell dimensions and backing scale.
+pub fn GridMetrics.is_valid(m: GridMetrics) -> bool {
+    std.f32.is_finite(m.origin_x)
+        && std.f32.is_finite(m.origin_y)
+        && std.f32.is_finite(m.cell_width)
+        && std.f32.is_finite(m.cell_height)
+        && std.f32.is_finite(m.scale)
+        && m.cell_width > 0.0f32
+        && m.cell_height > 0.0f32
+        && m.scale > 0.0f32
+}
+
+/// Minimal pointer state carried across `ui.InputEvent`s so `Move` reports the
+/// active button for button-event (`?1002`) and any-event (`?1003`) mouse tracking.
+@derive(Copy, Eq, Show)
+pub struct PointerState {
+    pub held_button: Option<ui.Button> = .None,
+}
+
+/// Construct an idle `PointerState` with no button held.
+pub fn PointerState.new() -> PointerState {
+    PointerState {}
+}
+
+/// Clear any tracked pressed pointer button (for example on blur or cancel).
+pub fn PointerState.reset(mut s: PointerState) {
+    s.held_button = .None
+}
+
+/// Build the default data-driven reflex keybinding table.
+///
+/// The table is plain data so marrow can later extend, reorder, or
+/// replace entries without changing pulse dispatch logic.
+pub fn default_bindings() -> Vec<Binding> {
+    let cmd: ui.Mods = ui.Mods { cmd: true }
+    let cmd_shift: ui.Mods = ui.Mods { cmd: true, shift: true }
+    let shift: ui.Mods = ui.Mods { shift: true }
+
+    let out: Vec<Binding> = Vec.with_capacity(21u64)
+    out.push(Binding { key: .Char { ch: 99u32 }, mods: cmd, reflex: .Aspirate })       // Cmd+c
+    out.push(Binding { key: .Char { ch: 118u32 }, mods: cmd, reflex: .Transfuse })     // Cmd+v
+    out.push(Binding { key: .Char { ch: 116u32 }, mods: cmd, reflex: .Draw })          // Cmd+t
+    out.push(Binding { key: .Char { ch: 119u32 }, mods: cmd, reflex: .Clamp })         // Cmd+w
+    out.push(Binding { key: .Char { ch: 93u32 }, mods: cmd_shift, reflex: .NextVein }) // Cmd+Shift+]
+    out.push(Binding { key: .Char { ch: 125u32 }, mods: cmd_shift, reflex: .NextVein }) // Cmd+Shift+}
+    out.push(Binding { key: .Char { ch: 91u32 }, mods: cmd_shift, reflex: .PrevVein }) // Cmd+Shift+[
+    out.push(Binding { key: .Char { ch: 123u32 }, mods: cmd_shift, reflex: .PrevVein }) // Cmd+Shift+{
+    out.push(Binding { key: .Char { ch: 61u32 }, mods: cmd, reflex: .Dilate })         // Cmd+=
+    out.push(Binding { key: .Char { ch: 43u32 }, mods: cmd, reflex: .Dilate })         // Cmd++
+    out.push(Binding { key: .Char { ch: 61u32 }, mods: cmd_shift, reflex: .Dilate })   // Cmd+Shift+=
+    out.push(Binding { key: .Char { ch: 43u32 }, mods: cmd_shift, reflex: .Dilate })   // Cmd+Shift++
+    out.push(Binding { key: .Char { ch: 45u32 }, mods: cmd, reflex: .Constrict })      // Cmd+-
+    out.push(Binding { key: .Char { ch: 48u32 }, mods: cmd, reflex: .Normalize })      // Cmd+0
+    out.push(Binding { key: .PageUp, mods: shift, reflex: .ScrollPageUp })             // Shift+PageUp
+    out.push(Binding { key: .PageDown, mods: shift, reflex: .ScrollPageDown })         // Shift+PageDown
+    out.push(Binding { key: .Home, mods: shift, reflex: .ScrollToTop })                // Shift+Home
+    out.push(Binding { key: .Home, mods: cmd, reflex: .ScrollToTop })                  // Cmd+Home
+    out.push(Binding { key: .End, mods: shift, reflex: .ScrollToBottom })              // Shift+End
+    out.push(Binding { key: .End, mods: cmd, reflex: .ScrollToBottom })                // Cmd+End
+    out.push(Binding { key: .Char { ch: 107u32 }, mods: cmd, reflex: .Flush })         // Cmd+k
+    out
+}
+
+/// Match `(key, mods)` against a binding table in order (first match wins).
+///
+/// Modifier sets must match exactly. ASCII letters in `ui.KeyIn.Char` are
+/// matched case-insensitively because `mods.shift` distinguishes shifted chords.
+pub fn match_binding(bindings: [Binding], key: ui.KeyIn, mods: ui.Mods) -> Option<Reflex> {
+    let want_mods: u16 = ui.mods_to_bits(mods)
+    let norm_key: ui.KeyIn = normalize_binding_key(key)
+    for b in bindings {
+        if ui.mods_to_bits(b.mods) == want_mods && normalize_binding_key(b.key) == norm_key {
+            return .Some(b.reflex)
+        }
+    }
+    .None
+}
+
+/// Convert `ui.Mods` to `vt.KeyMods` via `ui.mods_to_bits` and `vt.KeyMods.from_ui_bits`.
+pub fn mods_to_vt(mods: ui.Mods) -> vt.KeyMods {
+    vt.KeyMods.from_ui_bits(ui.mods_to_bits(mods).to_u8())
+}
+
+/// Convert `ui.Mods` to `vt.KeyMods`, tagging which physical Option/Alt side was held.
+pub fn mods_to_vt_with_side(mods: ui.Mods, alt_side: vt.KeySide) -> vt.KeyMods {
+    mods_to_vt(mods).with_alt_side(alt_side)
+}
+
+/// Translate a `ui.KeyIn` into a logical `vt.Key`, or `.None` for unmapped keys
+/// (`Hotkey`, out-of-range function keys, or invalid Unicode scalars).
+pub fn key_in_to_vt(key: ui.KeyIn) -> Option<vt.Key> {
+    match key {
+        .Tab => .Some(.Tab),
+        .Enter => .Some(.Enter),
+        .Escape => .Some(.Escape),
+        .Backspace => .Some(.Backspace),
+        .Space => .Some(.Char(32u32)),
+        .Insert => .Some(.Insert),
+        .Delete => .Some(.Delete),
+        .Home => .Some(.Home),
+        .End => .Some(.End),
+        .PageUp => .Some(.PageUp),
+        .PageDown => .Some(.PageDown),
+        .Left => .Some(.Left),
+        .Right => .Some(.Right),
+        .Up => .Some(.Up),
+        .Down => .Some(.Down),
+        .F { n } => {
+            if n >= 1u8 && n <= 35u8 {
+                .Some(.F(n))
+            } else {
+                .None
+            }
+        },
+        .Char { ch } => {
+            if is_valid_key_scalar(ch) {
+                .Some(.Char(ch))
+            } else {
+                .None
+            }
+        },
+        .Hotkey { .. } => .None,
+    }
+}
+
+/// Translate `(ui.KeyIn, ui.Mods, vt.KeyAction)` into a `vt.KeyEvent`.
+pub fn key_to_vt_event(
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    action: vt.KeyAction,
+) -> Option<vt.KeyEvent> {
+    key_to_vt_event_with_side(key, mods, action, .Either)
+}
+
+/// Translate `(ui.KeyIn, ui.Mods, vt.KeyAction, vt.KeySide)` into a `vt.KeyEvent`.
+pub fn key_to_vt_event_with_side(
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    action: vt.KeyAction,
+    alt_side: vt.KeySide,
+) -> Option<vt.KeyEvent> {
+    let vt_mods: vt.KeyMods = mods_to_vt_with_side(mods, alt_side)
+    let plain_text_ok: bool = !(action is .Release) && !vt_mods.ctrl && !vt_mods.alt && !vt_mods.super_key
+
+    match key {
+        .Char { ch } => {
+            if !is_valid_key_scalar(ch) {
+                return .None
+            }
+            let base_cp: u32 = ch
+            let shifted_key: Option<u32> = .None
+            let text_cp: u32 = ch
+            if vt_mods.shift {
+                if ch >= 65u32 && ch <= 90u32 {
+                    base_cp = ch + 32u32
+                    shifted_key = .Some(ch)
+                    text_cp = ch
+                } else if ch >= 97u32 && ch <= 122u32 {
+                    base_cp = ch
+                    shifted_key = .Some(ch - 32u32)
+                    text_cp = ch - 32u32
+                }
+            }
+            let text: str = if plain_text_ok && is_printable_scalar(text_cp) {
+                scalar_to_str(text_cp)
+            } else {
+                ""
+            }
+            .Some(vt.KeyEvent {
+                key: .Char(base_cp),
+                mods: vt_mods,
+                action,
+                text,
+                shifted_key,
+                base_layout_key: .None,
+            })
+        },
+        .Space => {
+            let text: str = if plain_text_ok { " " } else { "" }
+            .Some(vt.KeyEvent {
+                key: .Char(32u32),
+                mods: vt_mods,
+                action,
+                text,
+                shifted_key: .None,
+                base_layout_key: .None,
+            })
+        },
+        _ => {
+            let .Some(vt_key) = key_in_to_vt(key) else {
+                return .None
+            }
+            .Some(vt.KeyEvent {
+                key: vt_key,
+                mods: vt_mods,
+                action,
+                text: "",
+                shifted_key: .None,
+                base_layout_key: .None,
+            })
+        },
+    }
+}
+
+/// Map a `ui.Button` to a `vt.MouseButton`.
+pub fn button_to_vt(button: ui.Button) -> vt.MouseButton {
+    match button {
+        .Left => .Left,
+        .Middle => .Middle,
+        .Right => .Right,
+    }
+}
+
+/// Translate a pointer `ui.InputKind` (`Down`, `Up`, `Move`, `Wheel`) and logical
+/// coordinates `(x, y)` into a `vt.MouseEvent` clamped to `grid_size`.
+pub fn pointer_to_vt(
+    kind: ui.InputKind,
+    x: f32,
+    y: f32,
+    mods: ui.Mods,
+    held_button: Option<ui.Button>,
+    metrics: GridMetrics,
+    grid_size: vt.GridSize,
+) -> Option<vt.MouseEvent> {
+    if !metrics.is_valid() || grid_size.rows == 0u64 || grid_size.cols == 0u64 {
+        return .None
+    }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        return .None
+    }
+
+    let (button, action): (vt.MouseButton, vt.MouseAction) = match kind {
+        .Down { button, .. } => (button_to_vt(button), .Press),
+        .Up { button } => (button_to_vt(button), .Release),
+        .Move => {
+            let b: vt.MouseButton = match held_button {
+                .Some(btn) => button_to_vt(btn),
+                .None => .None,
+            }
+            (b, .Move)
+        },
+        .Wheel { dx, dy, .. } => {
+            let .Some(wheel_btn) = wheel_deltas_to_button(dx, dy) else {
+                return .None
+            }
+            (wheel_btn, .Press)
+        },
+        _ => return .None,
+    }
+
+    let rel_x: f32 = x - metrics.origin_x
+    let rel_y: f32 = y - metrics.origin_y
+    if rel_x < 0.0f32 {
+        rel_x = 0.0f32
+    }
+    if rel_y < 0.0f32 {
+        rel_y = 0.0f32
+    }
+
+    let max_w: f32 = grid_size.cols.to_f32() * metrics.cell_width
+    let max_h: f32 = grid_size.rows.to_f32() * metrics.cell_height
+    let clamped_x: f32 = if rel_x > max_w { max_w } else { rel_x }
+    let clamped_y: f32 = if rel_y > max_h { max_h } else { rel_y }
+
+    let col_raw: u64 = std.f32.floor(clamped_x / metrics.cell_width).to_u64()
+    let row_raw: u64 = std.f32.floor(clamped_y / metrics.cell_height).to_u64()
+    let col: u64 = if col_raw >= grid_size.cols { grid_size.cols - 1u64 } else { col_raw }
+    let row: u64 = if row_raw >= grid_size.rows { grid_size.rows - 1u64 } else { row_raw }
+
+    let px_x: u32 = std.f32.floor(clamped_x * metrics.scale).to_u32_sat()
+    let px_y: u32 = std.f32.floor(clamped_y * metrics.scale).to_u32_sat()
+
+    .Some(vt.MouseEvent {
+        button,
+        action,
+        mods: mods_to_vt(mods),
+        col,
+        row,
+        px_x,
+        px_y,
+    })
+}
+
+/// Process one key event: match reflex bindings first, otherwise encode for the child
+/// through `vt.Terminal.encode_key` honouring `option_as_alt`.
+pub fn handle_key(
+    term: vt.Terminal,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    action: vt.KeyAction,
+    option_as_alt: vt.OptionAsAlt,
+    bindings: [Binding],
+) -> Impulse {
+    handle_key_with_side(term, key, mods, action, .Either, option_as_alt, bindings)
+}
+
+/// Process one key event with an explicit physical Option/Alt key side.
+pub fn handle_key_with_side(
+    term: vt.Terminal,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    action: vt.KeyAction,
+    alt_side: vt.KeySide,
+    option_as_alt: vt.OptionAsAlt,
+    bindings: [Binding],
+) -> Impulse {
+    if match_binding(bindings, key, mods) is .Some(reflex) {
+        return match action {
+            .Press => .Reflex(reflex),
+            .Repeat => if reflex.is_repeatable() { .Reflex(reflex) } else { .None },
+            .Release => .None,
+        }
+    }
+
+    let .Some(vt_ev) = key_to_vt_event_with_side(key, mods, action, alt_side) else {
+        return .None
+    }
+
+    let encoded: std.bytes.Bytes = term.encode_key(vt_ev, option_as_alt)
+    bytes_to_impulse(move encoded)
+}
+
+/// Translate and encode one pointer event through `vt.Terminal.encode_mouse`,
+/// honouring the terminal's active mouse tracking and encoding modes.
+pub fn handle_pointer(
+    term: vt.Terminal,
+    kind: ui.InputKind,
+    x: f32,
+    y: f32,
+    mods: ui.Mods,
+    held_button: Option<ui.Button>,
+    metrics: GridMetrics,
+) -> Impulse {
+    let .Some(mouse_ev) = pointer_to_vt(kind, x, y, mods, held_button, metrics, term.size()) else {
+        return .None
+    }
+    let encoded: std.bytes.Bytes = term.encode_mouse(mouse_ev)
+    bytes_to_impulse(move encoded)
+}
+
+/// Unified `ui.InputEvent` dispatcher for `ui.View.on_input`.
+///
+/// Updates `pointer` across button press/release/cancel/blur, matches reflex
+/// bindings before forwarding keys, and encodes mouse, text, and focus events.
+pub fn handle_input_event(
+    term: vt.Terminal,
+    ev: ui.InputEvent,
+    metrics: GridMetrics,
+    option_as_alt: vt.OptionAsAlt,
+    bindings: [Binding],
+    mut pointer: PointerState,
+) -> Impulse {
+    match ev.kind {
+        .Key { key, repeat } => {
+            let act: vt.KeyAction = if repeat { .Repeat } else { .Press }
+            handle_key(term, key, ev.mods, act, option_as_alt, bindings)
+        },
+        .KeyUp { key } => {
+            handle_key(term, key, ev.mods, .Release, option_as_alt, bindings)
+        },
+        .Text { text } => {
+            if text.is_empty() {
+                .None
+            } else {
+                .Bytes(std.bytes.of_str(text))
+            }
+        },
+        .Down { button, clicks } => {
+            pointer.held_button = .Some(button)
+            handle_pointer(term, .Down { button, clicks }, ev.x, ev.y, ev.mods, pointer.held_button, metrics)
+        },
+        .Up { button } => {
+            if pointer.held_button == .Some(button) {
+                pointer.held_button = .None
+            }
+            handle_pointer(term, .Up { button }, ev.x, ev.y, ev.mods, pointer.held_button, metrics)
+        },
+        .Move => {
+            handle_pointer(term, .Move, ev.x, ev.y, ev.mods, pointer.held_button, metrics)
+        },
+        .Wheel { dx, dy, precise } => {
+            handle_pointer(term, .Wheel { dx, dy, precise }, ev.x, ev.y, ev.mods, pointer.held_button, metrics)
+        },
+        .Focus => {
+            bytes_to_impulse(term.encode_focus(true))
+        },
+        .Blur => {
+            pointer.reset()
+            bytes_to_impulse(term.encode_focus(false))
+        },
+        .Cancel => {
+            pointer.reset()
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn bytes_to_impulse(move encoded: std.bytes.Bytes) -> Impulse {
+    if encoded.len() == 0u64 {
+        .None
+    } else {
+        .Bytes(encoded.into_vec())
+    }
+}
+
+priv fn normalize_binding_key(key: ui.KeyIn) -> ui.KeyIn {
+    match key {
+        .Char { ch } => {
+            if ch >= 65u32 && ch <= 90u32 {
+                .Char { ch: ch + 32u32 }
+            } else {
+                key
+            }
+        },
+        _ => key,
+    }
+}
+
+priv fn is_valid_key_scalar(ch: u32) -> bool {
+    ch != 0u32 && ch <= 0x10FFFFu32 && (ch < 0xD800u32 || ch > 0xDFFFu32)
+}
+
+priv fn is_printable_scalar(ch: u32) -> bool {
+    ch >= 0x20u32 && ch != 0x7Fu32
+}
+
+priv fn scalar_to_str(cp: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = b.push_scalar(cp)
+    b.into_str_lossy()
+}
+
+priv fn wheel_deltas_to_button(dx: f32, dy: f32) -> Option<vt.MouseButton> {
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) {
+        return .None
+    }
+    if dx == 0.0f32 && dy == 0.0f32 {
+        return .None
+    }
+    let ax: f32 = std.f32.abs(dx)
+    let ay: f32 = std.f32.abs(dy)
+    if ay >= ax && dy != 0.0f32 {
+        if dy < 0.0f32 { .Some(.WheelUp) } else { .Some(.WheelDown) }
+    } else if dx < 0.0f32 {
+        .Some(.WheelLeft)
+    } else {
+        .Some(.WheelRight)
+    }
+}
+
+// ============================================================================
+// Tests (windowless: driven directly against vt.Terminal)
+// ============================================================================
+
+test "mods conversion maps ui.Mods bits and alt side to vt.KeyMods" {
+    let empty: ui.Mods = ui.Mods {}
+    let vt_empty: vt.KeyMods = mods_to_vt(empty)
+    assert vt_empty == vt.KeyMods.none()
+    assert vt_empty.to_ui_bits() == 0u8
+
+    let all: ui.Mods = ui.Mods { cmd: true, shift: true, opt: true, ctrl: true }
+    let vt_all: vt.KeyMods = mods_to_vt(all)
+    assert vt_all.shift == true
+    assert vt_all.alt == true
+    assert vt_all.ctrl == true
+    assert vt_all.super_key == true
+    assert vt_all.alt_side == .Either
+    assert vt_all.to_ui_bits() == ui.mods_to_bits(all).to_u8()
+
+    let left_opt: vt.KeyMods = mods_to_vt_with_side(ui.Mods { opt: true }, .Left)
+    assert left_opt.alt == true
+    assert left_opt.alt_side == .Left
+    assert left_opt.to_ui_bits() == ui.tokens.MOD_ALT
+}
+
+test "plain letters, shifted letters, space, unicode, and editing keys encode to exact bytes" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    let bindings: Vec<Binding> = default_bindings()
+    let bv: [Binding] = bindings.view_of()
+    let none_mods: ui.Mods = ui.Mods {}
+    let shift_mods: ui.Mods = ui.Mods { shift: true }
+
+    assert handle_key(term, .Char { ch: 97u32 }, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("a"))
+    assert handle_key(term, .Char { ch: 122u32 }, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("z"))
+    assert handle_key(term, .Char { ch: 48u32 }, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("0"))
+
+    // Shifted letter works whether the host already uppercased ch or left it lowercase.
+    assert handle_key(term, .Char { ch: 65u32 }, shift_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("A"))
+    assert handle_key(term, .Char { ch: 97u32 }, shift_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("A"))
+
+    // Space and non-ASCII Unicode scalar.
+    assert handle_key(term, .Space, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str(" "))
+    assert handle_key(term, .Char { ch: 0x00E9u32 }, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("é"))
+    assert handle_key(term, .Char { ch: 0x03C0u32 }, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("π"))
+
+    // Editing / control keys.
+    assert handle_key(term, .Enter, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\r"))
+    assert handle_key(term, .Tab, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\t"))
+    assert handle_key(term, .Tab, shift_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\x1b[Z"))
+    assert handle_key(term, .Backspace, none_mods, .Press, .None, bv)
+        == .Bytes([127u8])
+    assert handle_key(term, .Backspace, ui.Mods { ctrl: true }, .Press, .None, bv)
+        == .Bytes([8u8])
+    assert handle_key(term, .Escape, none_mods, .Press, .None, bv)
+        == .Bytes([27u8])
+    assert handle_key(term, .Insert, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\x1b[2~"))
+    assert handle_key(term, .Delete, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\x1b[3~"))
+    assert handle_key(term, .PageUp, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\x1b[5~"))
+    assert handle_key(term, .PageDown, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\x1b[6~"))
+
+    // Key release in legacy mode produces nothing; unmapped keys produce nothing.
+    assert handle_key(term, .Char { ch: 97u32 }, none_mods, .Release, .None, bv) == .None
+    assert handle_key(term, .Hotkey { id: 1u32 }, none_mods, .Press, .None, bv) == .None
+    assert handle_key(term, .F { n: 0u8 }, none_mods, .Press, .None, bv) == .None
+    assert handle_key(term, .F { n: 36u8 }, none_mods, .Press, .None, bv) == .None
+    assert handle_key(term, .Char { ch: 0u32 }, none_mods, .Press, .None, bv) == .None
+    assert handle_key(term, .Char { ch: 0xD800u32 }, none_mods, .Press, .None, bv) == .None
+
+    // Line-feed / newline mode (LNM, CSI 20 h) turns Enter into CRLF.
+    term.feed_str("\x1b[20h")
+    assert handle_key(term, .Enter, none_mods, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\r\n"))
+}
+
+test "ctrl-letters encode to C0 control bytes and are not swallowed by Cmd reflexes" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    let bindings: Vec<Binding> = default_bindings()
+    let bv: [Binding] = bindings.view_of()
+    let ctrl: ui.Mods = ui.Mods { ctrl: true }
+
+    assert handle_key(term, .Char { ch: 97u32 }, ctrl, .Press, .None, bv) == .Bytes([1u8])   // Ctrl+a
+    assert handle_key(term, .Char { ch: 99u32 }, ctrl, .Press, .None, bv) == .Bytes([3u8])   // Ctrl+c (SIGINT, not Aspirate)
+    assert handle_key(term, .Char { ch: 100u32 }, ctrl, .Press, .None, bv) == .Bytes([4u8])  // Ctrl+d
+    assert handle_key(term, .Char { ch: 107u32 }, ctrl, .Press, .None, bv) == .Bytes([11u8]) // Ctrl+k (not Flush)
+    assert handle_key(term, .Char { ch: 108u32 }, ctrl, .Press, .None, bv) == .Bytes([12u8]) // Ctrl+l
+    assert handle_key(term, .Char { ch: 116u32 }, ctrl, .Press, .None, bv) == .Bytes([20u8]) // Ctrl+t (not Draw)
+    assert handle_key(term, .Char { ch: 118u32 }, ctrl, .Press, .None, bv) == .Bytes([22u8]) // Ctrl+v (not Transfuse)
+    assert handle_key(term, .Char { ch: 119u32 }, ctrl, .Press, .None, bv) == .Bytes([23u8]) // Ctrl+w (not Clamp)
+    assert handle_key(term, .Char { ch: 122u32 }, ctrl, .Press, .None, bv) == .Bytes([26u8]) // Ctrl+z
+    assert handle_key(term, .Char { ch: 91u32 }, ctrl, .Press, .None, bv) == .Bytes([27u8])  // Ctrl+[
+    assert handle_key(term, .Space, ctrl, .Press, .None, bv) == .Bytes([0u8])                // Ctrl+Space -> NUL
+}
+
+test "arrows and home/end encode in both normal and application cursor-key modes" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    let bindings: Vec<Binding> = default_bindings()
+    let bv: [Binding] = bindings.view_of()
+    let none_mods: ui.Mods = ui.Mods {}
+
+    // Normal cursor-key mode (DECCKM reset, default).
+    assert term.modes().app_cursor == false
+    assert handle_key(term, .Up, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[A"))
+    assert handle_key(term, .Down, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[B"))
+    assert handle_key(term, .Right, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[C"))
+    assert handle_key(term, .Left, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[D"))
+    assert handle_key(term, .Home, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[H"))
+    assert handle_key(term, .End, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[F"))
+
+    // Enable DECCKM (application cursor-key mode: CSI ? 1 h).
+    term.feed_str("\x1b[?1h")
+    assert term.modes().app_cursor == true
+    assert handle_key(term, .Up, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1bOA"))
+    assert handle_key(term, .Down, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1bOB"))
+    assert handle_key(term, .Right, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1bOC"))
+    assert handle_key(term, .Left, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1bOD"))
+    assert handle_key(term, .Home, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1bOH"))
+    assert handle_key(term, .End, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1bOF"))
+
+    // Modified arrows always use CSI 1 ; <mod> <final>, even in app cursor mode.
+    assert handle_key(term, .Up, ui.Mods { shift: true }, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\x1b[1;2A"))
+    assert handle_key(term, .Right, ui.Mods { opt: true }, .Press, .Both, bv)
+        == .Bytes(std.bytes.of_str("\x1b[1;3C"))
+    assert handle_key(term, .Left, ui.Mods { ctrl: true }, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\x1b[1;5D"))
+
+    // Disable DECCKM (CSI ? 1 l) returns to CSI sequences.
+    term.feed_str("\x1b[?1l")
+    assert term.modes().app_cursor == false
+    assert handle_key(term, .Up, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[A"))
+}
+
+test "function keys F1..F12 and modified function keys encode to exact VT sequences" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    let bindings: Vec<Binding> = default_bindings()
+    let bv: [Binding] = bindings.view_of()
+    let none_mods: ui.Mods = ui.Mods {}
+
+    assert handle_key(term, .F { n: 1u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1bOP"))
+    assert handle_key(term, .F { n: 2u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1bOQ"))
+    assert handle_key(term, .F { n: 3u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1bOR"))
+    assert handle_key(term, .F { n: 4u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1bOS"))
+    assert handle_key(term, .F { n: 5u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[15~"))
+    assert handle_key(term, .F { n: 6u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[17~"))
+    assert handle_key(term, .F { n: 7u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[18~"))
+    assert handle_key(term, .F { n: 8u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[19~"))
+    assert handle_key(term, .F { n: 9u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[20~"))
+    assert handle_key(term, .F { n: 10u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[21~"))
+    assert handle_key(term, .F { n: 11u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[23~"))
+    assert handle_key(term, .F { n: 12u8 }, none_mods, .Press, .None, bv) == .Bytes(std.bytes.of_str("\x1b[24~"))
+
+    assert handle_key(term, .F { n: 1u8 }, ui.Mods { shift: true }, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\x1b[1;2P"))
+    assert handle_key(term, .F { n: 5u8 }, ui.Mods { ctrl: true }, .Press, .None, bv)
+        == .Bytes(std.bytes.of_str("\x1b[15;5~"))
+}
+
+test "alt and macOS option_as_alt modes honour marrow.option_as_alt and key side" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    let bindings: Vec<Binding> = default_bindings()
+    let bv: [Binding] = bindings.view_of()
+    let opt: ui.Mods = ui.Mods { opt: true }
+    let ctrl_opt: ui.Mods = ui.Mods { ctrl: true, opt: true }
+
+    // OptionAsAlt.None (marrow default): Option does NOT send ESC prefix.
+    let m_default: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+    assert m_default.option_as_alt == .None
+    assert handle_key(term, .Char { ch: 98u32 }, opt, .Press, m_default.option_as_alt, bv)
+        == .Bytes(std.bytes.of_str("b"))
+    assert handle_key(term, .Enter, opt, .Press, m_default.option_as_alt, bv)
+        == .Bytes(std.bytes.of_str("\r"))
+    assert handle_key(term, .Backspace, opt, .Press, m_default.option_as_alt, bv)
+        == .Bytes([127u8])
+
+    // OptionAsAlt.Both: Option sends ESC prefix for letters, special keys, and Ctrl+Alt.
+    let parsed_both: ichor.marrow.ParseResult = ichor.marrow.parse("option_as_alt = both")?
+    assert handle_key(term, .Char { ch: 98u32 }, opt, .Press, parsed_both.marrow.option_as_alt, bv)
+        == .Bytes(std.bytes.of_str("\x1bb"))
+    assert handle_key(term, .Char { ch: 102u32 }, opt, .Press, parsed_both.marrow.option_as_alt, bv)
+        == .Bytes(std.bytes.of_str("\x1bf"))
+    assert handle_key(term, .Enter, opt, .Press, parsed_both.marrow.option_as_alt, bv)
+        == .Bytes(std.bytes.of_str("\x1b\r"))
+    assert handle_key(term, .Backspace, opt, .Press, parsed_both.marrow.option_as_alt, bv)
+        == .Bytes([27u8, 127u8])
+    assert handle_key(term, .Char { ch: 97u32 }, ctrl_opt, .Press, parsed_both.marrow.option_as_alt, bv)
+        == .Bytes([27u8, 1u8])
+
+    // OptionAsAlt.Left: Left (and unspecified Either) act as Alt; Right does not.
+    assert handle_key_with_side(term, .Char { ch: 98u32 }, opt, .Press, .Left, .Left, bv)
+        == .Bytes(std.bytes.of_str("\x1bb"))
+    assert handle_key_with_side(term, .Char { ch: 98u32 }, opt, .Press, .Either, .Left, bv)
+        == .Bytes(std.bytes.of_str("\x1bb"))
+    assert handle_key_with_side(term, .Char { ch: 98u32 }, opt, .Press, .Right, .Left, bv)
+        == .Bytes(std.bytes.of_str("b"))
+
+    // OptionAsAlt.Right: Right (and unspecified Either) act as Alt; Left does not.
+    assert handle_key_with_side(term, .Char { ch: 98u32 }, opt, .Press, .Right, .Right, bv)
+        == .Bytes(std.bytes.of_str("\x1bb"))
+    assert handle_key_with_side(term, .Char { ch: 98u32 }, opt, .Press, .Either, .Right, bv)
+        == .Bytes(std.bytes.of_str("\x1bb"))
+    assert handle_key_with_side(term, .Char { ch: 98u32 }, opt, .Press, .Left, .Right, bv)
+        == .Bytes(std.bytes.of_str("b"))
+}
+
+test "every reflex binding is matched first and never leaks bytes to the child" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    // Enable Kitty report-all + event-types (CSI = 15 u) so any leaked key
+    // (including Release) would otherwise emit non-empty CSI-u bytes.
+    term.feed_str("\x1b[=15u")
+
+    let bindings: Vec<Binding> = default_bindings()
+    let bv: [Binding] = bindings.view_of()
+    let cmd: ui.Mods = ui.Mods { cmd: true }
+    let cmd_shift: ui.Mods = ui.Mods { cmd: true, shift: true }
+    let shift: ui.Mods = ui.Mods { shift: true }
+
+    // Explicitly verify every required reflex.
+    assert handle_key(term, .Char { ch: 99u32 }, cmd, .Press, .Both, bv) == .Reflex(.Aspirate)
+    assert handle_key(term, .Char { ch: 118u32 }, cmd, .Press, .Both, bv) == .Reflex(.Transfuse)
+    assert handle_key(term, .Char { ch: 116u32 }, cmd, .Press, .Both, bv) == .Reflex(.Draw)
+    assert handle_key(term, .Char { ch: 119u32 }, cmd, .Press, .Both, bv) == .Reflex(.Clamp)
+    assert handle_key(term, .Char { ch: 93u32 }, cmd_shift, .Press, .Both, bv) == .Reflex(.NextVein)
+    assert handle_key(term, .Char { ch: 125u32 }, cmd_shift, .Press, .Both, bv) == .Reflex(.NextVein)
+    assert handle_key(term, .Char { ch: 91u32 }, cmd_shift, .Press, .Both, bv) == .Reflex(.PrevVein)
+    assert handle_key(term, .Char { ch: 123u32 }, cmd_shift, .Press, .Both, bv) == .Reflex(.PrevVein)
+    assert handle_key(term, .Char { ch: 61u32 }, cmd, .Press, .Both, bv) == .Reflex(.Dilate)
+    assert handle_key(term, .Char { ch: 43u32 }, cmd, .Press, .Both, bv) == .Reflex(.Dilate)
+    assert handle_key(term, .Char { ch: 61u32 }, cmd_shift, .Press, .Both, bv) == .Reflex(.Dilate)
+    assert handle_key(term, .Char { ch: 43u32 }, cmd_shift, .Press, .Both, bv) == .Reflex(.Dilate)
+    assert handle_key(term, .Char { ch: 45u32 }, cmd, .Press, .Both, bv) == .Reflex(.Constrict)
+    assert handle_key(term, .Char { ch: 48u32 }, cmd, .Press, .Both, bv) == .Reflex(.Normalize)
+    assert handle_key(term, .PageUp, shift, .Press, .Both, bv) == .Reflex(.ScrollPageUp)
+    assert handle_key(term, .PageDown, shift, .Press, .Both, bv) == .Reflex(.ScrollPageDown)
+    assert handle_key(term, .Home, shift, .Press, .Both, bv) == .Reflex(.ScrollToTop)
+    assert handle_key(term, .Home, cmd, .Press, .Both, bv) == .Reflex(.ScrollToTop)
+    assert handle_key(term, .End, shift, .Press, .Both, bv) == .Reflex(.ScrollToBottom)
+    assert handle_key(term, .End, cmd, .Press, .Both, bv) == .Reflex(.ScrollToBottom)
+    assert handle_key(term, .Char { ch: 107u32 }, cmd, .Press, .Both, bv) == .Reflex(.Flush)
+
+    // Case-insensitive ASCII match under same mods; wrong mods do not match.
+    assert handle_key(term, .Char { ch: 67u32 }, cmd, .Press, .Both, bv) == .Reflex(.Aspirate)
+    assert match_binding(bv, .Char { ch: 99u32 }, cmd_shift).is_none()
+
+    // Every binding in the table is intercepted on Press, Repeat (only if repeatable),
+    // and swallowed on Release (never reaching the child even under Kitty event-types).
+    for b in bindings {
+        assert handle_key(term, b.key, b.mods, .Press, .Both, bv) == .Reflex(b.reflex)
+        let rep: Impulse = handle_key(term, b.key, b.mods, .Repeat, .Both, bv)
+        if b.reflex.is_repeatable() {
+            assert rep == .Reflex(b.reflex)
+        } else {
+            assert rep == .None
+        }
+        assert handle_key(term, b.key, b.mods, .Release, .Both, bv) == .None
+    }
+
+    // Sanity check: an unbound key in the same Kitty mode DOES emit release bytes.
+    assert handle_key(term, .Char { ch: 120u32 }, ui.Mods {}, .Release, .Both, bv)
+        == .Bytes(std.bytes.of_str("\x1b[120;1:3u"))
+}
+
+test "binding table is pure data and can be overridden or replaced" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    let custom: Vec<Binding> = Vec.new<Binding>()
+    let ctrl_shift: ui.Mods = ui.Mods { ctrl: true, shift: true }
+    custom.push(Binding { key: .Char { ch: 99u32 }, mods: ctrl_shift, reflex: .Aspirate })
+    custom.push(Binding { key: .Char { ch: 118u32 }, mods: ctrl_shift, reflex: .Transfuse })
+    let cv: [Binding] = custom.view_of()
+
+    // Custom bindings match.
+    assert handle_key(term, .Char { ch: 99u32 }, ctrl_shift, .Press, .None, cv) == .Reflex(.Aspirate)
+    assert handle_key(term, .Char { ch: 118u32 }, ctrl_shift, .Press, .None, cv) == .Reflex(.Transfuse)
+
+    // Default Cmd+c is no longer bound in the custom table, so it reaches vt.encode_key.
+    let cmd: ui.Mods = ui.Mods { cmd: true }
+    assert match_binding(cv, .Char { ch: 99u32 }, cmd).is_none()
+    assert handle_key(term, .Char { ch: 99u32 }, cmd, .Press, .None, cv)
+        == .Bytes(std.bytes.of_str("c"))
+
+    // Earlier entry wins when overriding a chord at the front of the list.
+    let overridden: Vec<Binding> = Vec.new<Binding>()
+    overridden.push(Binding { key: .Char { ch: 107u32 }, mods: cmd, reflex: .Clamp })
+    for b in default_bindings() {
+        overridden.push(b)
+    }
+    assert handle_key(term, .Char { ch: 107u32 }, cmd, .Press, .None, overridden.view_of())
+        == .Reflex(.Clamp)
+}
+
+test "mouse pointer events honour tracking modes X10, Normal, Button, Any and encodings" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    let metrics: GridMetrics = GridMetrics {
+        origin_x: 8.0f32,
+        origin_y: 8.0f32,
+        cell_width: 10.0f32,
+        cell_height: 20.0f32,
+        scale: 1.0f32,
+    }
+    let none_mods: ui.Mods = ui.Mods {}
+    // (x=53, y=58) -> rel (45, 50) -> col=4 (1-based 5), row=2 (1-based 3).
+    let x: f32 = 53.0f32
+    let y: f32 = 58.0f32
+
+    // Tracking off (default): all mouse events produce nothing.
+    assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, x, y, none_mods, .Some(.Left), metrics) == .None
+    assert handle_pointer(term, .Up { button: .Left }, x, y, none_mods, .None, metrics) == .None
+    assert handle_pointer(term, .Move, x, y, none_mods, .Some(.Left), metrics) == .None
+    assert handle_pointer(term, .Wheel { dx: 0.0f32, dy: -1.0f32, precise: false }, x, y, none_mods, .None, metrics) == .None
+
+    // X10 tracking (?9) with X10 encoding: press only (32+0, 33+4, 33+2); release/move/wheel suppressed.
+    term.feed_str("\x1b[?9h")
+    assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, x, y, none_mods, .Some(.Left), metrics)
+        == .Bytes([27u8, 91u8, 77u8, 32u8, 37u8, 35u8])
+    assert handle_pointer(term, .Up { button: .Left }, x, y, none_mods, .None, metrics) == .None
+    assert handle_pointer(term, .Move, x, y, none_mods, .Some(.Left), metrics) == .None
+    assert handle_pointer(term, .Wheel { dx: 0.0f32, dy: -1.0f32, precise: false }, x, y, none_mods, .None, metrics) == .None
+
+    // Normal tracking (?1000) + SGR encoding (?1006).
+    term.feed_str("\x1b[?9l\x1b[?1000h\x1b[?1006h")
+    assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, x, y, none_mods, .Some(.Left), metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<0;5;3M"))
+    assert handle_pointer(term, .Up { button: .Left }, x, y, none_mods, .None, metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<0;5;3m"))
+    assert handle_pointer(term, .Down { button: .Middle, clicks: 1u32 }, x, y, none_mods, .Some(.Middle), metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<1;5;3M"))
+    assert handle_pointer(term, .Down { button: .Right, clicks: 1u32 }, x, y, none_mods, .Some(.Right), metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<2;5;3M"))
+    // Shift (4) + Ctrl (16) = 20.
+    assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, x, y, ui.Mods { shift: true, ctrl: true }, .Some(.Left), metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<20;5;3M"))
+    // Wheel directions.
+    assert handle_pointer(term, .Wheel { dx: 0.0f32, dy: -3.0f32, precise: false }, x, y, none_mods, .None, metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<64;5;3M"))
+    assert handle_pointer(term, .Wheel { dx: 0.0f32, dy: 3.0f32, precise: false }, x, y, none_mods, .None, metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<65;5;3M"))
+    assert handle_pointer(term, .Wheel { dx: -2.0f32, dy: 0.0f32, precise: false }, x, y, none_mods, .None, metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<66;5;3M"))
+    assert handle_pointer(term, .Wheel { dx: 2.0f32, dy: 0.0f32, precise: false }, x, y, none_mods, .None, metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<67;5;3M"))
+    // Motion is suppressed in Normal tracking.
+    assert handle_pointer(term, .Move, x, y, none_mods, .Some(.Left), metrics) == .None
+
+    // Button-event tracking (?1002): drags emit motion+button, hover suppressed.
+    term.feed_str("\x1b[?1002h")
+    assert handle_pointer(term, .Move, x, y, none_mods, .None, metrics) == .None
+    assert handle_pointer(term, .Move, x, y, none_mods, .Some(.Left), metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<32;5;3M"))
+
+    // Any-event tracking (?1003): hover emits 32+3=35, right-drag emits 32+2=34.
+    term.feed_str("\x1b[?1003h")
+    assert handle_pointer(term, .Move, x, y, none_mods, .None, metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<35;5;3M"))
+    assert handle_pointer(term, .Move, x, y, none_mods, .Some(.Right), metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<34;5;3M"))
+
+    // SGR-pixel encoding (?1016) reports scaled 0-based physical pixels.
+    term.feed_str("\x1b[?1016h")
+    let retina: GridMetrics = GridMetrics { scale: 2.0f32, ..metrics }
+    // rel (45, 50) * scale 2 -> px (90, 100).
+    assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, x, y, none_mods, .Some(.Left), retina)
+        == .Bytes(std.bytes.of_str("\x1b[<0;90;100M"))
+
+    // URXVT encoding (?1015) uses 1-based cells and button+32 (release = 3+32 = 35).
+    term.feed_str("\x1b[?1016l\x1b[?1006l\x1b[?1015h")
+    assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, x, y, none_mods, .Some(.Left), metrics)
+        == .Bytes(std.bytes.of_str("\x1b[32;5;3M"))
+    assert handle_pointer(term, .Up { button: .Left }, x, y, none_mods, .None, metrics)
+        == .Bytes(std.bytes.of_str("\x1b[35;5;3M"))
+}
+
+test "mouse clamping, invalid metrics, and alternate scroll mode work safely" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    let metrics: GridMetrics = GridMetrics {
+        origin_x: 10.0f32,
+        origin_y: 10.0f32,
+        cell_width: 8.0f32,
+        cell_height: 16.0f32,
+        scale: 1.0f32,
+    }
+    let none_mods: ui.Mods = ui.Mods {}
+
+    term.feed_str("\x1b[?1000h\x1b[?1006h")
+    // Coordinates inside top-left padding clamp to (col=0, row=0) -> 1;1.
+    assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, 0.0f32, 0.0f32, none_mods, .Some(.Left), metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<0;1;1M"))
+    // Coordinates past bottom-right clamp to (col=79, row=23) -> 80;24.
+    assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, 9999.0f32, 9999.0f32, none_mods, .Some(.Left), metrics)
+        == .Bytes(std.bytes.of_str("\x1b[<0;80;24M"))
+
+    // Zero wheel delta, NaN coords, and invalid cell metrics return None without trapping.
+    assert handle_pointer(term, .Wheel { dx: 0.0f32, dy: 0.0f32, precise: false }, 20.0f32, 20.0f32, none_mods, .None, metrics) == .None
+    assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, std.f32.NAN, 20.0f32, none_mods, .Some(.Left), metrics) == .None
+    let bad_metrics: GridMetrics = GridMetrics { cell_width: 0.0f32, cell_height: 16.0f32 }
+    assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, 20.0f32, 20.0f32, none_mods, .Some(.Left), bad_metrics) == .None
+
+    // Alternate scroll mode (?1007) on alternate screen (?1049) with mouse tracking off
+    // emits 3 Up/Down arrow sequences per wheel step (normal or app-cursor).
+    term.feed_str("\x1b[?1000l\x1b[?1049h\x1b[?1007h")
+    assert handle_pointer(term, .Wheel { dx: 0.0f32, dy: -1.0f32, precise: false }, 20.0f32, 20.0f32, none_mods, .None, metrics)
+        == .Bytes(std.bytes.of_str("\x1b[A\x1b[A\x1b[A"))
+    assert handle_pointer(term, .Wheel { dx: 0.0f32, dy: 1.0f32, precise: false }, 20.0f32, 20.0f32, none_mods, .None, metrics)
+        == .Bytes(std.bytes.of_str("\x1b[B\x1b[B\x1b[B"))
+    term.feed_str("\x1b[?1h")
+    assert handle_pointer(term, .Wheel { dx: 0.0f32, dy: -1.0f32, precise: false }, 20.0f32, 20.0f32, none_mods, .None, metrics)
+        == .Bytes(std.bytes.of_str("\x1bOA\x1bOA\x1bOA"))
+}
+
+test "handle_input_event tracks pointer drag state and dispatches keys, text, and focus" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    term.feed_str("\x1b[?1002h\x1b[?1006h\x1b[?1004h")
+
+    let bindings: Vec<Binding> = default_bindings()
+    let bv: [Binding] = bindings.view_of()
+    let metrics: GridMetrics = GridMetrics { cell_width: 10.0f32, cell_height: 20.0f32 }
+    let rect: ui.Rect = ui.Rect { x: 0.0f32, y: 0.0f32, w: 800.0f32, h: 480.0f32 }
+    let ptr: PointerState = PointerState.new()
+
+    // Down sets held_button -> Move drags with Left -> Up clears held_button -> Move suppressed.
+    let ev_down: ui.InputEvent = ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 1u32 },
+        x: 15.0f32,
+        y: 25.0f32,
+        rect,
+        mods: ui.Mods {},
+        time_ns: 1u64,
+    }
+    assert handle_input_event(term, ev_down, metrics, .Both, bv, mut ptr)
+        == .Bytes(std.bytes.of_str("\x1b[<0;2;2M"))
+    assert ptr.held_button == .Some(.Left)
+
+    let ev_drag: ui.InputEvent = ui.InputEvent {
+        kind: .Move,
+        x: 25.0f32,
+        y: 25.0f32,
+        rect,
+        mods: ui.Mods {},
+        time_ns: 2u64,
+    }
+    assert handle_input_event(term, ev_drag, metrics, .Both, bv, mut ptr)
+        == .Bytes(std.bytes.of_str("\x1b[<32;3;2M"))
+
+    let ev_up: ui.InputEvent = ui.InputEvent {
+        kind: .Up { button: .Left },
+        x: 25.0f32,
+        y: 25.0f32,
+        rect,
+        mods: ui.Mods {},
+        time_ns: 3u64,
+    }
+    assert handle_input_event(term, ev_up, metrics, .Both, bv, mut ptr)
+        == .Bytes(std.bytes.of_str("\x1b[<0;3;2m"))
+    assert ptr.held_button.is_none()
+
+    let ev_hover: ui.InputEvent = ui.InputEvent {
+        kind: .Move,
+        x: 35.0f32,
+        y: 25.0f32,
+        rect,
+        mods: ui.Mods {},
+        time_ns: 4u64,
+    }
+    assert handle_input_event(term, ev_hover, metrics, .Both, bv, mut ptr) == .None
+
+    // Reflex binding, Text commit, Focus/Blur (?1004), and Cancel.
+    let ev_aspirate: ui.InputEvent = ui.InputEvent {
+        kind: .Key { key: .Char { ch: 99u32 }, repeat: false },
+        x: 0.0f32,
+        y: 0.0f32,
+        rect,
+        mods: ui.Mods { cmd: true },
+        time_ns: 5u64,
+    }
+    assert handle_input_event(term, ev_aspirate, metrics, .Both, bv, mut ptr) == .Reflex(.Aspirate)
+
+    let ev_text: ui.InputEvent = ui.InputEvent {
+        kind: .Text { text: "hello" },
+        x: 0.0f32,
+        y: 0.0f32,
+        rect,
+        mods: ui.Mods {},
+        time_ns: 6u64,
+    }
+    assert handle_input_event(term, ev_text, metrics, .Both, bv, mut ptr)
+        == .Bytes(std.bytes.of_str("hello"))
+
+    let ev_focus: ui.InputEvent = ui.InputEvent {
+        kind: .Focus,
+        x: 0.0f32,
+        y: 0.0f32,
+        rect,
+        mods: ui.Mods {},
+        time_ns: 7u64,
+    }
+    assert handle_input_event(term, ev_focus, metrics, .Both, bv, mut ptr)
+        == .Bytes(std.bytes.of_str("\x1b[I"))
+
+    ptr.held_button = .Some(.Right)
+    let ev_blur: ui.InputEvent = ui.InputEvent {
+        kind: .Blur,
+        x: 0.0f32,
+        y: 0.0f32,
+        rect,
+        mods: ui.Mods {},
+        time_ns: 8u64,
+    }
+    assert handle_input_event(term, ev_blur, metrics, .Both, bv, mut ptr)
+        == .Bytes(std.bytes.of_str("\x1b[O"))
+    assert ptr.held_button.is_none()
+}
