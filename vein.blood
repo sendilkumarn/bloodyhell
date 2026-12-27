@@ -1,0 +1,843 @@
+namespace ichor.vein
+
+/// Default `TERM` value advertised to spawned child processes.
+pub const DEFAULT_TERM: str = "xterm-256color"
+
+/// Default `COLORTERM` value advertised to spawned child processes.
+pub const DEFAULT_COLORTERM: str = "truecolor"
+
+/// Default timeout (in milliseconds) for `Vein.pump` (0 = non-blocking poll).
+pub const DEFAULT_PUMP_TIMEOUT_MS: i64 = 0i64
+
+/// Upper bound on bytes drained from the PTY in a single `pump` call so a noisy
+/// child cannot starve the caller's event loop.
+pub const MAX_PUMP_BYTES: u64 = 262144u64
+
+/// Clipboard transfusion requested by the child via `OSC 52`.
+@derive(Eq, Show)
+pub enum ClipboardRequest {
+    /// Write decoded bytes to the named clipboard selection (e.g. `"c"` or `"p"`).
+    Set { selection: str, data: Vec<u8> },
+    /// Explicitly clear the named clipboard selection (`OSC 52;Pc;`).
+    Clear { selection: str },
+    /// Query the named clipboard selection (`OSC 52;Pc;?`), preserving the
+    /// OSC terminator (`Bel` or `St`) for formatting any reply.
+    Query { selection: str, terminator: vt.OscTerminator },
+}
+
+/// Body-level symptoms produced by draining a `Vein`.
+@derive(Eq, Show)
+pub enum Symptom {
+    /// Window/vein title changed (`OSC 0` / `OSC 2`).
+    Titled(str),
+    /// Terminal bell rung (`BEL`, `0x07`).
+    Palpitation,
+    /// Clipboard write, clear, or query request (`OSC 52`).
+    Transfusion(ClipboardRequest),
+    /// Working directory reported by the child (`OSC 7` / `OSC 9;9;`).
+    Cwd(str),
+    /// The child process exited with the given status (emitted at most once).
+    Flatline(pty.ExitStatus),
+}
+
+/// Non-trapping failure modes for writing to or signaling a `Vein`.
+@derive(Copy, Eq, Show)
+pub enum WriteError {
+    /// The vein has no attached PTY (detached or already clamped).
+    Closed,
+    /// The child has exited, reached EOF, or the PTY pipe is broken.
+    BrokenPipe,
+    /// The PTY could not accept data right now without blocking.
+    WouldBlock,
+    /// Another OS-level I/O error occurred.
+    Io(std.sys.IoKind),
+}
+
+/// Live terminal vessel bridging one `pty.Pty` and one `vt.Terminal`.
+///
+/// Structurally linear because it owns an `Option<pty.Pty>`: consume with
+/// `Vein.close(move v)`.
+pub struct Vein {
+    pub terminal: vt.Terminal,
+    priv pty: Option<pty.Pty>,
+    priv winsize: pty.WinSize,
+    priv read_buf: std.bytes.Bytes,
+    priv exit_status: Option<pty.ExitStatus>,
+    priv exit_emitted: bool,
+    priv eof: bool,
+}
+
+/// Clamp `(rows, cols)` into `vt.Terminal`'s valid grid bounds (`1..=4096`).
+pub fn clamp_grid_size(rows: u64, cols: u64) -> vt.GridSize {
+    let r: u64 = clamp_u64(rows, vt.MIN_DIM, vt.MAX_ROWS)
+    let c: u64 = clamp_u64(cols, vt.MIN_DIM, vt.MAX_COLS)
+    vt.GridSize { rows: r, cols: c }
+}
+
+/// Convert a grid size to a `pty.WinSize` with zero pixel dimensions.
+pub fn grid_to_winsize(size: vt.GridSize) -> pty.WinSize {
+    grid_to_winsize_with_pixels(size, .None)
+}
+
+/// Convert a grid size and optional pixel dimensions to a `pty.WinSize`,
+/// clamping safely to `u16` bounds.
+pub fn grid_to_winsize_with_pixels(size: vt.GridSize, pixel_size: Option<vt.PixelSize>) -> pty.WinSize {
+    let clamped: vt.GridSize = clamp_grid_size(size.rows, size.cols)
+    let xpixel: u16 = match pixel_size {
+        .Some(px) => clamp_u32_to_u16(px.width),
+        .None => 0u16,
+    }
+    let ypixel: u16 = match pixel_size {
+        .Some(px) => clamp_u32_to_u16(px.height),
+        .None => 0u16,
+    }
+    pty.WinSize {
+        rows: clamped.rows.to_u16(),
+        cols: clamped.cols.to_u16(),
+        xpixel,
+        ypixel,
+    }
+}
+
+/// Build default `pty.SpawnOptions` for a grid size and optional working directory.
+/// Sets `TERM=xterm-256color` and `COLORTERM=truecolor` on top of the inherited environment.
+pub fn default_spawn_options(size: vt.GridSize, cwd: str) -> pty.SpawnOptions {
+    let env_set: Vec<(str, str)> = Vec.with_capacity(2u64)
+    env_set.push(("TERM", DEFAULT_TERM))
+    env_set.push(("COLORTERM", DEFAULT_COLORTERM))
+    pty.SpawnOptions {
+        cwd: cwd.clone(),
+        env: pty.EnvPolicy.Overlay {
+            set: move env_set,
+            unset: Vec.new<str>(),
+        },
+        size: grid_to_winsize(size),
+        raw_win_args: .None,
+    }
+}
+
+/// Construct a `vt.Terminal` configured from `ichor.marrow.Marrow` at `(rows, cols)`.
+pub fn build_terminal(marrow: ichor.marrow.Marrow, rows: u64, cols: u64) -> vt.Terminal {
+    let size: vt.GridSize = clamp_grid_size(rows, cols)
+    let clot: vt.Scrollback = if marrow.clot_lines == 0u64 {
+        .Disabled
+    } else {
+        .Lines(marrow.clot_lines)
+    }
+    let ser: ichor.serum.Serum = ichor.serum.lookup(marrow.serum) ?? ichor.serum.default_serum()
+    let vt_cfg: vt.Config = vt.Config {
+        size,
+        scrollback: clot,
+        color_scheme: ser.scheme,
+    }
+    let term: vt.Terminal = vt.Terminal.with_config(vt_cfg)
+    term.set_palette(ser.to_palette())
+    apply_cursor_marrow(mut term, marrow.cursor_shape, marrow.cursor_blink)
+    term
+}
+
+/// Resize a `vt.Terminal` with clamped grid dimensions and optional pixel size,
+/// returning the matching `pty.WinSize` for PTY bookkeeping.
+pub fn resize_terminal(
+    mut term: vt.Terminal,
+    rows: u64,
+    cols: u64,
+    pixel_size: Option<vt.PixelSize>,
+) -> pty.WinSize {
+    let size: vt.GridSize = clamp_grid_size(rows, cols)
+    let ws: pty.WinSize = grid_to_winsize_with_pixels(size, pixel_size)
+    if term.size() != size || term.pixel_size() != pixel_size {
+        term.resize_with_pixels(size, pixel_size)
+    }
+    ws
+}
+
+/// Translate one `vt.Event`, pushing body-level symptoms into `out_symptoms` and
+/// terminal-generated reply payloads into `out_replies`.
+pub fn translate_event(
+    move ev: vt.Event,
+    mut out_symptoms: Vec<Symptom>,
+    mut out_replies: Vec<Vec<u8>>,
+) {
+    match ev {
+        .Bell => {
+            out_symptoms.push(.Palpitation)
+        },
+        .Title(title) => {
+            out_symptoms.push(.Titled(move title))
+        },
+        .Cwd(cwd) => {
+            out_symptoms.push(.Cwd(move cwd))
+        },
+        .Reply(bytes) => {
+            if bytes.len() > 0u64 {
+                out_replies.push(bytes.into_vec())
+            }
+        },
+        .OscExt(ext) => {
+            translate_osc_ext(move ext, mut out_symptoms)
+        },
+        .IconTitle(_) => {},
+        .PromptMark(_) => {},
+        .PaletteChanged { .. } => {},
+        .TmuxControl(_) => {},
+    }
+}
+
+/// Drain all queued `vt.Event`s from `term` into `out_symptoms` and `out_replies`.
+pub fn drain_terminal_events(
+    mut term: vt.Terminal,
+    mut out_symptoms: Vec<Symptom>,
+    mut out_replies: Vec<Vec<u8>>,
+) {
+    let raw: Vec<vt.Event> = Vec.new<vt.Event>()
+    term.drain_events(mut raw)
+    for ev in move raw {
+        translate_event(move ev, mut out_symptoms, mut out_replies)
+    }
+}
+
+/// Spawn the shell configured in `marrow` at `(rows, cols)` using default spawn options.
+pub fn Vein.spawn(
+    marrow: ichor.marrow.Marrow,
+    rows: u64,
+    cols: u64,
+) -> Vein needs { pty.PtySys } fails { std.sys.IoError } {
+    let size: vt.GridSize = clamp_grid_size(rows, cols)
+    let opts: pty.SpawnOptions = default_spawn_options(size, "")
+    Vein.spawn_with(marrow, size.rows, size.cols, opts)?
+}
+
+/// Spawn the shell configured in `marrow` at `(rows, cols)` with custom `pty.SpawnOptions`.
+/// The PTY `WinSize` cell dimensions are synchronized with the clamped `(rows, cols)`.
+pub fn Vein.spawn_with(
+    marrow: ichor.marrow.Marrow,
+    rows: u64,
+    cols: u64,
+    options: pty.SpawnOptions,
+) -> Vein needs { pty.PtySys } fails { std.sys.IoError } {
+    let size: vt.GridSize = clamp_grid_size(rows, cols)
+    let ws: pty.WinSize = pty.WinSize {
+        rows: size.rows.to_u16(),
+        cols: size.cols.to_u16(),
+        xpixel: options.size.xpixel,
+        ypixel: options.size.ypixel,
+    }
+    let spawn_opts: pty.SpawnOptions = pty.SpawnOptions {
+        cwd: options.cwd.clone(),
+        env: options.env.clone(),
+        size: ws,
+        raw_win_args: options.raw_win_args.clone(),
+    }
+    let terminal: vt.Terminal = build_terminal(marrow, size.rows, size.cols)
+    if ws.xpixel > 0u16 || ws.ypixel > 0u16 {
+        let px: vt.PixelSize = vt.PixelSize {
+            width: ws.xpixel.to_u32(),
+            height: ws.ypixel.to_u32(),
+        }
+        terminal.resize_with_pixels(size, .Some(px))
+    }
+    let p: pty.Pty = pty.Pty.spawn(marrow.shell, marrow.shell_args.view_of(), spawn_opts)?
+    Vein.new(move terminal, .Some(move p))
+}
+
+/// Construct a `Vein` from a `vt.Terminal` and an optional attached `pty.Pty`.
+/// Pass `.None` to build a detached vein for windowless testing without spawning a child.
+pub fn Vein.new(move terminal: vt.Terminal, move child: Option<pty.Pty>) -> Vein {
+    let size: vt.GridSize = terminal.size()
+    let px: Option<vt.PixelSize> = terminal.pixel_size()
+    let ws: pty.WinSize = grid_to_winsize_with_pixels(size, px)
+    let has_pty: bool = child.is_some()
+    Vein {
+        terminal: move terminal,
+        pty: move child,
+        winsize: ws,
+        read_buf: if has_pty { std.bytes.Bytes.with_capacity(8192u64) } else { std.bytes.Bytes.new() },
+        exit_status: .None,
+        exit_emitted: false,
+        eof: !has_pty,
+    }
+}
+
+/// Pollable OS handle for the PTY master if attached.
+pub fn Vein.wait_handle(v: Vein) -> Option<pty.WaitHandle> {
+    match v.pty {
+        .Some(p) => .Some(p.wait_handle()),
+        .None => .None,
+    }
+}
+
+/// Non-blocking pump: read whatever bytes are currently available from the PTY
+/// and feed them into `v.terminal`, returning total bytes moved.
+/// Never traps on EOF, a dead child, or a closed PTY.
+pub fn Vein.pump(mut v: Vein) -> u64 needs { pty.PtySys, std.os.Libc } {
+    v.pump_within(std.time.millis(DEFAULT_PUMP_TIMEOUT_MS))
+}
+
+/// Wait at most `timeout` for the first chunk of PTY output, then drain any
+/// immediately available bytes (up to `MAX_PUMP_BYTES`) and feed them into
+/// `v.terminal`. Returns total bytes moved; never traps on EOF or dead/closed PTY.
+pub fn Vein.pump_within(
+    mut v: Vein,
+    timeout: std.time.Duration,
+) -> u64 needs { pty.PtySys, std.os.Libc } {
+    let opt_pty: Option<pty.Pty> = move v.pty
+    let .Some(p) = opt_pty else {
+        v.pty = .None
+        return 0u64
+    }
+
+    let total: u64 = 0u64
+    if !v.eof {
+        let step_timeout: std.time.Duration = timeout
+        while total < MAX_PUMP_BYTES {
+            v.read_buf.clear()
+            let outcome: ReadStep = try {
+                let n: u64 = p.read_within(mut v.read_buf, step_timeout)?
+                if n == 0u64 {
+                    .Eof
+                } else {
+                    .Bytes(n)
+                }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .TimedOut | .WouldBlock {
+                        .Quiet
+                    } else {
+                        .Eof
+                    }
+                },
+            }
+            match outcome {
+                .Bytes(n) => {
+                    v.terminal.feed(v.read_buf.view_of())
+                    v.read_buf.clear()
+                    total += n
+                    step_timeout = std.time.nanos(0u64)
+                },
+                .Quiet => {
+                    break
+                },
+                .Eof => {
+                    v.eof = true
+                    break
+                },
+            }
+        }
+    }
+
+    if p.is_eof() {
+        v.eof = true
+    }
+    if v.exit_status.is_none() {
+        if p.try_wait() is .Some(status) {
+            v.exit_status = .Some(status)
+        }
+    }
+
+    v.pty = .Some(move p)
+    total
+}
+
+/// Write raw input bytes to the child PTY.
+/// Never traps on EOF, a dead child, or a closed PTY; returns `.Err(WriteError)`.
+pub fn Vein.write(
+    mut v: Vein,
+    bytes: [u8],
+) -> Result<u64, WriteError> needs { pty.PtySys, std.os.Libc } {
+    let opt_pty: Option<pty.Pty> = move v.pty
+    let .Some(p) = opt_pty else {
+        v.pty = .None
+        return .Err(.Closed)
+    }
+
+    if v.exit_status.is_some() {
+        v.pty = .Some(move p)
+        return .Err(.BrokenPipe)
+    }
+    if p.try_wait() is .Some(status) {
+        v.exit_status = .Some(status)
+        v.pty = .Some(move p)
+        return .Err(.BrokenPipe)
+    }
+    if v.eof || p.is_eof() {
+        v.eof = true
+        v.pty = .Some(move p)
+        return .Err(.BrokenPipe)
+    }
+    if bytes.len() == 0u64 {
+        v.pty = .Some(move p)
+        return .Ok(0u64)
+    }
+
+    let res: Result<u64, WriteError> = try {
+        p.write_all(bytes)?
+        .Ok(bytes.len())
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if v.exit_status.is_none() {
+                if p.try_wait() is .Some(status) {
+                    v.exit_status = .Some(status)
+                }
+            }
+            .Err(map_io_write_error(kind))
+        },
+    }
+
+    v.pty = .Some(move p)
+    res
+}
+
+/// Resize both the `vt.Terminal` and the PTY window size with optional pixel dimensions.
+/// No-ops if neither grid dimensions nor pixel dimensions changed.
+pub fn Vein.resize_with_pixels(
+    mut v: Vein,
+    rows: u64,
+    cols: u64,
+    pixel_size: Option<vt.PixelSize>,
+) needs { pty.PtySys } {
+    let prev_size: vt.GridSize = v.terminal.size()
+    let prev_px: Option<vt.PixelSize> = v.terminal.pixel_size()
+    let ws: pty.WinSize = resize_terminal(mut v.terminal, rows, cols, pixel_size)
+    if v.terminal.size() == prev_size && v.terminal.pixel_size() == prev_px && v.winsize == ws {
+        return
+    }
+    v.winsize = ws
+
+    if v.pty is .Some(p) {
+        if !v.eof && v.exit_status.is_none() {
+            let _: bool = try {
+                p.resize(ws)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+}
+
+/// Drain queued `vt.Event`s from `v.terminal` into body-level `Symptom`s, automatically
+/// sending any terminal `Event.Reply` payloads back to the child PTY and emitting
+/// `Symptom.Flatline` once when child termination is observed.
+pub fn Vein.drain(mut v: Vein) -> Vec<Symptom> needs { pty.PtySys, std.os.Libc } {
+    let symptoms: Vec<Symptom> = Vec.new<Symptom>()
+    let replies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+
+    drain_terminal_events(mut v.terminal, mut symptoms, mut replies)
+
+    for reply in replies {
+        let _ = v.write(reply.view_of())
+    }
+
+    if v.exit_status.is_none() {
+        let opt_pty: Option<pty.Pty> = move v.pty
+        match opt_pty {
+            .Some(p) => {
+                if p.try_wait() is .Some(status) {
+                    v.exit_status = .Some(status)
+                }
+                v.pty = .Some(move p)
+            },
+            .None => {
+                v.pty = .None
+            },
+        }
+    }
+
+    if v.exit_status is .Some(status) && !v.exit_emitted {
+        v.exit_emitted = true
+        symptoms.push(.Flatline(status))
+    }
+
+    symptoms
+}
+
+/// Gracefully tear down the child process, close the PTY, and consume the `Vein`,
+/// returning the child's exit status.
+pub fn Vein.close(move v: Vein) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    let Vein { pty: opt_pty, exit_status, .. } = move v
+    match opt_pty {
+        .Some(p) => p.close(),
+        .None => exit_status ?? pty.ExitStatus.Unknown,
+    }
+}
+
+@derive(Copy)
+priv enum ReadStep {
+    Bytes(u64),
+    Quiet,
+    Eof,
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn clamp_u32_to_u16(v: u32) -> u16 {
+    if v > 65535u32 {
+        65535u16
+    } else {
+        v.to_u16()
+    }
+}
+
+priv fn apply_cursor_marrow(mut term: vt.Terminal, shape: vt.CursorShape, blink: bool) {
+    let seq: str = match shape {
+        .Block => if blink { "\x1b[1 q" } else { "\x1b[2 q" },
+        .Underline => if blink { "\x1b[3 q" } else { "\x1b[4 q" },
+        .Bar => if blink { "\x1b[5 q" } else { "\x1b[6 q" },
+    }
+    term.feed_str(seq)
+}
+
+priv fn translate_osc_ext(move ext: vt.OscExtEvent, mut out_symptoms: Vec<Symptom>) {
+    match ext {
+        .Clipboard { selection, data, term } => {
+            match data {
+                .None => {
+                    out_symptoms.push(.Transfusion(.Query {
+                        selection: move selection,
+                        terminator: term,
+                    }))
+                },
+                .Some(b64) => {
+                    if b64.len() == 0u64 {
+                        out_symptoms.push(.Transfusion(.Clear {
+                            selection: move selection,
+                        }))
+                    } else {
+                        let decoded: Option<Vec<u8>> = try {
+                            .Some(std.enc.base64_decode_vec(b64.view_of(), std.enc.Base64.Standard)?)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                        }
+                        if decoded is .Some(raw) {
+                            out_symptoms.push(.Transfusion(.Set {
+                                selection: move selection,
+                                data: move raw,
+                            }))
+                        }
+                    }
+                },
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn map_io_write_error(kind: std.sys.IoKind) -> WriteError {
+    match kind {
+        .BrokenPipe => .BrokenPipe,
+        .WouldBlock => .WouldBlock,
+        .Other { code } if code == std.os.EIO || code == std.os.EBADF || code == std.os.ESRCH => .BrokenPipe,
+        _ => .Io(kind),
+    }
+}
+
+// ============================================================================
+// Tests (pure terminal tests run without spawning any process)
+// ============================================================================
+
+test "build_terminal applies marrow clot, serum, and cursor settings" {
+    let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        serum: "plasma",
+        clot_lines: 500u64,
+        cursor_shape: .Bar,
+        cursor_blink: true,
+        ..ichor.marrow.Marrow.default()
+    }
+    let term: vt.Terminal = build_terminal(m, 30u64, 100u64)
+    let expected_serum: ichor.serum.Serum = ichor.serum.plasma()
+
+    assert term.size() == vt.GridSize { rows: 30u64, cols: 100u64 }
+    assert term.modes().color_scheme == .Light
+    assert term.palette_color(.Foreground) == expected_serum.fg
+    assert term.palette_color(.Background) == expected_serum.bg
+    assert term.cursor().shape == .Bar
+    assert term.cursor().blink == true
+
+    // Unknown serum falls back to default arterial; clot_lines 0 disables the clot.
+    let fallback_m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        serum: "does-not-exist",
+        clot_lines: 0u64,
+        cursor_shape: .Underline,
+        cursor_blink: false,
+        ..ichor.marrow.Marrow.default()
+    }
+    let term2: vt.Terminal = build_terminal(fallback_m, 24u64, 80u64)
+    let def_serum: ichor.serum.Serum = ichor.serum.default_serum()
+    assert term2.palette_color(.Background) == def_serum.bg
+    assert term2.modes().color_scheme == .Dark
+    assert term2.cursor().shape == .Underline
+    assert term2.cursor().blink == false
+}
+
+test "clamp_grid_size, winsize conversion, and default_spawn_options" {
+    assert clamp_grid_size(0u64, 0u64) == vt.GridSize { rows: vt.MIN_DIM, cols: vt.MIN_DIM }
+    assert clamp_grid_size(24u64, 80u64) == vt.GridSize { rows: 24u64, cols: 80u64 }
+    assert clamp_grid_size(99999u64, 99999u64) == vt.GridSize { rows: vt.MAX_ROWS, cols: vt.MAX_COLS }
+
+    let ws: pty.WinSize = grid_to_winsize(vt.GridSize { rows: 40u64, cols: 120u64 })
+    assert ws == pty.WinSize.new(40u16, 120u16)
+
+    let px_ws: pty.WinSize = grid_to_winsize_with_pixels(
+        vt.GridSize { rows: 24u64, cols: 80u64 },
+        .Some(vt.PixelSize { width: 1280u32, height: 100000u32 }),
+    )
+    assert px_ws.rows == 24u16
+    assert px_ws.cols == 80u16
+    assert px_ws.xpixel == 1280u16
+    assert px_ws.ypixel == 65535u16
+
+    let opts: pty.SpawnOptions = default_spawn_options(vt.GridSize { rows: 25u64, cols: 90u64 }, "/tmp")
+    assert opts.cwd == "/tmp"
+    assert opts.size == pty.WinSize.new(25u16, 90u16)
+    if opts.env is .Overlay { set, unset } {
+        assert set.len() == 2u64
+        assert set[0] == ("TERM", DEFAULT_TERM)
+        assert set[1] == ("COLORTERM", DEFAULT_COLORTERM)
+        assert unset.len() == 0u64
+    } else {
+        assert false
+    }
+}
+
+test "drain_terminal_events translates palpitation, title, and cwd symptoms" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+
+    // BEL, OSC 0 (emits Title + IconTitle in vt; should yield single Titled),
+    // OSC 1 (icon only; ignored), OSC 2 (window title), OSC 7 (cwd), OSC 9;9; (cwd).
+    term.feed_str("\x07")
+    term.feed_str("\x1b]0;shell-title\x07")
+    term.feed_str("\x1b]1;icon-only\x07")
+    term.feed_str("\x1b]2;window-title\x1b\\")
+    term.feed_str("\x1b]7;file://localhost/tmp/work\x07")
+    term.feed_str("\x1b]9;9;/Users/ichor\x1b\\")
+
+    let symptoms: Vec<Symptom> = Vec.new<Symptom>()
+    let replies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    drain_terminal_events(mut term, mut symptoms, mut replies)
+
+    assert replies.len() == 0u64
+    assert symptoms.len() == 5u64
+    assert symptoms[0] == .Palpitation
+    assert symptoms[1] == .Titled("shell-title")
+    assert symptoms[2] == .Titled("window-title")
+    assert symptoms[3] == .Cwd("file://localhost/tmp/work")
+    assert symptoms[4] == .Cwd("/Users/ichor")
+
+    // Draining again produces nothing.
+    let symptoms2: Vec<Symptom> = Vec.new<Symptom>()
+    let replies2: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    drain_terminal_events(mut term, mut symptoms2, mut replies2)
+    assert symptoms2.len() == 0u64
+    assert replies2.len() == 0u64
+}
+
+test "drain_terminal_events translates OSC 52 transfusion set, clear, and query" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+
+    // "hello world" in base64 = "aGVsbG8gd29ybGQ="
+    term.feed_str("\x1b]52;c;aGVsbG8gd29ybGQ=\x07")
+    term.feed_str("\x1b]52;p;\x1b\\")
+    term.feed_str("\x1b]52;c;?\x07")
+    term.feed_str("\x1b]52;s;?\x1b\\")
+    // Invalid base64 is ignored safely without trapping.
+    term.feed_str("\x1b]52;c;!!!invalid!!!\x07")
+
+    let symptoms: Vec<Symptom> = Vec.new<Symptom>()
+    let replies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    drain_terminal_events(mut term, mut symptoms, mut replies)
+
+    assert replies.len() == 0u64
+    assert symptoms.len() == 4u64
+    assert symptoms[0] == .Transfusion(.Set {
+        selection: "c",
+        data: std.bytes.of_str("hello world"),
+    })
+    assert symptoms[1] == .Transfusion(.Clear { selection: "p" })
+    assert symptoms[2] == .Transfusion(.Query { selection: "c", terminator: .Bel })
+    assert symptoms[3] == .Transfusion(.Query { selection: "s", terminator: .St })
+}
+
+test "drain_terminal_events routes terminal replies separately from symptoms" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+
+    // CSI 6 n asks for cursor position report (reply: ESC [ 1 ; 1 R).
+    term.feed_str("\x1b[6n")
+    // Enabling in-band resize (?2048) emits an immediate initial CSI 48 report,
+    // and resizing emits an updated CSI 48 report for the new dimensions.
+    term.feed_str("\x1b[?2048h")
+    let ws: pty.WinSize = resize_terminal(mut term, 30u64, 100u64, .None)
+    assert ws == pty.WinSize.new(30u16, 100u16)
+
+    let symptoms: Vec<Symptom> = Vec.new<Symptom>()
+    let replies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    drain_terminal_events(mut term, mut symptoms, mut replies)
+
+    assert symptoms.len() == 0u64
+    assert replies.len() == 3u64
+    assert replies[0] == std.bytes.of_str("\x1b[1;1R")
+    assert replies[1] == std.bytes.of_str("\x1b[48;24;80;0;0t")
+    assert replies[2] == std.bytes.of_str("\x1b[48;30;100;0;0t")
+}
+
+test "resize_terminal keeps terminal size, pixel size, and WinSize in sync" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+
+    let ws1: pty.WinSize = resize_terminal(mut term, 40u64, 132u64, .None)
+    assert term.rows() == 40u64
+    assert term.cols() == 132u64
+    assert term.pixel_size().is_none()
+    assert ws1 == pty.WinSize.new(40u16, 132u16)
+
+    let px: vt.PixelSize = vt.PixelSize { width: 1056u32, height: 720u32 }
+    let ws2: pty.WinSize = resize_terminal(mut term, 0u64, 99999u64, .Some(px))
+    assert term.rows() == vt.MIN_DIM
+    assert term.cols() == vt.MAX_COLS
+    assert term.pixel_size() == .Some(px)
+    assert ws2 == pty.WinSize {
+        rows: vt.MIN_DIM.to_u16(),
+        cols: vt.MAX_COLS.to_u16(),
+        xpixel: 1056u16,
+        ypixel: 720u16,
+    }
+}
+
+test "detached vein survives write, pump, resize, drain, and close without trapping" {
+    provide { pty.PtySys, std.os.Libc } {
+        let term: vt.Terminal = build_terminal(ichor.marrow.Marrow.default(), 24u64, 80u64)
+        let v: Vein = Vein.new(move term, .None)
+
+        assert v.pty.is_none()
+        assert v.eof
+        assert v.exit_status.is_none()
+        assert v.wait_handle().is_none()
+        assert v.terminal.size() == vt.GridSize { rows: 24u64, cols: 80u64 }
+        assert v.winsize == pty.WinSize.new(24u16, 80u16)
+
+        assert v.pump() == 0u64
+        assert v.write(b"hello") == .Err(.Closed)
+
+        v.resize_with_pixels(35u64, 110u64, .None)
+        assert v.terminal.size() == vt.GridSize { rows: 35u64, cols: 110u64 }
+        assert v.winsize == pty.WinSize.new(35u16, 110u16)
+
+        v.resize_with_pixels(0u64, 0u64, .None)
+        assert v.terminal.size() == vt.GridSize { rows: 1u64, cols: 1u64 }
+        assert v.winsize == pty.WinSize.new(1u16, 1u16)
+
+        // Feed VT events directly (including a reply query that tries to write to closed PTY).
+        v.terminal.feed_str("\x07\x1b]2;detached\x07\x1b[6n\x1b]7;/tmp\x07")
+        let symptoms: Vec<Symptom> = v.drain()
+        assert symptoms.len() == 3u64
+        assert symptoms[0] == .Palpitation
+        assert symptoms[1] == .Titled("detached")
+        assert symptoms[2] == .Cwd("/tmp")
+
+        assert v.close() == pty.ExitStatus.Unknown
+    }
+}
+
+test "spawn /bin/echo pumps output, emits Flatline once, and survives post-exit calls" {
+    provide { pty.PtySys, std.os.Libc } {
+        let args: Vec<str> = Vec.new<str>()
+        args.push("ichor-echo-ok")
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/echo",
+            shell_args: move args,
+            ..ichor.marrow.Marrow.default()
+        }
+
+        let v: Vein = Vein.spawn(m, 24u64, 80u64)?
+        let total: u64 = 0u64
+        let attempts: u64 = 0u64
+        while attempts < 100u64 && (!v.eof || v.exit_status.is_none()) {
+            total += v.pump_within(std.time.millis(20i64))
+            attempts += 1u64
+        }
+
+        assert total > 0u64
+        assert v.eof
+        assert v.terminal.row_text(0u64).contains("ichor-echo-ok")
+
+        let symptoms: Vec<Symptom> = v.drain()
+        assert symptoms.contains(.Flatline(pty.ExitStatus.Exited(0u32)))
+
+        // Flatline is emitted at most once.
+        let symptoms2: Vec<Symptom> = v.drain()
+        assert !symptoms2.contains(.Flatline(pty.ExitStatus.Exited(0u32)))
+
+        // Post-exit pump, write, and resize never trap.
+        assert v.pump() == 0u64
+        assert v.write(b"after-exit") == .Err(.BrokenPipe)
+        v.resize_with_pixels(30u64, 100u64, .None)
+        assert v.terminal.size() == vt.GridSize { rows: 30u64, cols: 100u64 }
+        assert v.winsize == pty.WinSize.new(30u16, 100u16)
+
+        let status: pty.ExitStatus = v.close()
+        assert status == pty.ExitStatus.Exited(0u32)
+    }
+}
+
+test "spawn /bin/cat round-trips write, pump, resize, and close" {
+    provide { pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/cat",
+            shell_args: Vec.new<str>(),
+            ..ichor.marrow.Marrow.default()
+        }
+
+        let v: Vein = Vein.spawn(m, 24u64, 80u64)?
+        assert v.pty.is_some() && v.exit_status.is_none()
+        assert v.wait_handle().is_some()
+
+        // Resize live PTY and Terminal together.
+        v.resize_with_pixels(30u64, 100u64, .None)
+        assert v.terminal.size() == vt.GridSize { rows: 30u64, cols: 100u64 }
+        assert v.winsize == pty.WinSize.new(30u16, 100u16)
+
+        // Write empty slice (no-op) and real input, then pump echoed output.
+        assert v.write(b"") == .Ok(0u64)
+        let written: Result<u64, WriteError> = v.write(b"ping\n")
+        assert written == .Ok(5u64)
+
+        let seen: bool = false
+        let attempts: u64 = 0u64
+        while attempts < 100u64 && !seen {
+            let _ = v.pump_within(std.time.millis(20i64))
+            if v.terminal.row_text(0u64).contains("ping") {
+                seen = true
+            }
+            attempts += 1u64
+        }
+        assert seen
+
+        let final_status: pty.ExitStatus = v.close()
+        assert !final_status.is_success()
+    }
+}
+
+test "spawn missing binary fails cleanly" {
+    provide { pty.PtySys, std.os.Libc } {
+        let bad_m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/nonexistent/ichor-no-such-shell",
+            shell_args: Vec.new<str>(),
+            ..ichor.marrow.Marrow.default()
+        }
+        let spawn_failed: bool = match try Vein.spawn(bad_m, 24u64, 80u64) {
+            .Ok(v) => {
+                let _ = v.close()
+                false
+            },
+            .Err(_) => true,
+        }
+        assert spawn_failed
+    }
+}
