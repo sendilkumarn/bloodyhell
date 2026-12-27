@@ -120,6 +120,22 @@ Exit codes:
 - `1`: failed to spawn the initial shell vein
 - `2`: failed to open the native desktop window
 
+## macOS app bundle
+
+To get a double-clickable app with the icon, in the Dock and in Spotlight:
+
+```sh
+./scripts/bundle.sh               # -> ./Ichor.app
+./scripts/bundle.sh /Applications # or install it
+```
+
+The bundle is **unsigned**, so Gatekeeper blocks it on first launch. Right-click
+the app and choose Open, or clear the quarantine flag:
+
+```sh
+xattr -dr com.apple.quarantine Ichor.app
+```
+
 ## Marrow (Configuration)
 
 `ichor` resolves its marrow file from environment variables in this order:
