@@ -1,0 +1,398 @@
+namespace ichor.serum
+
+/// Canonical name of the default built-in serum.
+pub const DEFAULT_SERUM_NAME: str = "arterial"
+
+/// Minimum required WCAG 2.1 foreground-on-background contrast ratio (AAA floor).
+pub const MIN_FG_BG_CONTRAST: f64 = 7.0f64
+
+/// Fresh-blood arrival colour (`#F0434F`) used by the Bleed motion.
+pub const FRESH_RGB: vt.Rgb = vt.Rgb { r: 0xF0u8, g: 0x43u8, b: 0x4Fu8 }
+
+/// A complete named color serum: 16 ANSI heme-chemistry colors, semantic base tokens
+/// (`fg`/plasma, `bg`/packed, `packed_deep`, `buffy`, `venous`, `arterial`), cursor,
+/// selection colors, and its light/dark color scheme.
+@derive(Eq, Show)
+pub struct Serum {
+    pub name: str,
+    pub scheme: vt.ColorScheme,
+    pub ansi: [vt.Rgb; 16],
+    pub fg: vt.Rgb,
+    pub bg: vt.Rgb,
+    pub packed_deep: vt.Rgb,
+    pub buffy: vt.Rgb,
+    pub venous: vt.Rgb,
+    pub arterial: vt.Rgb,
+    pub cursor: vt.Rgb,
+    pub selection_bg: vt.Rgb,
+    pub selection_fg: vt.Rgb,
+}
+
+/// Convert a `Serum` into a `vt.Palette` ready for `vt.Terminal.set_palette`.
+pub fn Serum.to_palette(s: Serum) -> vt.Palette {
+    vt.Palette {
+        base_ansi: s.ansi,
+        base_fg: s.fg,
+        base_bg: s.bg,
+        base_cursor: s.cursor,
+        overrides: Vec.new<Option<vt.Rgb>>(),
+        fg_override: .None,
+        bg_override: .None,
+        cursor_override: .None,
+    }
+}
+
+/// Convert one 8-bit sRGB channel to linear light per WCAG 2.1.
+priv fn srgb_channel_to_linear(c: u8) -> f64 {
+    let s: f64 = c.to_f64() / 255.0f64
+    if s <= 0.04045f64 {
+        s / 12.92f64
+    } else {
+        std.f64.pow((s + 0.055f64) / 1.055f64, 2.4f64)
+    }
+}
+
+/// Compute WCAG 2.1 relative luminance in `[0.0, 1.0]` for an sRGB color.
+pub fn relative_luminance(c: vt.Rgb) -> f64 {
+    let r: f64 = srgb_channel_to_linear(c.r)
+    let g: f64 = srgb_channel_to_linear(c.g)
+    let b: f64 = srgb_channel_to_linear(c.b)
+    (0.2126f64 * r) + (0.7152f64 * g) + (0.0722f64 * b)
+}
+
+/// Compute the WCAG 2.1 contrast ratio `(L1 + 0.05) / (L2 + 0.05)` in `[1.0, 21.0]`.
+pub fn contrast_ratio(a: vt.Rgb, b: vt.Rgb) -> f64 {
+    let la: f64 = relative_luminance(a)
+    let lb: f64 = relative_luminance(b)
+    let hi: f64 = if la >= lb { la } else { lb }
+    let lo: f64 = if la <= lb { la } else { lb }
+    (hi + 0.05f64) / (lo + 0.05f64)
+}
+
+/// The default `arterial` serum from DESIGN.md: centrifuged blood sample with
+/// packed-cell maroon ground (`#2A0A12`), straw plasma foreground (`#E3D9B0`),
+/// heme-chemistry ANSI slots, and arterial cursor (`#F0434F`).
+pub fn arterial() -> Serum {
+    Serum {
+        name: "arterial",
+        scheme: .Dark,
+        ansi: [
+            vt.Rgb.new(0x1Au8, 0x05u8, 0x0Bu8), // 0  packed deep   #1A050B
+            vt.Rgb.new(0xC8u8, 0x20u8, 0x2Fu8), // 1  arterial      #C8202F
+            vt.Rgb.new(0x4Fu8, 0x7Au8, 0x38u8), // 2  biliverdin    #4F7A38
+            vt.Rgb.new(0xD9u8, 0xA6u8, 0x2Eu8), // 3  bilirubin     #D9A62E
+            vt.Rgb.new(0x3Cu8, 0x5Au8, 0x8Au8), // 4  cyanosis      #3C5A8A
+            vt.Rgb.new(0xA3u8, 0x3Cu8, 0x6Eu8), // 5  hemolysis     #A33C6E
+            vt.Rgb.new(0x3Fu8, 0x8Au8, 0x86u8), // 6  methemoglobin #3F8A86
+            vt.Rgb.new(0xD8u8, 0xD2u8, 0xC4u8), // 7  buffy         #D8D2C4
+            vt.Rgb.new(0x4Au8, 0x20u8, 0x28u8), // 8  clot          #4A2028
+            vt.Rgb.new(0xF0u8, 0x43u8, 0x4Fu8), // 9  fresh         #F0434F
+            vt.Rgb.new(0x6Fu8, 0x9Eu8, 0x52u8), // 10 biliverdin bright    #6F9E52
+            vt.Rgb.new(0xF0u8, 0xC2u8, 0x54u8), // 11 bilirubin bright     #F0C254
+            vt.Rgb.new(0x5Cu8, 0x7Cu8, 0xB0u8), // 12 cyanosis bright      #5C7CB0
+            vt.Rgb.new(0xC7u8, 0x5Cu8, 0x92u8), // 13 hemolysis bright     #C75C92
+            vt.Rgb.new(0x5Fu8, 0xB0u8, 0xAAu8), // 14 methemoglobin bright #5FB0AA
+            vt.Rgb.new(0xF2u8, 0xEBu8, 0xD8u8), // 15 plasma bright        #F2EBD8
+        ],
+        fg: vt.Rgb.new(0xE3u8, 0xD9u8, 0xB0u8),           // plasma       #E3D9B0
+        bg: vt.Rgb.new(0x2Au8, 0x0Au8, 0x12u8),           // packed       #2A0A12
+        packed_deep: vt.Rgb.new(0x1Au8, 0x05u8, 0x0Bu8),  // packed_deep  #1A050B
+        buffy: vt.Rgb.new(0xB8u8, 0xAEu8, 0x97u8),        // buffy        #B8AE97
+        venous: vt.Rgb.new(0x6Eu8, 0x14u8, 0x23u8),       // venous       #6E1423
+        arterial: vt.Rgb.new(0xD2u8, 0x2Au8, 0x3Au8),     // arterial     #D22A3A
+        cursor: vt.Rgb.new(0xF0u8, 0x43u8, 0x4Fu8),       // cursor       #F0434F
+        selection_bg: vt.Rgb.new(0x5Au8, 0x10u8, 0x20u8), // selection bg #5A1020
+        selection_fg: vt.Rgb.new(0xF2u8, 0xEBu8, 0xD8u8), // selection fg #F2EBD8
+    }
+}
+
+/// The `venous` serum: deoxygenated blood — cooler and darker than `arterial`.
+pub fn venous() -> Serum {
+    Serum {
+        name: "venous",
+        scheme: .Dark,
+        ansi: [
+            vt.Rgb.new(0x11u8, 0x05u8, 0x0Du8), // 0  packed deep   #11050D
+            vt.Rgb.new(0xB8u8, 0x25u8, 0x3Eu8), // 1  arterial      #B8253E
+            vt.Rgb.new(0x42u8, 0x6Eu8, 0x3Eu8), // 2  biliverdin    #426E3E
+            vt.Rgb.new(0xC7u8, 0x99u8, 0x32u8), // 3  bilirubin     #C79932
+            vt.Rgb.new(0x3Au8, 0x58u8, 0x94u8), // 4  cyanosis      #3A5894
+            vt.Rgb.new(0x8Eu8, 0x3Au8, 0x72u8), // 5  hemolysis     #8E3A72
+            vt.Rgb.new(0x36u8, 0x7Cu8, 0x82u8), // 6  methemoglobin #367C82
+            vt.Rgb.new(0xC9u8, 0xC4u8, 0xBAu8), // 7  buffy         #C9C4BA
+            vt.Rgb.new(0x3Fu8, 0x1Fu8, 0x32u8), // 8  clot          #3F1F32
+            vt.Rgb.new(0xE8u8, 0x46u8, 0x60u8), // 9  fresh         #E84660
+            vt.Rgb.new(0x5Fu8, 0x91u8, 0x58u8), // 10 biliverdin bright    #5F9158
+            vt.Rgb.new(0xE3u8, 0xB6u8, 0x52u8), // 11 bilirubin bright     #E3B652
+            vt.Rgb.new(0x5Au8, 0x7Au8, 0xB8u8), // 12 cyanosis bright      #5A7AB8
+            vt.Rgb.new(0xB5u8, 0x58u8, 0x96u8), // 13 hemolysis bright     #B55896
+            vt.Rgb.new(0x52u8, 0xA1u8, 0xA6u8), // 14 methemoglobin bright #52A1A6
+            vt.Rgb.new(0xEAu8, 0xE4u8, 0xD4u8), // 15 plasma bright        #EAE4D4
+        ],
+        fg: vt.Rgb.new(0xD8u8, 0xD2u8, 0xB8u8),           // cool straw   #D8D2B8
+        bg: vt.Rgb.new(0x1Bu8, 0x09u8, 0x14u8),           // deep venous  #1B0914
+        packed_deep: vt.Rgb.new(0x11u8, 0x05u8, 0x0Du8),  // recessed     #11050D
+        buffy: vt.Rgb.new(0xA5u8, 0x9Fu8, 0xA2u8),        // cool buffy   #A59FA2
+        venous: vt.Rgb.new(0x4Fu8, 0x14u8, 0x30u8),       // chrome/flush #4F1430
+        arterial: vt.Rgb.new(0xC9u8, 0x32u8, 0x4Au8),     // accent       #C9324A
+        cursor: vt.Rgb.new(0xE8u8, 0x46u8, 0x60u8),       // cursor       #E84660
+        selection_bg: vt.Rgb.new(0x44u8, 0x15u8, 0x30u8), // selection bg #441530
+        selection_fg: vt.Rgb.new(0xECu8, 0xE6u8, 0xD8u8), // selection fg #ECE6D8
+    }
+}
+
+/// The `plasma` serum: daylight inverted palette — warm straw ground (`#F2EBD4`),
+/// deep packed-cell ink foreground (`#260910`), and deepened heme ANSI slots
+/// calibrated for genuine daylight legibility.
+pub fn plasma() -> Serum {
+    Serum {
+        name: "plasma",
+        scheme: .Light,
+        ansi: [
+            vt.Rgb.new(0x26u8, 0x09u8, 0x10u8), // 0  packed ink    #260910
+            vt.Rgb.new(0x9Eu8, 0x14u8, 0x22u8), // 1  arterial      #9E1422
+            vt.Rgb.new(0x2Cu8, 0x5Bu8, 0x1Eu8), // 2  biliverdin    #2C5B1E
+            vt.Rgb.new(0x7Du8, 0x52u8, 0x06u8), // 3  bilirubin     #7D5206
+            vt.Rgb.new(0x22u8, 0x40u8, 0x70u8), // 4  cyanosis      #224070
+            vt.Rgb.new(0x7Cu8, 0x1Eu8, 0x4Du8), // 5  hemolysis     #7C1E4D
+            vt.Rgb.new(0x18u8, 0x60u8, 0x5Cu8), // 6  methemoglobin #18605C
+            vt.Rgb.new(0x5Eu8, 0x4Du8, 0x47u8), // 7  buffy         #5E4D47
+            vt.Rgb.new(0x6Eu8, 0x58u8, 0x54u8), // 8  clot          #6E5854
+            vt.Rgb.new(0xC8u8, 0x20u8, 0x2Fu8), // 9  fresh         #C8202F
+            vt.Rgb.new(0x3Fu8, 0x74u8, 0x2Cu8), // 10 biliverdin bright    #3F742C
+            vt.Rgb.new(0x94u8, 0x65u8, 0x0Au8), // 11 bilirubin bright     #94650A
+            vt.Rgb.new(0x32u8, 0x57u8, 0x8Fu8), // 12 cyanosis bright      #32578F
+            vt.Rgb.new(0x9Eu8, 0x2Bu8, 0x64u8), // 13 hemolysis bright     #9E2B64
+            vt.Rgb.new(0x24u8, 0x7Bu8, 0x76u8), // 14 methemoglobin bright #247B76
+            vt.Rgb.new(0x3Eu8, 0x22u8, 0x28u8), // 15 packed bright        #3E2228
+        ],
+        fg: vt.Rgb.new(0x26u8, 0x09u8, 0x10u8),           // packed ink   #260910
+        bg: vt.Rgb.new(0xF2u8, 0xEBu8, 0xD4u8),           // straw ground #F2EBD4
+        packed_deep: vt.Rgb.new(0xE4u8, 0xDAu8, 0xC0u8),  // recessed     #E4DAC0
+        buffy: vt.Rgb.new(0x5Eu8, 0x4Du8, 0x47u8),        // dim ink      #5E4D47
+        venous: vt.Rgb.new(0xD5u8, 0xA8u8, 0xA4u8),       // blush chrome #D5A8A4
+        arterial: vt.Rgb.new(0xB8u8, 0x1Du8, 0x2Du8),     // accent       #B81D2D
+        cursor: vt.Rgb.new(0xD2u8, 0x2Au8, 0x3Au8),       // cursor       #D22A3A
+        selection_bg: vt.Rgb.new(0xDFu8, 0xB8u8, 0xBCu8), // selection bg #DFB8BC
+        selection_fg: vt.Rgb.new(0x1Eu8, 0x07u8, 0x0Du8), // selection fg #1E070D
+    }
+}
+
+/// The `oxide` serum: dried and muted iron-oxide palette with low saturation.
+pub fn oxide() -> Serum {
+    Serum {
+        name: "oxide",
+        scheme: .Dark,
+        ansi: [
+            vt.Rgb.new(0x19u8, 0x10u8, 0x10u8), // 0  packed deep   #191010
+            vt.Rgb.new(0x9Eu8, 0x45u8, 0x48u8), // 1  arterial      #9E4548
+            vt.Rgb.new(0x5Bu8, 0x70u8, 0x4Bu8), // 2  biliverdin    #5B704B
+            vt.Rgb.new(0xB0u8, 0x92u8, 0x4Eu8), // 3  bilirubin     #B0924E
+            vt.Rgb.new(0x4Du8, 0x5Fu8, 0x78u8), // 4  cyanosis      #4D5F78
+            vt.Rgb.new(0x85u8, 0x4Eu8, 0x68u8), // 5  hemolysis     #854E68
+            vt.Rgb.new(0x4Eu8, 0x75u8, 0x73u8), // 6  methemoglobin #4E7573
+            vt.Rgb.new(0xBDu8, 0xB5u8, 0xA6u8), // 7  buffy         #BDB5A6
+            vt.Rgb.new(0x4Au8, 0x36u8, 0x36u8), // 8  clot          #4A3636
+            vt.Rgb.new(0xC4u8, 0x50u8, 0x56u8), // 9  fresh         #C45056
+            vt.Rgb.new(0x75u8, 0x8Cu8, 0x63u8), // 10 biliverdin bright    #758C63
+            vt.Rgb.new(0xC9u8, 0xABu8, 0x68u8), // 11 bilirubin bright     #C9AB68
+            vt.Rgb.new(0x69u8, 0x7Du8, 0x96u8), // 12 cyanosis bright      #697D96
+            vt.Rgb.new(0xA3u8, 0x6Au8, 0x85u8), // 13 hemolysis bright     #A36A85
+            vt.Rgb.new(0x69u8, 0x91u8, 0x8Fu8), // 14 methemoglobin bright #69918F
+            vt.Rgb.new(0xDFu8, 0xD8u8, 0xC8u8), // 15 plasma bright        #DFD8C8
+        ],
+        fg: vt.Rgb.new(0xD4u8, 0xCAu8, 0xB4u8),           // aged straw   #D4CAB4
+        bg: vt.Rgb.new(0x24u8, 0x18u8, 0x18u8),           // dried oxide  #241818
+        packed_deep: vt.Rgb.new(0x19u8, 0x10u8, 0x10u8),  // recessed     #191010
+        buffy: vt.Rgb.new(0xA2u8, 0x98u8, 0x8Cu8),        // muted buffy  #A2988C
+        venous: vt.Rgb.new(0x51u8, 0x2Fu8, 0x31u8),       // chrome/flush #512F31
+        arterial: vt.Rgb.new(0xA8u8, 0x46u8, 0x4Bu8),     // muted accent #A8464B
+        cursor: vt.Rgb.new(0xC4u8, 0x50u8, 0x56u8),       // cursor       #C45056
+        selection_bg: vt.Rgb.new(0x4Au8, 0x2Bu8, 0x2Eu8), // selection bg #4A2B2E
+        selection_fg: vt.Rgb.new(0xE6u8, 0xDFu8, 0xCEu8), // selection fg #E6DFCE
+    }
+}
+
+/// Return the default serum (`"arterial"`).
+pub fn default_serum() -> Serum {
+    arterial()
+}
+
+/// Return the default `vt.Palette` (`"arterial"`).
+pub fn default_palette() -> vt.Palette {
+    default_serum().to_palette()
+}
+
+/// Canonical names of all built-in serums.
+pub fn names() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(4u64)
+    out.push("arterial")
+    out.push("venous")
+    out.push("plasma")
+    out.push("oxide")
+    out
+}
+
+/// Look up a built-in serum by name. Returns `.None` for unknown names.
+pub fn lookup(name: str) -> Option<Serum> {
+    let key: str = std.text.ascii_lower_str(name.trim())
+    if key == "arterial" {
+        .Some(arterial())
+    } else if key == "venous" {
+        .Some(venous())
+    } else if key == "plasma" {
+        .Some(plasma())
+    } else if key == "oxide" {
+        .Some(oxide())
+    } else {
+        .None
+    }
+}
+
+test "default serum is arterial with exact DESIGN.md base tokens and 16 ANSI hex values" {
+    let s: Serum = default_serum()
+    assert s.name == DEFAULT_SERUM_NAME
+    assert s.name == "arterial"
+    assert s.scheme == .Dark
+    assert s == arterial()
+
+    // Base tokens from DESIGN.md
+    assert s.bg == vt.Rgb.new(0x2Au8, 0x0Au8, 0x12u8)
+    assert s.packed_deep == vt.Rgb.new(0x1Au8, 0x05u8, 0x0Bu8)
+    assert s.fg == vt.Rgb.new(0xE3u8, 0xD9u8, 0xB0u8)
+    assert s.buffy == vt.Rgb.new(0xB8u8, 0xAEu8, 0x97u8)
+    assert s.venous == vt.Rgb.new(0x6Eu8, 0x14u8, 0x23u8)
+    assert s.arterial == vt.Rgb.new(0xD2u8, 0x2Au8, 0x3Au8)
+    assert s.cursor == vt.Rgb.new(0xF0u8, 0x43u8, 0x4Fu8)
+    assert s.selection_bg == vt.Rgb.new(0x5Au8, 0x10u8, 0x20u8)
+    assert s.selection_fg == vt.Rgb.new(0xF2u8, 0xEBu8, 0xD8u8)
+
+    // Exact 16 ANSI slots from DESIGN.md
+    assert s.ansi[0] == vt.Rgb.new(0x1Au8, 0x05u8, 0x0Bu8)
+    assert s.ansi[1] == vt.Rgb.new(0xC8u8, 0x20u8, 0x2Fu8)
+    assert s.ansi[2] == vt.Rgb.new(0x4Fu8, 0x7Au8, 0x38u8)
+    assert s.ansi[3] == vt.Rgb.new(0xD9u8, 0xA6u8, 0x2Eu8)
+    assert s.ansi[4] == vt.Rgb.new(0x3Cu8, 0x5Au8, 0x8Au8)
+    assert s.ansi[5] == vt.Rgb.new(0xA3u8, 0x3Cu8, 0x6Eu8)
+    assert s.ansi[6] == vt.Rgb.new(0x3Fu8, 0x8Au8, 0x86u8)
+    assert s.ansi[7] == vt.Rgb.new(0xD8u8, 0xD2u8, 0xC4u8)
+    assert s.ansi[8] == vt.Rgb.new(0x4Au8, 0x20u8, 0x28u8)
+    assert s.ansi[9] == vt.Rgb.new(0xF0u8, 0x43u8, 0x4Fu8)
+    assert s.ansi[10] == vt.Rgb.new(0x6Fu8, 0x9Eu8, 0x52u8)
+    assert s.ansi[11] == vt.Rgb.new(0xF0u8, 0xC2u8, 0x54u8)
+    assert s.ansi[12] == vt.Rgb.new(0x5Cu8, 0x7Cu8, 0xB0u8)
+    assert s.ansi[13] == vt.Rgb.new(0xC7u8, 0x5Cu8, 0x92u8)
+    assert s.ansi[14] == vt.Rgb.new(0x5Fu8, 0xB0u8, 0xAAu8)
+    assert s.ansi[15] == vt.Rgb.new(0xF2u8, 0xEBu8, 0xD8u8)
+}
+
+test "every built-in serum resolves and builds a valid vt.Palette" {
+    let all: Vec<str> = names()
+    assert all.len() == 4u64
+
+    for name in all {
+        let found: Option<Serum> = lookup(name)
+        assert found.is_some()
+        if found is .Some(s) {
+            assert s.name == name
+            let pal: vt.Palette = s.to_palette()
+            assert pal.get(.Foreground) == s.fg
+            assert pal.get(.Background) == s.bg
+            assert pal.get(.Cursor) == s.cursor
+
+            let idx: u8 = 0u8
+            while idx < 16u8 {
+                assert pal.get(.Palette(idx)) == s.ansi[idx.to_u64()]
+                idx += 1u8
+            }
+
+            // Palette also resolves extended xterm 256-color slots (16..255).
+            let cube: vt.Rgb = pal.get(.Palette(16u8))
+            assert cube == vt.Rgb.new(0u8, 0u8, 0u8)
+            let gray: vt.Rgb = pal.get(.Palette(255u8))
+            assert gray == vt.Rgb.new(238u8, 238u8, 238u8)
+        }
+    }
+}
+
+test "WCAG relative luminance and contrast ratio hold >= 7:1 on every serum" {
+    // Sanity checks on WCAG reference endpoints: black=0, white=1, black-on-white=21:1.
+    let black: vt.Rgb = vt.Rgb.new(0u8, 0u8, 0u8)
+    let white: vt.Rgb = vt.Rgb.new(255u8, 255u8, 255u8)
+    assert std.f64.abs(relative_luminance(black) - 0.0f64) < 1e-9f64
+    assert std.f64.abs(relative_luminance(white) - 1.0f64) < 1e-9f64
+    assert std.f64.abs(contrast_ratio(white, black) - 21.0f64) < 1e-6f64
+    assert std.f64.abs(contrast_ratio(black, white) - 21.0f64) < 1e-6f64
+    assert std.f64.abs(contrast_ratio(white, white) - 1.0f64) < 1e-9f64
+
+    // Every built-in serum must meet >= 7:1 foreground-on-background and legible selection.
+    let all: Vec<str> = names()
+    for name in all {
+        let found: Option<Serum> = lookup(name)
+        assert found.is_some()
+        if found is .Some(s) {
+            let fg_bg: f64 = contrast_ratio(s.fg, s.bg)
+            assert fg_bg >= MIN_FG_BG_CONTRAST
+            let sel_cr: f64 = contrast_ratio(s.selection_fg, s.selection_bg)
+            assert sel_cr >= MIN_FG_BG_CONTRAST
+        }
+    }
+}
+
+test "serum characteristics match DESIGN.md: venous darker/cooler, plasma daylight, oxide muted" {
+    let art: Serum = arterial()
+    let ven: Serum = venous()
+    let pls: Serum = plasma()
+    let oxi: Serum = oxide()
+
+    // Venous is darker and cooler (higher blue-to-red ratio) than arterial.
+    assert ven.scheme == .Dark
+    assert relative_luminance(ven.bg) < relative_luminance(art.bg)
+    assert ven.bg.b > art.bg.b || (ven.bg.b.to_f64() / ven.bg.r.to_f64()) > (art.bg.b.to_f64() / art.bg.r.to_f64())
+
+    // Plasma is daylight light scheme: bright straw ground, dark ink text, legible ANSI colors.
+    assert pls.scheme == .Light
+    assert relative_luminance(pls.bg) > 0.7f64
+    assert relative_luminance(pls.fg) < 0.05f64
+    assert contrast_ratio(pls.fg, pls.bg) >= MIN_FG_BG_CONTRAST
+    let idx: u64 = 1u64
+    while idx <= 6u64 {
+        assert contrast_ratio(pls.ansi[idx], pls.bg) >= 4.5f64
+        idx += 1u64
+    }
+
+    // Oxide is dark and lower saturation (smaller max-min RGB spread on ground and accent) than arterial.
+    assert oxi.scheme == .Dark
+    let art_bg_chroma: u8 = art.bg.r - art.bg.g
+    let oxi_bg_chroma: u8 = oxi.bg.r - oxi.bg.g
+    assert oxi_bg_chroma < art_bg_chroma
+    let art_cur_chroma: u8 = art.cursor.r - art.cursor.g
+    let oxi_cur_chroma: u8 = oxi.cursor.r - oxi.cursor.g
+    assert oxi_cur_chroma < art_cur_chroma
+}
+
+test "case-insensitive lookup and unknown serum returns None" {
+    assert lookup("Arterial") == .Some(arterial())
+    assert lookup("  arterial  ") == .Some(arterial())
+    assert lookup("VENOUS") == .Some(venous())
+    assert lookup("Plasma") == .Some(plasma())
+    assert lookup("  OXIDE ") == .Some(oxide())
+
+    assert lookup("bloodyhell").is_none()
+    assert lookup("mono-dark").is_none()
+    assert lookup("mono-light").is_none()
+    assert lookup("nonexistent").is_none()
+    assert lookup("").is_none()
+    assert lookup("   ").is_none()
+}
+
+test "serum palette integrates with vt.Terminal" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    let s: Serum = arterial()
+    term.set_palette(s.to_palette())
+    term.set_color_scheme(s.scheme)
+    assert term.palette_color(.Foreground) == s.fg
+    assert term.palette_color(.Background) == s.bg
+    assert term.palette_color(.Cursor) == s.cursor
+    assert term.palette_color(.Palette(1u8)) == s.ansi[1]
+}
