@@ -124,6 +124,17 @@ Reflexes, from real phlebotomy and vascular vocabulary:
 One line that is deliberately *not* in the lexicon: a new tab is `Draw`, never
 "open vein." The pun is available and it is about self-harm. It stays out.
 
+## The mark
+
+The icon is the systole curve drawn as the line of text on a command line:
+flat baseline, the sharp upstroke, the fall, then the dicrotic notch, with a
+straw plasma block cursor sitting on the same baseline at the end. It is the
+hero motion standing still — the one thing worth putting on the tile.
+
+Arterial red on packed ground, no gloss, no drop. It survives 32px with the
+notch merging into the fall, which is acceptable: the spike and the cursor are
+what carry it at that size.
+
 ## Quality floor
 
 Legible contrast in every serum. `motion = still` genuinely still. The straw

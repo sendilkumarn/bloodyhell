@@ -1,3 +1,5 @@
+<img src="docs/images/ichor-icon.png" alt="" width="104" align="right">
+
 # ichor
 
 A native, windowed terminal emulator written in Blood.

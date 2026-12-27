@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ichor">
+  <title>ichor</title>
+  <!-- Ground: packed red cells, the arterial serum background. -->
+  <rect width="256" height="256" rx="58" fill="#2A0A12"/>
+  <rect x="3" y="3" width="250" height="250" rx="55" fill="none" stroke="#6E1423" stroke-width="6"/>
+
+  <!-- The systole curve as the line of text: flat, sharp upstroke, fall,
+       then the dicrotic notch where the aortic valve snaps shut. -->
+  <path d="M 30 150 H 70 L 86 54 L 103 198 L 116 150 L 133 116 L 146 150 H 172"
+        fill="none" stroke="#F0434F" stroke-width="13"
+        stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Block cursor in straw plasma, sitting on the same baseline. -->
+  <rect x="188" y="110" width="30" height="72" rx="4" fill="#E3D9B0"/>
+</svg>
