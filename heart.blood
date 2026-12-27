@@ -112,6 +112,8 @@ pub struct Body {
     pub image_cache: ichor.perfuse.ImageCache,
     pub now_ns: u64,
     priv vein_ids: Vec<u64>,
+    priv vein_cursor_failed: Vec<bool>,
+    priv vein_flatline_start: Vec<Option<u64>>,
     priv next_vein_id: u64,
     priv pointer: ichor.pulse.PointerState,
     priv host_metrics: Option<ui.FontMetrics>,
@@ -164,6 +166,8 @@ pub fn Body.from_veins(
     let vein_titles: Vec<str> = Vec.with_capacity(veins.len())
     let vein_cwds: Vec<str> = Vec.with_capacity(veins.len())
     let vein_ids: Vec<u64> = Vec.with_capacity(veins.len())
+    let vein_cursor_failed: Vec<bool> = Vec.with_capacity(veins.len())
+    let vein_flatline_start: Vec<Option<u64>> = Vec.with_capacity(veins.len())
 
     let bleed_on: bool = marrow.motion.allows_effects()
     let i: u64 = 0u64
@@ -174,6 +178,8 @@ pub fn Body.from_veins(
         vein_titles.push(veins[i].terminal.title())
         vein_cwds.push(veins[i].terminal.cwd())
         vein_ids.push(i + 1u64)
+        vein_cursor_failed.push(false)
+        vein_flatline_start.push(.None)
         i += 1u64
     }
     let next_vein_id: u64 = veins.len() + 1u64
@@ -207,6 +213,8 @@ pub fn Body.from_veins(
         image_cache: ichor.perfuse.ImageCache.new(),
         now_ns: 0u64,
         vein_ids: move vein_ids,
+        vein_cursor_failed: move vein_cursor_failed,
+        vein_flatline_start: move vein_flatline_start,
         next_vein_id,
         pointer: ichor.pulse.PointerState.new(),
         host_metrics: .None,
@@ -289,7 +297,43 @@ pub fn Body.systole_active(b: Body) -> bool {
     cur.visible && cur.blink
 }
 
-/// Current Systole cursor alpha for the active vein at `b.now_ns`.
+/// True when the active vein's most recent finished OSC 133 command reported a
+/// non-zero exit code and the next command has not yet begun.
+pub fn Body.cursor_failed(b: Body) -> bool {
+    b.active_vein < b.vein_cursor_failed.len() && b.vein_cursor_failed[b.active_vein]
+}
+
+/// Effective cursor colour for the active vein (`serum.venous` while failed,
+/// otherwise `palette.get(.Cursor)`).
+pub fn Body.cursor_color(b: Body) -> vt.Rgb {
+    if b.cursor_failed() {
+        b.serum.venous
+    } else {
+        b.palette.get(.Cursor)
+    }
+}
+
+/// Optional venous cursor colour override active when the last command failed.
+pub fn Body.cursor_color_override(b: Body) -> Option<vt.Rgb> {
+    if b.cursor_failed() {
+        .Some(b.cursor_color())
+    } else {
+        .None
+    }
+}
+
+/// True when the active vein is currently within its 600 ms Flatline hold under `motion = full`.
+pub fn Body.flatline_active(b: Body) -> bool {
+    if !b.marrow.motion.allows_effects() || b.active_vein >= b.vein_flatline_start.len() {
+        return false
+    }
+    match b.vein_flatline_start[b.active_vein] {
+        .Some(t0) => ichor.perfuse.elapsed_ns_since(b.now_ns, t0) < ichor.perfuse.FLATLINE_DURATION_NS,
+        .None => false,
+    }
+}
+
+/// Current Systole/Flatline cursor alpha for the active vein at `b.now_ns`.
 /// Always returns `1.0` when focused under `motion = still`.
 pub fn Body.cursor_alpha(b: Body) -> f32 {
     let pulse_mode: ichor.perfuse.CursorPulseMode = if !b.focused {
@@ -301,9 +345,24 @@ pub fn Body.cursor_alpha(b: Body) -> f32 {
     } else {
         .FocusedSteady
     }
+    let flatline_el: Option<u64> = if b.marrow.motion.allows_effects()
+        && b.active_vein < b.vein_flatline_start.len()
+    {
+        match b.vein_flatline_start[b.active_vein] {
+            .Some(t0) => .Some(ichor.perfuse.elapsed_ns_since(b.now_ns, t0)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
     let phase_ns: u64 = ichor.perfuse.elapsed_ns_since(b.now_ns, b.systole_epoch_ns)
         .wrapping_add(b.systole_phase_bias_ns)
-    ichor.perfuse.cursor_alpha_for_motion(b.marrow.motion, phase_ns, pulse_mode)
+    ichor.perfuse.cursor_alpha_for_motion_with_flatline(
+        b.marrow.motion,
+        phase_ns,
+        pulse_mode,
+        flatline_el,
+    )
 }
 
 /// Current Flush intensity in `[0.0, 1.0]` at `b.now_ns`. Always `0.0` under `calm`/`still`.
@@ -360,7 +419,7 @@ pub fn Body.has_active_bleed(b: Body) -> bool {
         && b.vein_caches[b.active_vein].has_active_bleed()
 }
 
-/// True when any animation (Systole, Bleed, Flush, or Clamp) currently needs frame ticks.
+/// True when any animation (Systole, Bleed, Flush, Clamp, or Flatline) currently needs frame ticks.
 /// Always `false` when `marrow.motion == .Still`.
 pub fn Body.has_active_motion(b: Body) -> bool {
     if b.marrow.motion.is_still() {
@@ -372,10 +431,10 @@ pub fn Body.has_active_motion(b: Body) -> bool {
     if !b.marrow.motion.allows_effects() {
         return false
     }
-    b.flush_start_ns.is_some() || b.clamp_start_ns.is_some() || b.has_active_bleed()
+    b.flush_start_ns.is_some() || b.clamp_start_ns.is_some() || b.has_active_bleed() || b.flatline_active()
 }
 
-/// Advance monotonic time to `now_ns`, prune expired Bleed/Flush/Clamp animations,
+/// Advance monotonic time to `now_ns`, prune expired Bleed/Flush/Clamp/Flatline animations,
 /// and mark `b.needs_redraw = true` only when visual motion state actually changed.
 /// Returns `true` when a redraw is needed; guaranteed zero-work `false` under `motion = still`.
 pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
@@ -402,6 +461,20 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
                 b.clamp_from_pos = b.active_vein.to_f32()
                 b.clamp_to_pos = b.active_vein.to_f32()
             }
+        }
+        let fi: u64 = 0u64
+        while fi < b.vein_flatline_start.len() {
+            if b.vein_flatline_start[fi] is .Some(t0) {
+                if ichor.perfuse.elapsed_ns_since(b.now_ns, t0) >= ichor.perfuse.FLATLINE_DURATION_NS {
+                    b.vein_flatline_start[fi] = .None
+                    if fi == b.active_vein {
+                        b.systole_epoch_ns = t0.wrapping_add(ichor.perfuse.FLATLINE_DURATION_NS)
+                        b.systole_phase_bias_ns = 0u64
+                        changed = true
+                    }
+                }
+            }
+            fi += 1u64
         }
         if b.active_vein < b.vein_caches.len() {
             if b.vein_caches[b.active_vein].prune_bleed(b.now_ns) {
@@ -453,6 +526,8 @@ pub fn Body.add_vein(
     b.vein_titles.push(move title)
     b.vein_cwds.push(move cwd)
     b.vein_ids.push(vid)
+    b.vein_cursor_failed.push(false)
+    b.vein_flatline_start.push(.None)
     let next_idx: u64 = b.veins.len() - 1u64
     b.active_vein = next_idx
     if b.marrow.motion.allows_effects() && had_multiple && b.veins.len() > 1u64 {
@@ -513,6 +588,11 @@ pub fn Body.pump_all(
                 },
                 .Transfusion(req) => {
                     apply_transfusion_symptom(mut b, move req)
+                },
+                .Prompt(pe) => {
+                    if apply_prompt_symptom(mut b, i, pe) && i == b.active_vein {
+                        any_visual = true
+                    }
                 },
                 .Flatline(_) => {
                     flatlined = true
@@ -604,6 +684,7 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                     focused: b.focused,
                     blink_on: true,
                     cursor_alpha: b.cursor_alpha(),
+                    cursor_color_override: b.cursor_color_override(),
                     bg_override,
                     bleed_now_ns: b.now_ns,
                     bleed_fresh: ichor.perfuse.rgb_to_ui(ichor.serum.FRESH_RGB),
@@ -1316,13 +1397,7 @@ priv fn handle_reflex(
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
     match reflex {
         .Aspirate => {
-            if b.active_vein < b.veins.len() {
-                let text: str = b.veins[b.active_vein].terminal.selected_text()
-                if !text.is_empty() {
-                    b.clipboard = text.clone()
-                    b.pending_clipboard_write = .Some(move text)
-                }
-            }
+            aspirate_active(mut b)
         },
         .Transfuse => {
             b.pending_transfuse_request = true
@@ -1385,6 +1460,30 @@ priv fn handle_reflex(
                 b.veins[b.active_vein].terminal.scroll(.Bottom)
                 sync_active_cache(mut b)
                 b.needs_redraw = true
+            }
+        },
+        .PrevPrompt => {
+            if b.active_vein < b.veins.len() {
+                if ichor.vein.jump_prev_prompt(mut b.veins[b.active_vein].terminal) {
+                    sync_active_cache(mut b)
+                    b.needs_redraw = true
+                }
+            }
+        },
+        .NextPrompt => {
+            if b.active_vein < b.veins.len() {
+                if ichor.vein.jump_next_prompt(mut b.veins[b.active_vein].terminal) {
+                    sync_active_cache(mut b)
+                    b.needs_redraw = true
+                }
+            }
+        },
+        .SelectLastOutput => {
+            if b.active_vein < b.veins.len() {
+                if ichor.vein.select_last_command_output(mut b.veins[b.active_vein].terminal).is_some() {
+                    aspirate_active(mut b)
+                    b.needs_redraw = true
+                }
             }
         },
         .Flush => {
@@ -1474,6 +1573,20 @@ priv fn clamp_vein_at(
             std.sys.Stdio.eprintln("ichor: failed to remove image cache state for vein $idx")
         },
     }
+    try {
+        let _ = b.vein_cursor_failed.remove(idx)?
+    } catch {
+        std.NotFound => {
+            std.sys.Stdio.eprintln("ichor: failed to remove cursor failure state for vein $idx")
+        },
+    }
+    try {
+        let _ = b.vein_flatline_start.remove(idx)?
+    } catch {
+        std.NotFound => {
+            std.sys.Stdio.eprintln("ichor: failed to remove flatline state for vein $idx")
+        },
+    }
 
     b.selecting = false
     b.pointer.reset()
@@ -1524,6 +1637,8 @@ priv fn clamp_all_veins_in_place(mut b: Body) needs { pty.PtySys, std.os.Libc } 
         vi += 1u64
     }
     b.vein_ids.clear()
+    b.vein_cursor_failed.clear()
+    b.vein_flatline_start.clear()
     b.active_vein = 0u64
 }
 
@@ -1645,6 +1760,50 @@ priv fn transfuse_text_into_active(mut b: Body, text: str) needs { pty.PtySys, s
         }
         let _ = b.veins[b.active_vein].write(encoded.view_of())
         b.needs_redraw = true
+    }
+}
+
+priv fn aspirate_active(mut b: Body) {
+    if b.active_vein < b.veins.len() {
+        let text: str = b.veins[b.active_vein].terminal.selected_text()
+        if !text.is_empty() {
+            b.clipboard = text.clone()
+            b.pending_clipboard_write = .Some(move text)
+        }
+    }
+}
+
+priv fn apply_prompt_symptom(mut b: Body, idx: u64, pe: vt.PromptEvent) -> bool {
+    if idx >= b.vein_cursor_failed.len() || idx >= b.vein_flatline_start.len() {
+        return false
+    }
+    match pe {
+        .CommandEnd { exit_code: .Some(code) } if code != 0i32 => {
+            let was_failed: bool = b.vein_cursor_failed[idx]
+            b.vein_cursor_failed[idx] = true
+            if b.marrow.motion.allows_effects() {
+                b.vein_flatline_start[idx] = .Some(b.now_ns)
+                if idx == b.active_vein {
+                    b.last_cursor_alpha = b.cursor_alpha()
+                }
+                true
+            } else {
+                !was_failed
+            }
+        },
+        .CommandExecuted | .CommandEnd { .. } => {
+            let was_failed: bool = b.vein_cursor_failed[idx]
+            let was_flat: bool = b.vein_flatline_start[idx].is_some()
+            b.vein_cursor_failed[idx] = false
+            b.vein_flatline_start[idx] = .None
+            if was_flat && idx == b.active_vein && b.marrow.motion.allows_systole() {
+                b.systole_epoch_ns = b.now_ns
+                b.systole_phase_bias_ns = 0u64
+                b.last_cursor_alpha = b.cursor_alpha()
+            }
+            was_failed || was_flat
+        },
+        .PromptStart | .CommandStart => false,
     }
 }
 
@@ -2318,5 +2477,240 @@ test "Body image cache isolates veins, releases GPU images when veins clamp, and
         assert body.image_cache.live_count() == 0u64
 
         body.clamp_all()
+    }
+}
+
+test "OSC 133 prompt jumping and select-last-output reflexes work end-to-end via Body and no-op without marks" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            motion: .Still,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ser: ichor.serum.Serum = ichor.serum.arterial()
+        let term: vt.Terminal = ichor.vein.build_terminal(m, 5u64, 40u64)
+
+        // Three OSC 133 commands pushing prompts p0 (row 0), p1 (row 4), p2 (row 8) into the clot,
+        // with p3 at row 13 on the 5-row live screen (total 14 rows, sb = 9).
+        term.feed_str("\x1b]133;A\x07p0$ \x1b]133;B\x07echo one\r\n\x1b]133;C\x07one-a\r\none-b\r\none-c\r\n\x1b]133;D;0\x07")
+        term.feed_str("\x1b]133;A\x07p1$ \x1b]133;B\x07echo two\r\n\x1b]133;C\x07two-a\r\ntwo-b\r\ntwo-c\r\n\x1b]133;D;0\x07")
+        term.feed_str("\x1b]133;A\x07p2$ \x1b]133;B\x07echo three\r\n\x1b]133;C\x07three-a\r\nthree-b\r\nthree-c\r\nthree-d\r\n\x1b]133;D;0\x07")
+        term.feed_str("\x1b]133;A\x07p3$ \x1b]133;B\x07")
+
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move term, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        let sb: u64 = body.veins[0].terminal.scrollback_len()
+        assert sb > 0u64
+
+        // Cmd+Up / Cmd+Down dispatch PrevPrompt / NextPrompt through pulse -> Body.
+        let cmd: ui.Mods = ui.Mods { cmd: true }
+        on(mut body, Signal.KeyDown { key: .Up, mods: cmd, repeat: false }, mut cmds)
+        assert sb - body.veins[0].terminal.viewport_offset() == 8u64
+        on(mut body, Signal.KeyDown { key: .Up, mods: cmd, repeat: true }, mut cmds)
+        assert sb - body.veins[0].terminal.viewport_offset() == 4u64
+        on(mut body, Signal.KeyDown { key: .Up, mods: cmd, repeat: false }, mut cmds)
+        assert sb - body.veins[0].terminal.viewport_offset() == 0u64
+        // Clamped at top prompt: another PrevPrompt leaves offset unchanged.
+        body.needs_redraw = false
+        on(mut body, Signal.KeyDown { key: .Up, mods: cmd, repeat: false }, mut cmds)
+        assert sb - body.veins[0].terminal.viewport_offset() == 0u64
+        assert !body.needs_redraw
+
+        on(mut body, Signal.KeyDown { key: .Down, mods: cmd, repeat: false }, mut cmds)
+        assert sb - body.veins[0].terminal.viewport_offset() == 4u64
+        on(mut body, Signal.KeyDown { key: .Down, mods: cmd, repeat: false }, mut cmds)
+        assert sb - body.veins[0].terminal.viewport_offset() == 8u64
+        on(mut body, Signal.KeyDown { key: .Down, mods: cmd, repeat: false }, mut cmds)
+        assert body.veins[0].terminal.viewport_offset() == 0u64
+
+        // Cmd+Shift+A selects last finished command's output and copies via Aspirate path.
+        let cmd_shift: ui.Mods = ui.Mods { cmd: true, shift: true }
+        on(mut body, Signal.KeyDown { key: .Char { ch: 97u32 }, mods: cmd_shift, repeat: false }, mut cmds)
+        assert body.veins[0].terminal.selected_text() == "three-a\nthree-b\nthree-c\nthree-d"
+        assert body.clipboard == "three-a\nthree-b\nthree-c\nthree-d"
+        assert body.pending_clipboard_write == .Some("three-a\nthree-b\nthree-c\nthree-d")
+
+        // Non-integrated shell vein: PrevPrompt, NextPrompt, and SelectLastOutput are pure no-ops.
+        let plain: vt.Terminal = ichor.vein.build_terminal(m, 5u64, 40u64)
+        let li: u64 = 0u64
+        while li < 20u64 {
+            plain.feed_str("plain-$li\r\n")
+            li += 1u64
+        }
+        plain.scroll(.Delta(4i64))
+        body.add_vein(ichor.vein.Vein.new(move plain, .None))
+        body.clipboard = "unchanged"
+        body.pending_clipboard_write = .None
+        body.needs_redraw = false
+
+        on(mut body, Signal.Reflex(.PrevPrompt), mut cmds)
+        on(mut body, Signal.Reflex(.NextPrompt), mut cmds)
+        on(mut body, Signal.Reflex(.SelectLastOutput), mut cmds)
+        assert body.veins[1].terminal.viewport_offset() == 4u64
+        assert body.veins[1].terminal.selection().is_none()
+        assert body.clipboard == "unchanged"
+        assert body.pending_clipboard_write.is_none()
+        assert !body.needs_redraw
+
+        body.clamp_all()
+    }
+}
+
+test "OSC 133 non-zero exit triggers 600 ms flatline under motion = full and venous cursor tint until next command" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let eps: f32 = 1e-4f32
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            motion: .Full,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ser: ichor.serum.Serum = ichor.serum.arterial()
+        let venous_rgb: vt.Rgb = vt.Rgb.new(0x6Eu8, 0x14u8, 0x23u8)
+        assert ser.venous == venous_rgb
+
+        let t0: vt.Terminal = ichor.vein.build_terminal(m, 6u64, 40u64)
+        let t1: vt.Terminal = ichor.vein.build_terminal(m, 6u64, 40u64)
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t0, .None))
+        veins.push(ichor.vein.Vein.new(move t1, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // Advance to t = 100 ms (normally near peak systole).
+        let _ = body.advance_motion(100_000_000u64)
+        assert !body.cursor_failed()
+        assert body.cursor_color() == ser.cursor
+
+        // Command fails with exit code 1, followed immediately by next prompt A + B.
+        body.veins[0].terminal.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+        on(mut body, Signal.Pump, mut cmds)
+
+        // Immediately at t0 = 100 ms: venous tint is active and flatline holds 0.35.
+        assert body.cursor_failed()
+        assert body.flatline_active()
+        assert body.cursor_color() == venous_rgb
+        assert body.cursor_color_override() == .Some(venous_rgb)
+        assert std.f32.abs(body.cursor_alpha() - 0.35f32) < eps
+
+        // Vein 1 is unaffected when switched to; switching back preserves vein 0's venous tint.
+        on(mut body, Signal.SwitchVein(1u64), mut cmds)
+        assert !body.cursor_failed()
+        assert body.cursor_color() == ser.cursor
+        on(mut body, Signal.SwitchVein(0u64), mut cmds)
+        assert body.cursor_failed()
+        assert body.cursor_color() == venous_rgb
+
+        // Breakpoints during the 600 ms flatline (t0 + 90ms, t0 + 320ms, t0 + 599ms):
+        // flat at 0.35 — no systolic upstroke, no dicrotic notch.
+        let _ = body.advance_motion(190_000_000u64) // +90 ms
+        assert body.flatline_active()
+        assert std.f32.abs(body.cursor_alpha() - 0.35f32) < eps
+        let _ = body.advance_motion(420_000_000u64) // +320 ms
+        assert body.flatline_active()
+        assert std.f32.abs(body.cursor_alpha() - 0.35f32) < eps
+        let _ = body.advance_motion(699_000_000u64) // +599 ms
+        assert body.flatline_active()
+        assert std.f32.abs(body.cursor_alpha() - 0.35f32) < eps
+
+        // At t0 + 600 ms (700 ms): flatline ends smoothly at 0.35; venous tint persists!
+        let _ = body.advance_motion(700_000_000u64)
+        assert !body.flatline_active()
+        assert body.cursor_failed()
+        assert body.cursor_color() == venous_rgb
+        assert std.f32.abs(body.cursor_alpha() - 0.35f32) < eps
+
+        // Normal beat resumes: +90 ms -> 1.00 peak, +320 ms -> 0.68 dicrotic notch; still venous!
+        let _ = body.advance_motion(790_000_000u64)
+        assert std.f32.abs(body.cursor_alpha() - 1.00f32) < eps
+        assert body.cursor_color() == venous_rgb
+        let _ = body.advance_motion(1_020_000_000u64)
+        assert std.f32.abs(body.cursor_alpha() - 0.68f32) < eps
+        assert body.cursor_color() == venous_rgb
+
+        // Next command begins (OSC 133;C): venous tint clears immediately.
+        body.veins[0].terminal.feed_str("echo ok\r\n\x1b]133;C\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert !body.cursor_failed()
+        assert body.cursor_color() == ser.cursor
+        assert body.cursor_color_override().is_none()
+
+        // Zero exit code (OSC 133;D;0) does NOT trigger flatline or venous tint.
+        body.veins[0].terminal.feed_str("ok\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert !body.cursor_failed()
+        assert !body.flatline_active()
+        assert body.cursor_color() == ser.cursor
+
+        body.clamp_all()
+    }
+}
+
+test "motion = still and motion = calm still tint cursor venous on non-zero exit while respecting motion rules and idle fast path" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let ser: ichor.serum.Serum = ichor.serum.arterial()
+        let venous_rgb: vt.Rgb = vt.Rgb.new(0x6Eu8, 0x14u8, 0x23u8)
+
+        // motion = still: static alpha 1.0, zero active motion, zero idle work, STILL tints venous!
+        let m_still: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            motion: .Still,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ts: vt.Terminal = ichor.vein.build_terminal(m_still, 6u64, 40u64)
+        let vs: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        vs.push(ichor.vein.Vein.new(move ts, .None))
+        let still_body: Body = Body.from_veins(move vs, m_still, ser)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        still_body.veins[0].terminal.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07bad\r\n\x1b]133;C\x07\x1b]133;D;2\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+        on(mut still_body, Signal.Pump, mut cmds)
+
+        assert still_body.cursor_failed()
+        assert still_body.cursor_color() == venous_rgb
+        assert !still_body.flatline_active()
+        assert !still_body.has_active_motion()
+        assert still_body.cursor_alpha() == 1.0f32
+
+        // Advancing time under still does zero work and keeps alpha at 1.0 and color venous.
+        still_body.needs_redraw = false
+        assert still_body.advance_motion(90_000_000u64) == false
+        assert still_body.advance_motion(320_000_000u64) == false
+        assert still_body.advance_motion(700_000_000u64) == false
+        assert !still_body.needs_redraw
+        assert still_body.cursor_alpha() == 1.0f32
+        assert still_body.cursor_color() == venous_rgb
+
+        // Idle pump rebuilds zero rows and leaves needs_redraw false.
+        on(mut still_body, Signal.Pump, mut cmds)
+        assert !still_body.needs_redraw
+        assert still_body.vein_caches[0].last_rebuilt_rows == 0u64
+
+        // Next command (OSC 133;C) clears venous tint and requests one redraw.
+        still_body.veins[0].terminal.feed_str("ok\r\n\x1b]133;C\x07")
+        on(mut still_body, Signal.Pump, mut cmds)
+        assert !still_body.cursor_failed()
+        assert still_body.cursor_color() == ser.cursor
+        assert still_body.needs_redraw
+        still_body.clamp_all()
+
+        // motion = calm: systole keeps beating (no flatline hold), AND cursor tints venous!
+        let m_calm: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            motion: .Calm,
+            ..ichor.marrow.Marrow.default()
+        }
+        let tc: vt.Terminal = ichor.vein.build_terminal(m_calm, 6u64, 40u64)
+        let vc: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        vc.push(ichor.vein.Vein.new(move tc, .None))
+        let calm_body: Body = Body.from_veins(move vc, m_calm, ser)
+
+        calm_body.veins[0].terminal.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07bad\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+        on(mut calm_body, Signal.Pump, mut cmds)
+        assert calm_body.cursor_failed()
+        assert calm_body.cursor_color() == venous_rgb
+        assert !calm_body.flatline_active()
+        let _ = calm_body.advance_motion(90_000_000u64)
+        assert std.f32.abs(calm_body.cursor_alpha() - 1.00f32) < 1e-4f32
+        assert calm_body.cursor_color() == venous_rgb
+        calm_body.clamp_all()
     }
 }

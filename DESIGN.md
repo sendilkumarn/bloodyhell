@@ -84,6 +84,14 @@ entirely on the cursor. No fade-and-slide on anything.
 
 4. **Clamp** — switching veins slides the active underline, 160 ms ease-out.
 
+5. **Flatline** — when a shell with OSC 133 integration reports a non-zero exit
+   code (`OSC 133;D;<code>`), the systole envelope drops flat at its baseline
+   alpha (0.35 — no upstroke, no dicrotic notch) for 600 ms, then resumes the
+   normal 833 ms beat from phase zero. In every motion mode — including `calm`
+   and `still` — the cursor also shifts to `venous` (`#6E1423` in `arterial`)
+   until the next command begins (`OSC 133;C`), so the failure cue remains
+   legible when motion is turned off.
+
 `motion = full | calm | still` in marrow. `calm` keeps systole only; `still`
 holds the cursor steady. Honour it everywhere.
 

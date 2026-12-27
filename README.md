@@ -87,9 +87,10 @@ keyboard protocol, mouse tracking — and written to the PTY.
 
 **What the child reports back** arrives as `Symptom` values drained from the
 terminal: `Titled` (OSC 0/2), `Palpitation` (the bell), `Transfusion` (OSC 52
-clipboard), `Cwd` (OSC 7), and `Flatline` when the child exits. Replies the
-terminal owes the child, such as cursor-position reports, are written straight
-back to the PTY and never surface to the app.
+clipboard), `Cwd` (OSC 7), `Prompt` (OSC 133 prompt/command lifecycle and exit
+codes), and `Flatline` when the child exits. Replies the terminal owes the
+child, such as cursor-position reports, are written straight back to the PTY
+and never surface to the app.
 
 ## Building and Running
 
@@ -229,7 +230,31 @@ auto-repeat.
 | `Shift+PageDown` | `ScrollPageDown` | Yes | Scrolls down one viewport page |
 | `Shift+Home` or `Cmd+Home` | `ScrollToTop` | No | Jumps to the top of the clot |
 | `Shift+End` or `Cmd+End` | `ScrollToBottom` | No | Jumps to the bottom (live screen) |
+| `Cmd+Up` | `PrevPrompt` | Yes | Scrolls up to the previous OSC 133 prompt row in the clot (no-op without marks) |
+| `Cmd+Down` | `NextPrompt` | Yes | Scrolls down to the next OSC 133 prompt row or returns to the live screen (no-op without marks) |
+| `Cmd+Shift+A` | `SelectLastOutput` | No | Selects the output region of the most recent finished OSC 133 command and copies it via `Aspirate` (no-op without marks) |
 | `Cmd+K` | `Flush` | No | Clears the clot (scrollback history) |
+
+### Shell Integration (OSC 133)
+
+When your shell emits FinalTerm / OSC 133 semantic prompt marks (`A` prompt
+start, `B` command input start, `C` command execution / output start, `D;<code>`
+command finished), `ichor` enables three features:
+
+- **Prompt jumping** (`Cmd+Up` / `Cmd+Down`): jumps across prompt rows in the
+  clot and clamps cleanly at the earliest prompt and live bottom.
+- **Select & copy last command output** (`Cmd+Shift+A`): locates the most recent
+  finished command's `SemanticKind.Output` cells from the marks, selects the
+  exact output region, and puts it on the clipboard via `Aspirate`.
+- **Flatline failure cue**: when a command finishes with a non-zero exit code
+  (`OSC 133;D;<code>`), the cursor tints to `venous` (`#6E1423` in `arterial`)
+  until the next command starts (`OSC 133;C`) in every motion mode — including
+  `calm` and `still`. Under `motion = full`, the systole pulse also flatlines at
+  its baseline alpha (`0.35`, no upstroke or dicrotic notch) for `600 ms` before
+  resuming its normal beat.
+
+Shells without OSC 133 integration are unaffected: prompt jumping and
+select-last-output degrade to strict no-ops, and the cursor behaves normally.
 
 Mouse and vein bar interactions:
 
@@ -329,6 +354,10 @@ Remaining graphics gaps and other missing or unverified features:
   it renders the active full frame statically.
 - **Sixel pixel aspect ratio.** `vt` currently decodes Sixel at a 1:1 pixel
   ratio (`P1` and raster aspect attributes are ignored).
+- **Automatic shell integration injection.** `ichor` handles OSC 133 marks
+  emitted by your shell (prompt jumping, last-output selection, and the
+  flatline failure cue), but does not auto-inject integration scripts into
+  `zsh`/`bash`/`fish`; configure your shell to emit OSC 133 sequences.
 - **Splits.** Veins are tabs only; there is no pane splitting.
 - **Ligatures and complex shaping** are untested.
 - **Mouse selection accuracy** is unverified. Pointer hit-testing offsets by the

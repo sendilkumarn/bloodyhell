@@ -36,6 +36,8 @@ pub enum Symptom {
     Transfusion(ClipboardRequest),
     /// Working directory reported by the child (`OSC 7` / `OSC 9;9;`).
     Cwd(str),
+    /// Semantic prompt/command lifecycle mark (`OSC 133;A/B/C/D`).
+    Prompt(vt.PromptEvent),
     /// The child process exited with the given status (emitted at most once).
     Flatline(pty.ExitStatus),
 }
@@ -178,7 +180,9 @@ pub fn translate_event(
             translate_osc_ext(move ext, mut out_symptoms)
         },
         .IconTitle(_) => {},
-        .PromptMark(_) => {},
+        .PromptMark(pe) => {
+            out_symptoms.push(.Prompt(pe))
+        },
         .PaletteChanged { .. } => {},
         .TmuxControl(_) => {},
     }
@@ -195,6 +199,179 @@ pub fn drain_terminal_events(
     for ev in move raw {
         translate_event(move ev, mut out_symptoms, mut out_replies)
     }
+}
+
+/// Return `true` if `term` currently holds at least one OSC 133 `.Prompt` mark.
+pub fn has_prompt_marks(term: vt.Terminal) -> bool {
+    let n: u64 = term.prompt_marks_len()
+    let i: u64 = 0u64
+    while i < n {
+        if term.prompt_mark_at(i) is .Some(m) {
+            if m.phase is .Prompt {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Jump `term`'s viewport up to the previous OSC 133 prompt row above the current
+/// viewport top. Works in the clot, clamps cleanly at the earliest prompt, and
+/// no-ops when no marks exist or on the alternate screen.
+/// Returns `true` if `viewport_offset()` changed.
+pub fn jump_prev_prompt(mut term: vt.Terminal) -> bool {
+    if term.is_alt_screen() || term.prompt_marks_len() == 0u64 {
+        return false
+    }
+    let sb: u64 = term.scrollback_len()
+    let cur_off: u64 = term.viewport_offset()
+    let vp_top: u64 = if cur_off >= sb { 0u64 } else { sb - cur_off }
+    let .Some(target_row) = term.prev_prompt_row(vp_top) else {
+        return false
+    }
+    scroll_to_abs_row(mut term, target_row)
+}
+
+/// Jump `term`'s viewport down to the next OSC 133 prompt row below the current
+/// viewport top, clamping cleanly to the live screen bottom. When scrolled into
+/// the clot past the last prompt mark, returns to the live bottom; when no
+/// prompt marks exist or on the alternate screen, strictly no-ops.
+/// Returns `true` if `viewport_offset()` changed.
+pub fn jump_next_prompt(mut term: vt.Terminal) -> bool {
+    if term.is_alt_screen() || term.prompt_marks_len() == 0u64 {
+        return false
+    }
+    let sb: u64 = term.scrollback_len()
+    let cur_off: u64 = term.viewport_offset()
+    let vp_top: u64 = if cur_off >= sb { 0u64 } else { sb - cur_off }
+    match term.next_prompt_row(vp_top) {
+        .Some(target_row) => scroll_to_abs_row(mut term, target_row),
+        .None => {
+            if cur_off > 0u64 && has_prompt_marks(term) {
+                term.scroll(.Bottom)
+                term.viewport_offset() != cur_off
+            } else {
+                false
+            }
+        },
+    }
+}
+
+/// Compute the `vt.Selection` covering the `vt.SemanticKind.Output` cells of the
+/// most recent finished OSC 133 command, bounded by its prompt marks.
+///
+/// Returns `.None` when no OSC 133 marks exist, when no command has finished, or
+/// when the most recent finished command produced no output cells.
+pub fn last_command_output_selection(term: vt.Terminal) -> Option<vt.Selection> {
+    let total_rows: u64 = term.total_rows()
+    let cols: u64 = term.cols()
+    if total_rows == 0u64 || cols == 0u64 || term.prompt_marks_len() == 0u64 {
+        return .None
+    }
+
+    let ordered: Vec<SequencedMark> = collect_chronological_marks(term)
+    if ordered.len() == 0u64 {
+        return .None
+    }
+
+    let cur_start: Option<vt.AbsPoint> = .None
+    let saw_prior_mark: bool = false
+    let last_range: Option<(vt.AbsPoint, vt.AbsPoint)> = .None
+
+    for entry in ordered {
+        let m: vt.PromptMark = entry.mark
+        let pt: vt.AbsPoint = vt.AbsPoint { abs_row: m.abs_row, col: m.col }
+        match m.phase {
+            .Prompt => {
+                if cur_start is .Some(st) {
+                    last_range = .Some((st, pt))
+                }
+                cur_start = .None
+                saw_prior_mark = true
+            },
+            .Input => {
+                cur_start = .None
+                saw_prior_mark = true
+            },
+            .Output { exit_code } => {
+                if cur_start is .Some(st) {
+                    last_range = .Some((st, pt))
+                    cur_start = .None
+                } else if exit_code.is_some() {
+                    if saw_prior_mark {
+                        last_range = .Some((pt, pt))
+                    } else {
+                        last_range = .Some((vt.AbsPoint { abs_row: 0u64, col: 0u64 }, pt))
+                    }
+                } else {
+                    cur_start = .Some(pt)
+                }
+                saw_prior_mark = true
+            },
+        }
+    }
+
+    let .Some((start_pt, end_pt)) = last_range else {
+        return .None
+    }
+
+    if start_pt.abs_row > end_pt.abs_row
+        || (start_pt.abs_row == end_pt.abs_row && start_pt.col >= end_pt.col)
+    {
+        return .None
+    }
+    if start_pt.abs_row >= total_rows {
+        return .None
+    }
+
+    let max_row: u64 = if end_pt.abs_row < total_rows { end_pt.abs_row } else { total_rows - 1u64 }
+    let first_out: Option<vt.AbsPoint> = .None
+    let last_out: Option<vt.AbsPoint> = .None
+
+    let row: u64 = start_pt.abs_row
+    while row <= max_row {
+        let c_start: u64 = if row == start_pt.abs_row { start_pt.col } else { 0u64 }
+        let c_end: u64 = if row == end_pt.abs_row {
+            if end_pt.col < cols { end_pt.col } else { cols }
+        } else {
+            cols
+        }
+        let col: u64 = c_start
+        while col < c_end {
+            let cell: vt.Cell = abs_cell(term, row, col)
+            if cell.semantic() == .Output && !cell.is_empty() {
+                let end_col: u64 = match cell.width() {
+                    .Wide => if col + 1u64 < cols { col + 1u64 } else { col },
+                    _ => col,
+                }
+                if first_out.is_none() {
+                    first_out = .Some(vt.AbsPoint { abs_row: row, col })
+                }
+                last_out = .Some(vt.AbsPoint { abs_row: row, col: end_col })
+            }
+            col += 1u64
+        }
+        row += 1u64
+    }
+
+    match (first_out, last_out) {
+        (.Some(anchor), .Some(focus)) => {
+            .Some(vt.Selection { anchor, focus, kind: .Char })
+        },
+        _ => .None,
+    }
+}
+
+/// Select the output region of the most recent finished OSC 133 command on `term`.
+/// Returns the applied `vt.Selection`, or `.None` without modifying any existing
+/// selection if no finished command with output exists.
+pub fn select_last_command_output(mut term: vt.Terminal) -> Option<vt.Selection> {
+    let .Some(sel) = last_command_output_selection(term) else {
+        return .None
+    }
+    term.set_selection(sel)
+    .Some(sel)
 }
 
 /// Spawn the shell configured in `marrow` at `(rows, cols)` using default spawn options.
@@ -467,6 +644,106 @@ priv enum ReadStep {
     Bytes(u64),
     Quiet,
     Eof,
+}
+
+@derive(Copy)
+priv struct SequencedMark {
+    seq: u64,
+    mark: vt.PromptMark,
+}
+
+priv fn scroll_to_abs_row(mut term: vt.Terminal, target_abs_row: u64) -> bool {
+    if term.is_alt_screen() {
+        return false
+    }
+    let sb: u64 = term.scrollback_len()
+    let cur_off: u64 = term.viewport_offset()
+    let target_off: u64 = if target_abs_row >= sb { 0u64 } else { sb - target_abs_row }
+    if target_off == cur_off {
+        return false
+    }
+    if target_off == 0u64 {
+        term.scroll(.Bottom)
+    } else if target_off == sb {
+        term.scroll(.Top)
+    } else if target_off > cur_off {
+        let diff: u64 = target_off - cur_off
+        term.scroll(.Delta(diff.to_i64()))
+    } else {
+        let diff: u64 = cur_off - target_off
+        term.scroll(.Delta(0i64 - diff.to_i64()))
+    }
+    term.viewport_offset() != cur_off
+}
+
+priv fn abs_cell(term: vt.Terminal, abs_row: u64, col: u64) -> vt.Cell {
+    let cols: u64 = term.cols()
+    if col >= cols {
+        return vt.Cell.empty()
+    }
+    if term.is_alt_screen() {
+        if abs_row >= term.rows() {
+            return vt.Cell.empty()
+        }
+        return term.cell(abs_row, col)
+    }
+    let total: u64 = term.total_rows()
+    if abs_row >= total {
+        return vt.Cell.empty()
+    }
+    let sb: u64 = term.scrollback_len()
+    if abs_row < sb {
+        return term.scrollback_cell(abs_row, col)
+    }
+    let vp_off: u64 = term.viewport_offset()
+    let vp_top: u64 = if vp_off >= sb { 0u64 } else { sb - vp_off }
+    let rows: u64 = term.rows()
+    if abs_row >= vp_top && abs_row < vp_top + rows {
+        return term.cell(abs_row - vp_top, col)
+    }
+    let loc: vt.RowLoc = term.primary.pages.locate(abs_row)
+    let pid: u64 = loc.page_id.to_u64()
+    if pid >= term.primary.pages.pages.len() || term.primary.pages.pages[pid].is_cold() {
+        return vt.Cell.empty()
+    }
+    vt.Cell.from_raw(std.buf.get<u64>(term.primary.pages.pages[pid].cells, loc.cell_off + col))
+}
+
+priv fn collect_chronological_marks(term: vt.Terminal) -> Vec<SequencedMark> {
+    let marks: view vt.PromptMarks = term.prompt_marks()
+    let n: u64 = marks.len()
+    let out: Vec<SequencedMark> = Vec.with_capacity(n)
+    if n == 0u64 {
+        return out
+    }
+    let sorted: bool = true
+    let prev_seq: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if marks.get(i) is .Some(m) {
+            let seq: u64 = marks.sequence_at(i) ?? (i + 1u64)
+            if out.len() > 0u64 && seq < prev_seq {
+                sorted = false
+            }
+            prev_seq = seq
+            out.push(SequencedMark { seq, mark: m })
+        }
+        i += 1u64
+    }
+    if !sorted {
+        let k: u64 = 1u64
+        while k < out.len() {
+            let item: SequencedMark = out[k]
+            let j: u64 = k
+            while j > 0u64 && out[j - 1u64].seq > item.seq {
+                out[j] = out[j - 1u64]
+                j -= 1u64
+            }
+            out[j] = item
+            k += 1u64
+        }
+    }
+    out
 }
 
 priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
@@ -840,4 +1117,153 @@ test "spawn missing binary fails cleanly" {
         }
         assert spawn_failed
     }
+}
+
+test "drain_terminal_events plumbs OSC 133 prompt lifecycle and exit codes" {
+    let term: vt.Terminal = vt.Terminal.new(10u64, 60u64)
+
+    // Standard BEL-terminated and ST-terminated OSC 133 sequences with zero and non-zero exit codes.
+    term.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07echo ok\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07")
+    term.feed_str("\x1b]133;A;k=i\x1b\\$ \x1b]133;B\x1b\\false\r\n\x1b]133;C\x1b\\\x1b]133;D;127;aid=42\x1b\\")
+    term.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07echo bare\r\n\x1b]133;C\x07bare\r\n\x1b]133;D\x07")
+
+    let symptoms: Vec<Symptom> = Vec.new<Symptom>()
+    let replies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    drain_terminal_events(mut term, mut symptoms, mut replies)
+
+    assert replies.len() == 0u64
+    assert symptoms.len() == 12u64
+    assert symptoms[0] == .Prompt(.PromptStart)
+    assert symptoms[1] == .Prompt(.CommandStart)
+    assert symptoms[2] == .Prompt(.CommandExecuted)
+    assert symptoms[3] == .Prompt(.CommandEnd { exit_code: .Some(0i32) })
+    assert symptoms[4] == .Prompt(.PromptStart)
+    assert symptoms[5] == .Prompt(.CommandStart)
+    assert symptoms[6] == .Prompt(.CommandExecuted)
+    assert symptoms[7] == .Prompt(.CommandEnd { exit_code: .Some(127i32) })
+    assert symptoms[8] == .Prompt(.PromptStart)
+    assert symptoms[9] == .Prompt(.CommandStart)
+    assert symptoms[10] == .Prompt(.CommandExecuted)
+    assert symptoms[11] == .Prompt(.CommandEnd { exit_code: .None })
+
+    // Verify vt's PromptMarks recorded the prompt exit codes too.
+    let marks: view vt.PromptMarks = term.prompt_marks()
+    assert marks.exit_code_at(0u64) == .Some(0i32)
+    assert term.prompt_marks_len() >= 9u64
+}
+
+test "jump_prev_prompt and jump_next_prompt navigate clot, clamp at ends, and no-op without marks" {
+    // 5-row viewport with 100-line scrollback so prompts scroll into the clot.
+    let term: vt.Terminal = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize { rows: 5u64, cols: 40u64 },
+        scrollback: .Lines(100u64),
+        color_scheme: .Dark,
+    })
+
+    // Prompt 0 at abs_row 0 + 3 lines of output.
+    term.feed_str("\x1b]133;A\x07p0$ \x1b]133;B\x07cmd0\r\n\x1b]133;C\x07out0-1\r\nout0-2\r\nout0-3\r\n\x1b]133;D;0\x07")
+    // Prompt 1 at abs_row 4 + 3 lines of output.
+    term.feed_str("\x1b]133;A\x07p1$ \x1b]133;B\x07cmd1\r\n\x1b]133;C\x07out1-1\r\nout1-2\r\nout1-3\r\n\x1b]133;D;0\x07")
+    // Prompt 2 at abs_row 8 + 4 lines of output so prompt 2 is also in scrollback (total 13 rows, sb = 8).
+    term.feed_str("\x1b]133;A\x07p2$ \x1b]133;B\x07cmd2\r\n\x1b]133;C\x07out2-1\r\nout2-2\r\nout2-3\r\nout2-4\r\n\x1b]133;D;0\x07")
+    // Prompt 3 at abs_row 13 (on live screen; cursor on row 13).
+    term.feed_str("\x1b]133;A\x07p3$ \x1b]133;B\x07")
+
+    let sb: u64 = term.scrollback_len()
+    assert sb == 9u64 // total_rows = 14, rows = 5 -> live top = 9
+    assert term.viewport_offset() == 0u64
+
+    // Step backward through prompts: vp_top 9 -> 8 -> 4 -> 0 -> clamped at 0.
+    assert jump_prev_prompt(mut term) == true
+    assert sb - term.viewport_offset() == 8u64
+    assert term.row_text(0u64).starts_with("p2$")
+
+    assert jump_prev_prompt(mut term) == true
+    assert sb - term.viewport_offset() == 4u64
+    assert term.row_text(0u64).starts_with("p1$")
+
+    assert jump_prev_prompt(mut term) == true
+    assert sb - term.viewport_offset() == 0u64
+    assert term.row_text(0u64).starts_with("p0$")
+
+    // Already at earliest prompt: clamps with no-op.
+    assert jump_prev_prompt(mut term) == false
+    assert sb - term.viewport_offset() == 0u64
+
+    // Step forward through prompts: vp_top 0 -> 4 -> 8 -> live bottom (9, showing prompt 3) -> clamped at bottom.
+    assert jump_next_prompt(mut term) == true
+    assert sb - term.viewport_offset() == 4u64
+    assert term.row_text(0u64).starts_with("p1$")
+
+    assert jump_next_prompt(mut term) == true
+    assert sb - term.viewport_offset() == 8u64
+    assert term.row_text(0u64).starts_with("p2$")
+
+    assert jump_next_prompt(mut term) == true
+    assert term.viewport_offset() == 0u64
+
+    // Already at live bottom: clamps with no-op.
+    assert jump_next_prompt(mut term) == false
+    assert term.viewport_offset() == 0u64
+
+    // Non-integrated shell (no OSC 133 marks) strictly no-ops in both directions even when scrolled.
+    let plain: vt.Terminal = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize { rows: 5u64, cols: 40u64 },
+        scrollback: .Lines(100u64),
+        color_scheme: .Dark,
+    })
+    let i: u64 = 0u64
+    while i < 20u64 {
+        plain.feed_str("plain-$i\r\n")
+        i += 1u64
+    }
+    plain.scroll(.Delta(5i64))
+    assert plain.viewport_offset() == 5u64
+    assert jump_prev_prompt(mut plain) == false
+    assert plain.viewport_offset() == 5u64
+    assert jump_next_prompt(mut plain) == false
+    assert plain.viewport_offset() == 5u64
+}
+
+test "select_last_command_output uses marks and SemanticKind across clot, inline C, blank lines, and empty/no-mark cases" {
+    let term: vt.Terminal = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize { rows: 5u64, cols: 40u64 },
+        scrollback: .Lines(100u64),
+        color_scheme: .Dark,
+    })
+
+    // No marks yet: strict no-op, leaves selection empty.
+    term.feed_str("$ echo plain\r\nplain\r\n")
+    assert select_last_command_output(mut term).is_none()
+    assert term.selection().is_none()
+
+    // Command 1: OSC 133;C on the same line as input before CRLF; multi-line output with blank line.
+    term.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07printf multi\x1b]133;C\x07\r\nfirst line\r\n\r\nthird line\r\n\x1b]133;D;0\x07")
+    // Next prompt already displayed.
+    term.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07")
+
+    let sel1: Option<vt.Selection> = select_last_command_output(mut term)
+    assert sel1.is_some()
+    assert term.selected_text() == "first line\n\nthird line"
+
+    // Command 2: currently running (OSC 133;C without D yet) -> still selects Command 1 (most recent FINISHED).
+    term.feed_str("long_cmd\r\n\x1b]133;C\x07partial output\r\n")
+    let sel_while_running: Option<vt.Selection> = select_last_command_output(mut term)
+    assert sel_while_running.is_some()
+    assert term.selected_text() == "first line\n\nthird line"
+
+    // Command 2 finishes with non-zero exit code and no trailing newline; output spans clot + live screen.
+    term.feed_str("line2\r\nline3\r\nline4\r\nline5\r\nfinal-no-nl\x1b]133;D;2\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+    // Even while scrolled up into the clot, selecting last output reads absolute rows accurately.
+    term.scroll(.Top)
+    let sel2: Option<vt.Selection> = select_last_command_output(mut term)
+    assert sel2.is_some()
+    assert term.selected_text() == "partial output\nline2\nline3\nline4\nline5\nfinal-no-nl"
+
+    // Command 3: finished command with ZERO output -> returns None and does NOT select wrong lines.
+    term.clear_selection()
+    term.scroll(.Bottom)
+    term.feed_str("true\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+    assert select_last_command_output(mut term).is_none()
+    assert term.selection().is_none()
 }

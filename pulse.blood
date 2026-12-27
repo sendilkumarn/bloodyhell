@@ -16,14 +16,17 @@ pub enum Reflex {
     ScrollPageDown,
     ScrollToTop,
     ScrollToBottom,
+    PrevPrompt,
+    NextPrompt,
+    SelectLastOutput,
     Flush,
 }
 
 /// Whether a reflex should fire again on OS key auto-repeat.
 pub fn Reflex.is_repeatable(r: Reflex) -> bool {
     match r {
-        .Dilate | .Constrict | .NextVein | .PrevVein | .ScrollPageUp | .ScrollPageDown => true,
-        .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .Flush => false,
+        .Dilate | .Constrict | .NextVein | .PrevVein | .ScrollPageUp | .ScrollPageDown | .PrevPrompt | .NextPrompt => true,
+        .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .SelectLastOutput | .Flush => false,
     }
 }
 
@@ -95,7 +98,7 @@ pub fn default_bindings() -> Vec<Binding> {
     let cmd_shift: ui.Mods = ui.Mods { cmd: true, shift: true }
     let shift: ui.Mods = ui.Mods { shift: true }
 
-    let out: Vec<Binding> = Vec.with_capacity(21u64)
+    let out: Vec<Binding> = Vec.with_capacity(24u64)
     out.push(Binding { key: .Char { ch: 99u32 }, mods: cmd, reflex: .Aspirate })       // Cmd+c
     out.push(Binding { key: .Char { ch: 118u32 }, mods: cmd, reflex: .Transfuse })     // Cmd+v
     out.push(Binding { key: .Char { ch: 116u32 }, mods: cmd, reflex: .Draw })          // Cmd+t
@@ -116,6 +119,9 @@ pub fn default_bindings() -> Vec<Binding> {
     out.push(Binding { key: .Home, mods: cmd, reflex: .ScrollToTop })                  // Cmd+Home
     out.push(Binding { key: .End, mods: shift, reflex: .ScrollToBottom })              // Shift+End
     out.push(Binding { key: .End, mods: cmd, reflex: .ScrollToBottom })                // Cmd+End
+    out.push(Binding { key: .Up, mods: cmd, reflex: .PrevPrompt })                     // Cmd+Up
+    out.push(Binding { key: .Down, mods: cmd, reflex: .NextPrompt })                   // Cmd+Down
+    out.push(Binding { key: .Char { ch: 97u32 }, mods: cmd_shift, reflex: .SelectLastOutput }) // Cmd+Shift+A
     out.push(Binding { key: .Char { ch: 107u32 }, mods: cmd, reflex: .Flush })         // Cmd+k
     out
 }
@@ -760,6 +766,10 @@ test "every reflex binding is matched first and never leaks bytes to the child" 
     assert handle_key(term, .Home, cmd, .Press, .Both, bv) == .Reflex(.ScrollToTop)
     assert handle_key(term, .End, shift, .Press, .Both, bv) == .Reflex(.ScrollToBottom)
     assert handle_key(term, .End, cmd, .Press, .Both, bv) == .Reflex(.ScrollToBottom)
+    assert handle_key(term, .Up, cmd, .Press, .Both, bv) == .Reflex(.PrevPrompt)
+    assert handle_key(term, .Down, cmd, .Press, .Both, bv) == .Reflex(.NextPrompt)
+    assert handle_key(term, .Char { ch: 97u32 }, cmd_shift, .Press, .Both, bv) == .Reflex(.SelectLastOutput)
+    assert handle_key(term, .Char { ch: 65u32 }, cmd_shift, .Press, .Both, bv) == .Reflex(.SelectLastOutput)
     assert handle_key(term, .Char { ch: 107u32 }, cmd, .Press, .Both, bv) == .Reflex(.Flush)
 
     // Case-insensitive ASCII match under same mods; wrong mods do not match.
