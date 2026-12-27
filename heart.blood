@@ -109,7 +109,10 @@ pub struct Body {
     pub vein_caches: Vec<ichor.perfuse.PerfusionCache>,
     pub vein_titles: Vec<str>,
     pub vein_cwds: Vec<str>,
+    pub image_cache: ichor.perfuse.ImageCache,
     pub now_ns: u64,
+    priv vein_ids: Vec<u64>,
+    priv next_vein_id: u64,
     priv pointer: ichor.pulse.PointerState,
     priv host_metrics: Option<ui.FontMetrics>,
     priv systole_epoch_ns: u64,
@@ -160,6 +163,7 @@ pub fn Body.from_veins(
     let vein_caches: Vec<ichor.perfuse.PerfusionCache> = Vec.with_capacity(veins.len())
     let vein_titles: Vec<str> = Vec.with_capacity(veins.len())
     let vein_cwds: Vec<str> = Vec.with_capacity(veins.len())
+    let vein_ids: Vec<u64> = Vec.with_capacity(veins.len())
 
     let bleed_on: bool = marrow.motion.allows_effects()
     let i: u64 = 0u64
@@ -169,8 +173,10 @@ pub fn Body.from_veins(
         vein_caches.push(move cache)
         vein_titles.push(veins[i].terminal.title())
         vein_cwds.push(veins[i].terminal.cwd())
+        vein_ids.push(i + 1u64)
         i += 1u64
     }
+    let next_vein_id: u64 = veins.len() + 1u64
 
     let initial_alpha: f32 = if marrow.motion.allows_systole() && marrow.cursor_blink {
         ichor.perfuse.systole_alpha(0u64)
@@ -198,7 +204,10 @@ pub fn Body.from_veins(
         vein_caches: move vein_caches,
         vein_titles: move vein_titles,
         vein_cwds: move vein_cwds,
+        image_cache: ichor.perfuse.ImageCache.new(),
         now_ns: 0u64,
+        vein_ids: move vein_ids,
+        next_vein_id,
         pointer: ichor.pulse.PointerState.new(),
         host_metrics: .None,
         systole_epoch_ns: 0u64,
@@ -415,6 +424,15 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
     changed
 }
 
+/// Stable monotonic ID of the active vein (or `0` when no veins are open).
+pub fn Body.active_vein_id(b: Body) -> u64 {
+    if b.active_vein < b.vein_ids.len() {
+        b.vein_ids[b.active_vein]
+    } else {
+        0u64
+    }
+}
+
 /// Append a pre-created `Vein` and activate it.
 pub fn Body.add_vein(
     mut b: Body,
@@ -428,10 +446,13 @@ pub fn Body.add_vein(
     let cache: ichor.perfuse.PerfusionCache = ichor.perfuse.PerfusionCache.new()
     let _ = cache.sync_and_clear(mut v.terminal, b.palette, b.now_ns, b.marrow.motion.allows_effects())
 
+    let vid: u64 = b.next_vein_id
+    b.next_vein_id += 1u64
     b.veins.push(move v)
     b.vein_caches.push(move cache)
     b.vein_titles.push(move title)
     b.vein_cwds.push(move cwd)
+    b.vein_ids.push(vid)
     let next_idx: u64 = b.veins.len() - 1u64
     b.active_vein = next_idx
     if b.marrow.motion.allows_effects() && had_multiple && b.veins.len() > 1u64 {
@@ -517,6 +538,11 @@ pub fn Body.pump_all(
                 }
             }
         }
+        if i == b.active_vein && i < b.vein_ids.len() {
+            if b.image_cache.vein_needs_sync(b.vein_ids[i], b.veins[i].terminal) {
+                any_visual = true
+            }
+        }
 
         i += 1u64
     }
@@ -584,13 +610,17 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                     motion: b.marrow.motion,
                     selection_bg: ichor.perfuse.rgb_to_ui(b.serum.selection_bg),
                     selection_fg: ichor.perfuse.rgb_to_ui(b.serum.selection_fg),
+                    scale: b.scale,
+                    image_cache_rev: b.image_cache.revision(),
                 }
-                ichor.perfuse.draw_viewport_cached(
+                ichor.perfuse.draw_viewport_cached_with_images(
                     mut v,
                     b.vein_caches[b.active_vein],
                     b.veins[b.active_vein].terminal,
                     b.palette,
                     opts,
+                    b.image_cache,
+                    b.active_vein_id(),
                 )
             }
         }
@@ -781,9 +811,18 @@ pub fn run(
         // Flush pending clipboard write / transfusion requests against the live host window.
         flush_host_clipboard(mut r, mut b)
 
+        // Sync inline image uploads/evictions and flush any closed-vein texture releases.
+        sync_host_images(mut r, mut b)
+
         if b.needs_redraw {
             b.needs_redraw = false
             r.invalidate(ui.app.MAIN)
+        }
+    }
+
+    if r.is_open(ui.app.MAIN) && (b.image_cache.live_count() > 0u64 || b.image_cache.has_pending_releases()) {
+        let _ = r.with_window(ui.app.MAIN) { mut win =>
+            b.image_cache.release_all_window(mut win)
         }
     }
 
@@ -863,6 +902,15 @@ priv fn step_runner_turn(
                 let leased: Option<ui.app.WindowSlot<ui.app.Main, Signal>> = r.take_slot(slot)
                 if move leased is .Some(lw) {
                     defer r.restore_slot(slot, move lw)
+                    if b.active_vein < b.veins.len() && b.active_vein < b.vein_ids.len() {
+                        b.image_cache.sync_vein_window(
+                            b.vein_ids[b.active_vein],
+                            b.veins[b.active_vein].terminal,
+                            mut lw.sh,
+                        )
+                    } else if b.image_cache.has_pending_releases() {
+                        b.image_cache.flush_releases_window(mut lw.sh)
+                    }
                     draw(b, mut lw.session.scene.draft)
                 }
                 pump = r.after_draw()
@@ -1366,6 +1414,11 @@ priv fn draw_new_vein(
     }
     match move spawned {
         .Ok(v) => {
+            let px_w: u32 = std.f32.floor(grid.cols.to_f32() * b.metrics.cell_width * b.scale).to_u32_sat()
+            let px_h: u32 = std.f32.floor(grid.rows.to_f32() * b.metrics.cell_height * b.scale).to_u32_sat()
+            if px_w > 0u32 && px_h > 0u32 {
+                v.resize_with_pixels(grid.rows, grid.cols, .Some(vt.PixelSize { width: px_w, height: px_h }))
+            }
             b.add_vein(move v)
             cmds.focus(terminal_view_id())
         },
@@ -1413,6 +1466,14 @@ priv fn clamp_vein_at(
             std.sys.Stdio.eprintln("ichor: failed to remove cwd entry for vein $idx")
         },
     }
+    try {
+        let vid: u64 = b.vein_ids.remove(idx)?
+        b.image_cache.evict_vein(vid)
+    } catch {
+        std.NotFound => {
+            std.sys.Stdio.eprintln("ichor: failed to remove image cache state for vein $idx")
+        },
+    }
 
     b.selecting = false
     b.pointer.reset()
@@ -1457,6 +1518,12 @@ priv fn clamp_all_veins_in_place(mut b: Body) needs { pty.PtySys, std.os.Libc } 
     b.vein_caches.clear()
     b.vein_titles.clear()
     b.vein_cwds.clear()
+    let vi: u64 = 0u64
+    while vi < b.vein_ids.len() {
+        b.image_cache.evict_vein(b.vein_ids[vi])
+        vi += 1u64
+    }
+    b.vein_ids.clear()
     b.active_vein = 0u64
 }
 
@@ -1676,6 +1743,45 @@ priv fn flush_host_clipboard(
         if !clip.is_empty() {
             transfuse_text_into_active(mut b, clip)
         }
+    }
+}
+
+priv fn sync_host_images(
+    mut r: ui.app.Runner<ui.app.Main, Signal>,
+    mut b: Body,
+) needs { ui.WindowHost } {
+    if !r.is_open(ui.app.MAIN) {
+        return
+    }
+    let any_work: bool = b.image_cache.has_pending_releases()
+    if !any_work {
+        let i: u64 = 0u64
+        while i < b.veins.len() && i < b.vein_ids.len() {
+            if b.image_cache.vein_needs_sync(b.vein_ids[i], b.veins[i].terminal) {
+                any_work = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    if !any_work {
+        return
+    }
+    let before_rev: u64 = b.image_cache.revision()
+    let _ = r.with_window(ui.app.MAIN) { mut win =>
+        if b.image_cache.has_pending_releases() {
+            b.image_cache.flush_releases_window(mut win)
+        }
+        let i: u64 = 0u64
+        while i < b.veins.len() && i < b.vein_ids.len() {
+            if b.image_cache.vein_needs_sync(b.vein_ids[i], b.veins[i].terminal) {
+                b.image_cache.sync_vein_window(b.vein_ids[i], b.veins[i].terminal, mut win)
+            }
+            i += 1u64
+        }
+    }
+    if b.image_cache.revision() != before_rev {
+        b.needs_redraw = true
     }
 }
 
@@ -2088,6 +2194,128 @@ test "motion = still produces genuinely static output and zero idle work" {
         let sh: ui.app.Shell<ui.app.Main, Signal> = ui.app.Shell.new<ui.app.Main, Signal>()
         shell(body, mut sh)
         assert !body.has_active_motion()
+
+        body.clamp_all()
+    }
+}
+
+priv struct BodyFakeImageSink {
+    next_raw: u32,
+    uploads: u64,
+    replaces: u64,
+    releases: u64,
+    released_ids: Vec<ui.ImageId>,
+}
+
+priv fn BodyFakeImageSink.new() -> BodyFakeImageSink {
+    BodyFakeImageSink {
+        next_raw: 100u32,
+        uploads: 0u64,
+        replaces: 0u64,
+        releases: 0u64,
+        released_ids: Vec.new<ui.ImageId>(),
+    }
+}
+
+priv fn sync_body_images_fake(mut b: Body, mut sink: BodyFakeImageSink) {
+    let i: u64 = 0u64
+    while i < b.veins.len() && i < b.vein_ids.len() {
+        let actions: Vec<ichor.perfuse.ImageAction> = b.image_cache.sync_plan(
+            b.vein_ids[i],
+            b.veins[i].terminal,
+        )
+        apply_fake_actions(mut b.image_cache, move actions, mut sink)
+        i += 1u64
+    }
+    if b.image_cache.has_pending_releases() {
+        let empty: vt.Terminal = vt.Terminal.new(1u64, 1u64)
+        let actions: Vec<ichor.perfuse.ImageAction> = b.image_cache.sync_plan(0u64, empty)
+        apply_fake_actions(mut b.image_cache, move actions, mut sink)
+    }
+}
+
+priv fn apply_fake_actions(
+    mut cache: ichor.perfuse.ImageCache,
+    move actions: Vec<ichor.perfuse.ImageAction>,
+    mut sink: BodyFakeImageSink,
+) {
+    for act in move actions {
+        match move act {
+            .Upload { vein_id, vt_image_id, root_gen, anim_gen, frame_num, width, height, .. } => {
+                let ui_id: ui.ImageId = ui.ImageId { raw: sink.next_raw }
+                sink.next_raw += 1u32
+                sink.uploads += 1u64
+                cache.apply_upload_result(vein_id, vt_image_id, root_gen, anim_gen, frame_num, width, height, ui_id)
+            },
+            .Replace { vein_id, vt_image_id, existing_id, root_gen, anim_gen, frame_num, width, height, .. } => {
+                sink.replaces += 1u64
+                cache.apply_upload_result(vein_id, vt_image_id, root_gen, anim_gen, frame_num, width, height, existing_id)
+            },
+            .Release { ui_id } => {
+                sink.releases += 1u64
+                sink.released_ids.push(ui_id)
+            },
+        }
+    }
+}
+
+test "Body image cache isolates veins, releases GPU images when veins clamp, and keeps idle frames zero-work with images on screen" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            motion: .Still,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ser: ichor.serum.Serum = ichor.serum.default_serum()
+        let t0: vt.Terminal = ichor.vein.build_terminal(m, 8u64, 30u64)
+        let t1: vt.Terminal = ichor.vein.build_terminal(m, 8u64, 30u64)
+
+        // Vein 0 gets a Kitty image; Vein 1 gets a Sixel image.
+        t0.feed_str("\x1b_Ga=T,i=1,f=32,s=1,v=1,c=2,r=1;/wAA/w==\x1b\\")
+        t1.feed_str("\x1bP0;1q\"1;1;8;6#0;2;0;100;0!8~\x1b\\")
+
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t0, .None))
+        veins.push(ichor.vein.Vein.new(move t1, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+        let sink: BodyFakeImageSink = BodyFakeImageSink.new()
+
+        sync_body_images_fake(mut body, mut sink)
+        assert sink.uploads == 2u64
+        assert sink.releases == 0u64
+        assert body.image_cache.live_count() == 2u64
+
+        let v0_ui: ui.ImageId = body.image_cache.lookup(body.vein_ids[0], 1u32)
+        let v1_ui: ui.ImageId = body.image_cache.lookup(body.vein_ids[1], 1u32)
+        assert !v0_ui.is_none() && !v1_ui.is_none() && v0_ui != v1_ui
+
+        // Idle frames with images on screen do zero uploads, zero row rebuilds, and no redraws.
+        body.needs_redraw = false
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut body, Signal.Pump, mut cmds)
+        sync_body_images_fake(mut body, mut sink)
+        assert !body.needs_redraw
+        assert body.vein_caches[0].last_rebuilt_rows == 0u64
+        assert sink.uploads == 2u64
+        assert sink.releases == 0u64
+
+        // Clamping vein 0 queues ONLY vein 0's GPU image for release; vein 1's stays live.
+        on(mut body, Signal.ClampVeinAt(0u64), mut cmds)
+        assert body.veins.len() == 1u64
+        assert body.image_cache.pending_release_count() == 1u64
+        assert body.image_cache.live_count() == 1u64
+        sync_body_images_fake(mut body, mut sink)
+        assert sink.releases == 1u64
+        assert sink.released_ids[0] == v0_ui
+        assert body.image_cache.lookup(body.vein_ids[0], 1u32) == v1_ui
+
+        // Clamping the last vein queues vein 1's GPU image for release and sets should_quit.
+        on(mut body, Signal.Reflex(.Clamp), mut cmds)
+        assert body.should_quit
+        assert body.image_cache.pending_release_count() == 1u64
+        sync_body_images_fake(mut body, mut sink)
+        assert sink.releases == 2u64
+        assert sink.released_ids[1] == v1_ui
+        assert body.image_cache.live_count() == 0u64
 
         body.clamp_all()
     }

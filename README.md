@@ -312,14 +312,23 @@ If you want a terminal to depend on, use [Ghostty](https://github.com/ghostty-or
 
 ## What is not implemented
 
-Be aware of the gap between what the `vt` core parses and what `ichor` draws.
-`vt` understands the Kitty graphics protocol and Sixel, and will decode and
-store those images — but **`ichor` does not render them**. Nothing paints an
-image to the window yet, so a program that emits inline graphics gets a correct
-parse and a blank space.
+Inline images are rendered for both the **Kitty graphics protocol** (direct
+`t=d` transmission in RGB24, RGBA32, and PNG `f=100`, z-index layering above
+cell backgrounds and beneath the cursor, source cropping, viewport clipping,
+grid scrolling, relative placements, and `U+10EEEE` Unicode placeholders) and
+**DEC Sixel** (routed through `vt`'s unified graphics store), backed by a
+per-vein GPU texture cache keyed on `vt.Terminal.kitty_revision()`.
 
-Also missing or unverified:
+Remaining graphics gaps and other missing or unverified features:
 
+- **Kitty external transfer media (`t=f`, `t=t`, `t=s`).** `vein` feeds
+  `vt.Terminal.feed()` directly without reading local files or POSIX shared
+  memory on the child's behalf, so only direct (`t=d`) transfers render.
+- **Kitty animation playback.** `ichor` does not run a frame-advance timer
+  (`vt.Terminal.kitty_advance_frame`) or composite partial animation sub-frames;
+  it renders the active full frame statically.
+- **Sixel pixel aspect ratio.** `vt` currently decodes Sixel at a 1:1 pixel
+  ratio (`P1` and raster aspect attributes are ignored).
 - **Splits.** Veins are tabs only; there is no pane splitting.
 - **Ligatures and complex shaping** are untested.
 - **Mouse selection accuracy** is unverified. Pointer hit-testing offsets by the
