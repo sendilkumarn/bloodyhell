@@ -1,0 +1,726 @@
+namespace ichor.marrow
+
+/// Default terminal marrow values.
+/// Default terminal font family. Must name a real installed family: "monospace" is a
+/// CSS generic, not a macOS family, so it resolves to nothing and the host falls back
+/// to a proportional face. A proportional face in a fixed grid makes glyph advances
+/// disagree with `cell_width`, which shows up as gaps between cells and as text that
+/// shifts when runs recompose while typing. Menlo ships on every Mac.
+pub const DEFAULT_FONT_FAMILY: str = "Menlo"
+pub const DEFAULT_FONT_SIZE: f32 = 14.0f32
+pub const DEFAULT_SERUM: str = "arterial"
+pub const DEFAULT_CLOT_LINES: u64 = 10000u64
+pub const DEFAULT_CURSOR_BLINK: bool = true
+pub const DEFAULT_WINDOW_PADDING: f32 = 12.0f32
+pub const DEFAULT_SHELL: str = "/bin/sh"
+pub const DEFAULT_CONFIRM_ON_CLOSE: bool = true
+
+/// Motion preference controlling ichor's cardiac and reactive animations.
+@derive(Copy, Eq, Hash, Show)
+pub enum Motion {
+    /// All four motions active: systole, bleed, flush, and clamp.
+    Full,
+    /// Systole cursor beat only; bleed, flush, and clamp are disabled.
+    Calm,
+    /// No motion at all; steady cursor and static output.
+    Still,
+}
+
+/// True when systole cursor pulsing is enabled under `m`.
+pub fn Motion.allows_systole(m: Motion) -> bool {
+    match m {
+        .Full | .Calm => true,
+        .Still => false,
+    }
+}
+
+/// True when reactive/transition motions (bleed, flush, clamp) are enabled under `m`.
+pub fn Motion.allows_effects(m: Motion) -> bool {
+    match m {
+        .Full => true,
+        .Calm | .Still => false,
+    }
+}
+
+/// True when `m` disables all motion (`Motion.Still`).
+pub fn Motion.is_still(m: Motion) -> bool {
+    m == .Still
+}
+
+pub const DEFAULT_MOTION: Motion = .Full
+
+pub const MIN_FONT_SIZE: f32 = 4.0f32
+pub const MAX_FONT_SIZE: f32 = 256.0f32
+pub const MAX_WINDOW_PADDING: f32 = 256.0f32
+
+/// Application settings for ichor.
+@derive(Eq, Show)
+pub struct Marrow {
+    pub font_family: str = DEFAULT_FONT_FAMILY,
+    pub font_size: f32 = DEFAULT_FONT_SIZE,
+    pub serum: str = DEFAULT_SERUM,
+    pub clot_lines: u64 = DEFAULT_CLOT_LINES,
+    pub cursor_shape: vt.CursorShape = .Block,
+    pub cursor_blink: bool = DEFAULT_CURSOR_BLINK,
+    pub window_padding: f32 = DEFAULT_WINDOW_PADDING,
+    pub shell: str = DEFAULT_SHELL,
+    pub shell_args: Vec<str> = Vec.new<str>(),
+    pub option_as_alt: vt.OptionAsAlt = .None,
+    pub confirm_on_close: bool = DEFAULT_CONFIRM_ON_CLOSE,
+    pub motion: Motion = DEFAULT_MOTION,
+}
+
+/// Build a `Marrow` populated with all defaults.
+pub fn Marrow.default() -> Marrow {
+    Marrow {}
+}
+
+/// Kind of syntax or value error encountered while parsing a marrow file.
+@derive(Copy, Eq, Hash, Show)
+pub enum ParseErrorKind {
+    MissingEquals,
+    EmptyKey,
+    InvalidValue,
+}
+
+/// Fatal marrow parse error with 1-based line number.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub line: u64,
+    pub key: str,
+    pub value: str,
+    pub kind: ParseErrorKind,
+    pub detail: str,
+}
+
+/// Non-fatal warning collected during parsing (such as an unknown key).
+@derive(Eq, Show)
+pub struct MarrowWarning {
+    pub line: u64,
+    pub key: str,
+    pub message: str,
+}
+
+/// Result of parsing a marrow document.
+@derive(Eq, Show)
+pub struct ParseResult {
+    pub marrow: Marrow,
+    pub warnings: Vec<MarrowWarning>,
+}
+
+/// Parse a `key = value` marrow string on top of `Marrow.default()`.
+///
+/// Blank lines and `#` comments (full-line or inline outside quotes) are ignored.
+/// Leading and trailing whitespace around keys and values is trimmed.
+/// Unknown keys are collected into `ParseResult.warnings` rather than failing.
+pub fn parse(input: str) -> ParseResult fails { ParseError } {
+    parse_over(Marrow.default(), input)?
+}
+
+/// Parse a `key = value` marrow string, applying overrides onto `base`.
+pub fn parse_over(move base: Marrow, input: str) -> ParseResult fails { ParseError } {
+    let m: Marrow = move base
+    let warnings: Vec<MarrowWarning> = Vec.new<MarrowWarning>()
+    let raw_lines: Vec<str> = std.text.lines(input)
+    let idx: u64 = 0u64
+
+    while idx < raw_lines.len() {
+        let line_no: u64 = idx + 1u64
+        let trimmed: str = raw_lines[idx].trim()
+        idx += 1u64
+
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+
+        let pair: std.text.Pair = try {
+            std.text.split_once(trimmed, "=")?
+        } catch {
+            NotFound => {
+                fail ParseError {
+                    line: line_no,
+                    key: "",
+                    value: trimmed,
+                    kind: .MissingEquals,
+                    detail: "expected 'key = value'",
+                }
+            },
+        }
+
+        let key_raw: str = pair.before.trim()
+        if key_raw.is_empty() {
+            fail ParseError {
+                line: line_no,
+                key: "",
+                value: pair.after.trim(),
+                kind: .EmptyKey,
+                detail: "missing key before '='",
+            }
+        }
+
+        let val_raw: str = strip_inline_comment(pair.after)
+        let norm_key: str = normalize_key(key_raw)
+
+        if norm_key == "font_family" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            if v.is_empty() {
+                fail bad_value(line_no, key_raw, val_raw, "font_family must not be empty")
+            }
+            m.font_family = v
+        } else if norm_key == "font_size" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            let sz: f32 = parse_f32_value(v, line_no, key_raw)?
+            if !(sz >= MIN_FONT_SIZE && sz <= MAX_FONT_SIZE) {
+                fail bad_value(line_no, key_raw, val_raw, "font_size must be between 4 and 256")
+            }
+            m.font_size = sz
+        } else if norm_key == "serum" || norm_key == "theme" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            if v.is_empty() {
+                fail bad_value(line_no, key_raw, val_raw, "serum must not be empty")
+            }
+            m.serum = v
+        } else if norm_key == "clot_lines" || norm_key == "clot" || norm_key == "scrollback_lines" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            let n: u64 = parse_u64_value(v, line_no, key_raw)?
+            if n > vt.MAX_SCROLLBACK_LINES {
+                fail bad_value(line_no, key_raw, val_raw, "clot_lines exceeds maximum")
+            }
+            m.clot_lines = n
+        } else if norm_key == "cursor_shape" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            m.cursor_shape = parse_cursor_shape(v, line_no, key_raw)?
+        } else if norm_key == "cursor_blink" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            m.cursor_blink = parse_bool_value(v, line_no, key_raw)?
+        } else if norm_key == "window_padding" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            let pad: f32 = parse_f32_value(v, line_no, key_raw)?
+            if !(pad >= 0.0f32 && pad <= MAX_WINDOW_PADDING) {
+                fail bad_value(line_no, key_raw, val_raw, "window_padding must be between 0 and 256")
+            }
+            m.window_padding = pad
+        } else if norm_key == "shell" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            if v.is_empty() {
+                fail bad_value(line_no, key_raw, val_raw, "shell must not be empty")
+            }
+            m.shell = v
+        } else if norm_key == "shell_args" {
+            m.shell_args = parse_shell_args(val_raw, line_no, key_raw)?
+        } else if norm_key == "option_as_alt" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            m.option_as_alt = parse_option_as_alt(v, line_no, key_raw)?
+        } else if norm_key == "confirm_on_close" || norm_key == "confirm_on_clamp" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            m.confirm_on_close = parse_bool_value(v, line_no, key_raw)?
+        } else if norm_key == "motion" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            m.motion = parse_motion(v, line_no, key_raw)?
+        } else {
+            warnings.push(MarrowWarning {
+                line: line_no,
+                key: key_raw.clone(),
+                message: "unknown marrow key: $key_raw",
+            })
+        }
+    }
+
+    ParseResult { marrow: move m, warnings: move warnings }
+}
+
+/// Read and parse a marrow file from disk.
+pub fn load_file(path: str) -> ParseResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ParseError } {
+    let text: str = std.sys.Fs.read_text(path)?
+    parse(text)?
+}
+
+priv fn bad_value(line: u64, key: str, value: str, detail: str) -> ParseError {
+    ParseError {
+        line: line,
+        key: key.clone(),
+        value: value.clone(),
+        kind: .InvalidValue,
+        detail: detail.clone(),
+    }
+}
+
+priv fn normalize_key(key: str) -> str {
+    let lower: str = std.text.ascii_lower_str(key)
+    lower.replace("-", "_")
+}
+
+priv fn strip_inline_comment(raw: str) -> str {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let in_single: bool = false
+    let in_double: bool = false
+    let escaped: bool = false
+
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if escaped {
+            escaped = false
+        } else if in_double {
+            if b == 0x5Cu8 {
+                escaped = true
+            } else if b == 0x22u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 0x27u8 {
+                in_single = false
+            }
+        } else {
+            if b == 0x23u8 {
+                return raw[0..i].trim()
+            } else if b == 0x22u8 {
+                in_double = true
+            } else if b == 0x27u8 {
+                in_single = true
+            }
+        }
+        i += 1u64
+    }
+
+    raw.trim()
+}
+
+priv fn unquote_value(s: str, line: u64, key: str) -> str fails { ParseError } {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return ""
+    }
+    let first: u8 = s.byte(0u64)
+    if first == 0x22u8 {
+        if n < 2u64 || s.byte(n - 1u64) != 0x22u8 {
+            fail bad_value(line, key, s, "unterminated double-quoted string")
+        }
+        let inner: str = s[1..(n - 1u64)].clone()
+        return unescape_double_quoted(inner, line, key, s)?
+    }
+    if first == 0x27u8 {
+        if n < 2u64 || s.byte(n - 1u64) != 0x27u8 {
+            fail bad_value(line, key, s, "unterminated single-quoted string")
+        }
+        return s[1..(n - 1u64)].clone()
+    }
+    s.clone()
+}
+
+priv fn unescape_double_quoted(inner: str, line: u64, key: str, raw: str) -> str fails { ParseError } {
+    let out: std.text.Builder = std.text.Builder.new()
+    let n: u64 = inner.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b: u8 = inner.byte(i)
+        if b == 0x5Cu8 {
+            if i + 1u64 >= n {
+                fail bad_value(line, key, raw, "dangling backslash in double-quoted string")
+            }
+            let next: u8 = inner.byte(i + 1u64)
+            if next == 0x22u8 {
+                out.push_str("\"")
+                i += 2u64
+            } else if next == 0x5Cu8 {
+                out.push_str("\\")
+                i += 2u64
+            } else if next == 0x6Eu8 {
+                out.push_str("\n")
+                i += 2u64
+            } else if next == 0x74u8 {
+                out.push_str("\t")
+                i += 2u64
+            } else {
+                out.push_str("\\")
+                let d: std.text.Decoded = std.text.decode_char(inner, i + 1u64)
+                out.push_char(d.c)
+                i += 1u64 + d.len
+            }
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(inner, i)
+            out.push_char(d.c)
+            i += d.len
+        }
+    }
+
+    out.finish()
+}
+
+priv fn parse_shell_args(raw: str, line: u64, key: str) -> Vec<str> fails { ParseError } {
+    let args: Vec<str> = Vec.new<str>()
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        while i < n && std.text.is_ascii_space(raw.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+
+        let buf: std.text.Builder = std.text.Builder.new()
+        let in_single: bool = false
+        let in_double: bool = false
+
+        while i < n {
+            let b: u8 = raw.byte(i)
+            if in_single {
+                if b == 0x27u8 {
+                    in_single = false
+                    i += 1u64
+                } else {
+                    let d: std.text.Decoded = std.text.decode_char(raw, i)
+                    buf.push_char(d.c)
+                    i += d.len
+                }
+            } else if in_double {
+                if b == 0x22u8 {
+                    in_double = false
+                    i += 1u64
+                } else if b == 0x5Cu8 {
+                    if i + 1u64 >= n {
+                        fail bad_value(line, key, raw, "unterminated escape in shell_args")
+                    }
+                    let next: u8 = raw.byte(i + 1u64)
+                    if next == 0x22u8 {
+                        buf.push_str("\"")
+                        i += 2u64
+                    } else if next == 0x5Cu8 {
+                        buf.push_str("\\")
+                        i += 2u64
+                    } else {
+                        buf.push_str("\\")
+                        let d: std.text.Decoded = std.text.decode_char(raw, i + 1u64)
+                        buf.push_char(d.c)
+                        i += 1u64 + d.len
+                    }
+                } else {
+                    let d: std.text.Decoded = std.text.decode_char(raw, i)
+                    buf.push_char(d.c)
+                    i += d.len
+                }
+            } else {
+                if std.text.is_ascii_space(b) {
+                    break
+                } else if b == 0x27u8 {
+                    in_single = true
+                    i += 1u64
+                } else if b == 0x22u8 {
+                    in_double = true
+                    i += 1u64
+                } else {
+                    let d: std.text.Decoded = std.text.decode_char(raw, i)
+                    buf.push_char(d.c)
+                    i += d.len
+                }
+            }
+        }
+
+        if in_single || in_double {
+            fail bad_value(line, key, raw, "unterminated quote in shell_args")
+        }
+
+        args.push(buf.finish())
+    }
+
+    args
+}
+
+priv fn parse_u64_value(s: str, line: u64, key: str) -> u64 fails { ParseError } {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => {
+            fail bad_value(line, key, s, "expected non-negative integer")
+        },
+        std.Overflow { .. } => {
+            fail bad_value(line, key, s, "integer overflow")
+        },
+    }
+}
+
+priv fn parse_f32_value(s: str, line: u64, key: str) -> f32 fails { ParseError } {
+    try {
+        std.num.parse_f32(s)?
+    } catch {
+        std.Malformed { .. } => {
+            fail bad_value(line, key, s, "expected number")
+        },
+    }
+}
+
+priv fn parse_bool_value(s: str, line: u64, key: str) -> bool fails { ParseError } {
+    let lower: str = std.text.ascii_lower_str(s)
+    if lower == "true" || lower == "yes" || lower == "on" || lower == "1" {
+        true
+    } else if lower == "false" || lower == "no" || lower == "off" || lower == "0" {
+        false
+    } else {
+        fail bad_value(line, key, s, "expected boolean (true/false)")
+    }
+}
+
+priv fn parse_cursor_shape(s: str, line: u64, key: str) -> vt.CursorShape fails { ParseError } {
+    let lower: str = std.text.ascii_lower_str(s)
+    if lower == "block" {
+        .Block
+    } else if lower == "underline" {
+        .Underline
+    } else if lower == "bar" || lower == "beam" {
+        .Bar
+    } else {
+        fail bad_value(line, key, s, "expected cursor shape (block, underline, bar)")
+    }
+}
+
+priv fn parse_option_as_alt(s: str, line: u64, key: str) -> vt.OptionAsAlt fails { ParseError } {
+    let lower: str = std.text.ascii_lower_str(s)
+    if lower == "none" || lower == "false" {
+        .None
+    } else if lower == "left" {
+        .Left
+    } else if lower == "right" {
+        .Right
+    } else if lower == "both" || lower == "true" {
+        .Both
+    } else {
+        fail bad_value(line, key, s, "expected option_as_alt (none, left, right, both)")
+    }
+}
+
+priv fn parse_motion(s: str, line: u64, key: str) -> Motion fails { ParseError } {
+    let lower: str = std.text.ascii_lower_str(s)
+    if lower == "full" {
+        .Full
+    } else if lower == "calm" {
+        .Calm
+    } else if lower == "still" {
+        .Still
+    } else {
+        fail bad_value(line, key, s, "expected motion (full, calm, still)")
+    }
+}
+
+test "marrow defaults" {
+    let m: Marrow = Marrow.default()
+    assert m.font_family == "Menlo"
+    assert m.font_size == 14.0f32
+    assert m.serum == "arterial"
+    assert m.clot_lines == 10000u64
+    assert m.cursor_shape == .Block
+    assert m.cursor_blink == true
+    assert m.window_padding == 12.0f32
+    assert m.shell == "/bin/sh"
+    assert m.shell_args.len() == 0u64
+    assert m.option_as_alt == .None
+    assert m.confirm_on_close == true
+    assert m.motion == .Full
+    assert m.motion.allows_systole()
+    assert m.motion.allows_effects()
+    assert !m.motion.is_still()
+}
+
+test "parse empty and comment-only marrow yields defaults" {
+    let text: str = "\n   \n# full-line comment\n  # indented comment\r\n"
+    let res: ParseResult = parse(text)?
+    assert res.marrow == Marrow.default()
+    assert res.warnings.len() == 0u64
+}
+
+test "parse full marrow with comments, whitespace, quotes, aliases, and unknown keys" {
+    let text: str = "# ichor marrow\n"
+        .concat("  font_family   =  \"JetBrains Mono\"  # primary font\n")
+        .concat("font_size = 16.5 # points\n")
+        .concat("serum = venous\n")
+        .concat("clot_lines = 25000\n")
+        .concat("cursor_shape = Bar\n")
+        .concat("cursor_blink = false\n")
+        .concat("window_padding = 12.5\n")
+        .concat("shell = /bin/zsh\n")
+        .concat("shell_args = -l -c \"echo hello # world\"\n")
+        .concat("option_as_alt = left\n")
+        .concat("confirm-on-clamp = no\n")
+        .concat("motion = calm\n")
+        .concat("\n")
+        .concat("mystery_key = 42\n")
+        .concat("  another_unknown = foo bar # trailing comment\n")
+
+    let res: ParseResult = parse(text)?
+    assert res.marrow.font_family == "JetBrains Mono"
+    assert res.marrow.font_size == 16.5f32
+    assert res.marrow.serum == "venous"
+    assert res.marrow.clot_lines == 25000u64
+    assert res.marrow.cursor_shape == .Bar
+    assert res.marrow.cursor_blink == false
+    assert res.marrow.window_padding == 12.5f32
+    assert res.marrow.shell == "/bin/zsh"
+    assert res.marrow.shell_args.len() == 3u64
+    assert res.marrow.shell_args[0] == "-l"
+    assert res.marrow.shell_args[1] == "-c"
+    assert res.marrow.shell_args[2] == "echo hello # world"
+    assert res.marrow.option_as_alt == .Left
+    assert res.marrow.confirm_on_close == false
+    assert res.marrow.motion == .Calm
+
+    assert res.warnings.len() == 2u64
+    assert res.warnings[0].key == "mystery_key"
+    assert res.warnings[0].line == 15u64
+    assert res.warnings[1].key == "another_unknown"
+    assert res.warnings[1].line == 16u64
+
+    // Existing user-facing key names remain accepted alongside the new vocabulary.
+    let legacy: ParseResult = parse("theme = plasma\nscrollback_lines = 5000\nconfirm-on-close = false\n")?
+    assert legacy.marrow.serum == "plasma"
+    assert legacy.marrow.clot_lines == 5000u64
+    assert legacy.marrow.confirm_on_close == false
+    assert legacy.warnings.len() == 0u64
+
+    let short_clot: ParseResult = parse("clot = 1234\n")?
+    assert short_clot.marrow.clot_lines == 1234u64
+    assert short_clot.warnings.len() == 0u64
+}
+
+test "parse cursor shapes and option_as_alt variants" {
+    let r1: ParseResult = parse("cursor_shape = underline\noption_as_alt = right\n")?
+    assert r1.marrow.cursor_shape == .Underline
+    assert r1.marrow.option_as_alt == .Right
+
+    let r2: ParseResult = parse("cursor_shape = block\noption_as_alt = both\n")?
+    assert r2.marrow.cursor_shape == .Block
+    assert r2.marrow.option_as_alt == .Both
+
+    let r3: ParseResult = parse("option_as_alt = true\nshell_args =\n")?
+    assert r3.marrow.option_as_alt == .Both
+    assert r3.marrow.shell_args.len() == 0u64
+}
+
+test "parse bad syntax and bad values fail cleanly" {
+    let missing_eq = try parse("font_size 14")
+    assert missing_eq.is_err()
+    if missing_eq is .Err(e) {
+        assert e.kind == .MissingEquals
+        assert e.line == 1u64
+    }
+
+    let empty_key = try parse("\n = value")
+    assert empty_key.is_err()
+    if empty_key is .Err(e) {
+        assert e.kind == .EmptyKey
+        assert e.line == 2u64
+    }
+
+    let bad_font_size = try parse("font_size = nope")
+    assert bad_font_size.is_err()
+    if bad_font_size is .Err(e) {
+        assert e.kind == .InvalidValue
+        assert e.key == "font_size"
+    }
+
+    let neg_font_size = try parse("font_size = -2")
+    assert neg_font_size.is_err()
+
+    let zero_font_size = try parse("font_size = 0")
+    assert zero_font_size.is_err()
+
+    let nan_font_size = try parse("font_size = nan")
+    assert nan_font_size.is_err()
+
+    let inf_font_size = try parse("font_size = inf")
+    assert inf_font_size.is_err()
+
+    let huge_font_size = try parse("font_size = 999")
+    assert huge_font_size.is_err()
+
+    let bad_clot = try parse("clot_lines = -10")
+    assert bad_clot.is_err()
+
+    let bad_legacy_clot = try parse("scrollback_lines = -10")
+    assert bad_legacy_clot.is_err()
+
+    let huge_clot = try parse("clot_lines = 999999999999")
+    assert huge_clot.is_err()
+
+    let bad_cursor = try parse("cursor_shape = triangle")
+    assert bad_cursor.is_err()
+
+    let bad_blink = try parse("cursor_blink = maybe")
+    assert bad_blink.is_err()
+
+    let neg_padding = try parse("window_padding = -1")
+    assert neg_padding.is_err()
+
+    let inf_padding = try parse("window_padding = inf")
+    assert inf_padding.is_err()
+
+    let bad_opt_alt = try parse("option_as_alt = middle")
+    assert bad_opt_alt.is_err()
+
+    let bad_confirm = try parse("confirm_on_close = yep")
+    assert bad_confirm.is_err()
+
+    let empty_serum = try parse("serum =   # nothing")
+    assert empty_serum.is_err()
+
+    let empty_theme = try parse("theme =   # nothing")
+    assert empty_theme.is_err()
+
+    let unclosed_quote = try parse("font_family = \"Menlo")
+    assert unclosed_quote.is_err()
+
+    let unclosed_args = try parse("shell_args = -l \"unterminated")
+    assert unclosed_args.is_err()
+}
+
+test "load_file reads and parses from MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/ichor.marrow", "serum = plasma\nfont_size = 18\nmotion = still\n")?
+        let res: ParseResult = load_file("/ichor.marrow")?
+        assert res.marrow.serum == "plasma"
+        assert res.marrow.font_size == 18.0f32
+        assert res.marrow.motion == .Still
+        assert res.warnings.len() == 0u64
+    }
+}
+
+test "parse_over layers overrides onto existing marrow" {
+    let base: ParseResult = parse("font_family = Menlo\nfont_size = 15\nserum = venous\nmotion = calm\n")?
+    let layered: ParseResult = parse_over(move base.marrow, "font_size = 20\ncursor_blink = false\nmotion = still\n")?
+    assert layered.marrow.font_family == "Menlo"
+    assert layered.marrow.font_size == 20.0f32
+    assert layered.marrow.serum == "venous"
+    assert layered.marrow.cursor_blink == false
+    assert layered.marrow.motion == .Still
+}
+
+test "parse motion variants and reject invalid motion values" {
+    let r_full: ParseResult = parse("motion = FULL")?
+    assert r_full.marrow.motion == .Full
+    assert r_full.marrow.motion.allows_systole()
+    assert r_full.marrow.motion.allows_effects()
+    assert !r_full.marrow.motion.is_still()
+
+    let r_calm: ParseResult = parse("motion = \"calm\"")?
+    assert r_calm.marrow.motion == .Calm
+    assert r_calm.marrow.motion.allows_systole()
+    assert !r_calm.marrow.motion.allows_effects()
+    assert !r_calm.marrow.motion.is_still()
+
+    let r_still: ParseResult = parse("motion = still # reduced motion")?
+    assert r_still.marrow.motion == .Still
+    assert !r_still.marrow.motion.allows_systole()
+    assert !r_still.marrow.motion.allows_effects()
+    assert r_still.marrow.motion.is_still()
+
+    let bad_motion = try parse("motion = bouncy")
+    assert bad_motion.is_err()
+    if bad_motion is .Err(e) {
+        assert e.kind == .InvalidValue
+        assert e.key == "motion"
+    }
+
+    let empty_motion = try parse("motion =   ")
+    assert empty_motion.is_err()
+}
