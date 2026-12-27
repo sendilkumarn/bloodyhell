@@ -4,6 +4,12 @@
 
 A native, windowed terminal emulator written in Blood.
 
+![ichor demo](docs/images/ichor-demo.gif)
+
+*Animation rendered from the shipped values — the `arterial` serum, Menlo at the
+real cell metrics, and the systole envelope with its dicrotic notch. Not a screen
+capture; the screenshots below are.*
+
 ![ichor running a shell session](docs/images/ichor-session.png)
 
 The `arterial` serum: straw plasma on packed-cell maroon, with the vein bar
