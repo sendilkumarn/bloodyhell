@@ -1,0 +1,2360 @@
+namespace ichor.perfuse
+
+/// User font face slots registered when a custom font family is configured.
+pub const FACE_TERM_REGULAR: u8 = ui.FACE_USER
+pub const FACE_TERM_BOLD: u8 = ui.FACE_USER + 1u8
+
+/// Monospace advance-width sample measured across 10 cells for sub-pixel accuracy.
+pub const CELL_MEASURE_SAMPLE: str = "MMMMMMMMMM"
+pub const CELL_MEASURE_SAMPLE_LEN: u64 = 10u64
+
+/// Foreground alpha multiplier for SGR dim/faint (`ATTR_DIM`).
+pub const DIM_ALPHA_FACTOR: f32 = 0.6f32
+
+/// Default fallback monospace width-to-point-size ratio when host metrics are unavailable.
+pub const FALLBACK_WIDTH_RATIO: f32 = 0.6f32
+
+/// Cursor stroke dimensions in logical points.
+pub const CURSOR_BAR_WIDTH: f32 = 2.0f32
+pub const CURSOR_UNDERLINE_HEIGHT: f32 = 2.0f32
+pub const CURSOR_OUTLINE_WIDTH: f32 = 1.5f32
+
+/// Motion timings from DESIGN.md (exact values in milliseconds and nanoseconds).
+///
+/// 1. Systole: 72 bpm cardiac cursor alpha curve (833 ms cycle, piecewise linear
+///    with dicrotic notch at 320 ms).
+pub const SYSTOLE_PERIOD_MS: u64 = 833u64
+pub const SYSTOLE_PERIOD_NS: u64 = 833_000_000u64
+pub const SYSTOLE_UPSTROKE_NS: u64 = 90_000_000u64
+pub const SYSTOLE_TROUGH_NS: u64 = 260_000_000u64
+pub const SYSTOLE_NOTCH_NS: u64 = 320_000_000u64
+pub const SYSTOLE_DECAY_END_NS: u64 = 620_000_000u64
+pub const SYSTOLE_MIN_ALPHA: f32 = 0.35f32
+pub const SYSTOLE_PEAK_ALPHA: f32 = 1.0f32
+pub const SYSTOLE_TROUGH_ALPHA: f32 = 0.55f32
+pub const SYSTOLE_NOTCH_ALPHA: f32 = 0.68f32
+
+/// 2. Bleed: freshly written cells settle from fresh `#F0434F` over 180 ms, ease-out cubic.
+pub const BLEED_DURATION_MS: u64 = 180u64
+pub const BLEED_DURATION_NS: u64 = 180_000_000u64
+
+/// 3. Flush: ground warms toward `venous` and back over 420 ms, ease-in-out.
+pub const FLUSH_DURATION_MS: u64 = 420u64
+pub const FLUSH_DURATION_NS: u64 = 420_000_000u64
+pub const FLUSH_HALF_NS: u64 = 210_000_000u64
+
+/// 4. Clamp: active vein underline slides over 160 ms, ease-out.
+pub const CLAMP_DURATION_MS: u64 = 160u64
+pub const CLAMP_DURATION_NS: u64 = 160_000_000u64
+
+/// Clamp `t` to `[0.0, 1.0]`, returning `0.0` for NaN.
+priv fn clamp01(t: f32) -> f32 {
+    if !std.f32.is_finite(t) || t <= 0.0f32 {
+        0.0f32
+    } else if t >= 1.0f32 {
+        1.0f32
+    } else {
+        t
+    }
+}
+
+/// Saturating elapsed nanoseconds `now_ns - start_ns`.
+pub fn elapsed_ns_since(now_ns: u64, start_ns: u64) -> u64 {
+    if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+}
+
+/// Standard ease-out cubic curve mapping `[0, 1] -> [0, 1]`: `1 - (1 - t)^3`.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u: f32 = clamp01(t)
+    let inv: f32 = 1.0f32 - u
+    1.0f32 - (inv * inv * inv)
+}
+
+/// Standard ease-in-out cubic curve mapping `[0, 1] -> [0, 1]`.
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let u: f32 = clamp01(t)
+    if u < 0.5f32 {
+        4.0f32 * u * u * u
+    } else {
+        let k: f32 = (-2.0f32 * u) + 2.0f32
+        1.0f32 - ((k * k * k) / 2.0f32)
+    }
+}
+
+/// Pure Systole cursor alpha envelope at `phase_ns` over the 833 ms cardiac cycle.
+///
+/// Piecewise linear breakpoints from DESIGN.md:
+/// - `0 ms`   -> `0.35`
+/// - `90 ms`  -> `1.00` (systolic upstroke)
+/// - `260 ms` -> `0.55` (systolic fall)
+/// - `320 ms` -> `0.68` (dicrotic notch — aortic valve closure)
+/// - `620 ms` -> `0.35` (diastolic decay)
+/// - `620..833 ms` -> hold `0.35`
+pub fn systole_alpha(phase_ns: u64) -> f32 {
+    let p: u64 = phase_ns % SYSTOLE_PERIOD_NS
+    if p < SYSTOLE_UPSTROKE_NS {
+        let t: f32 = p.to_f32() / SYSTOLE_UPSTROKE_NS.to_f32()
+        SYSTOLE_MIN_ALPHA + ((SYSTOLE_PEAK_ALPHA - SYSTOLE_MIN_ALPHA) * t)
+    } else if p < SYSTOLE_TROUGH_NS {
+        let span: f32 = (SYSTOLE_TROUGH_NS - SYSTOLE_UPSTROKE_NS).to_f32()
+        let t: f32 = (p - SYSTOLE_UPSTROKE_NS).to_f32() / span
+        SYSTOLE_PEAK_ALPHA + ((SYSTOLE_TROUGH_ALPHA - SYSTOLE_PEAK_ALPHA) * t)
+    } else if p < SYSTOLE_NOTCH_NS {
+        let span: f32 = (SYSTOLE_NOTCH_NS - SYSTOLE_TROUGH_NS).to_f32()
+        let t: f32 = (p - SYSTOLE_TROUGH_NS).to_f32() / span
+        SYSTOLE_TROUGH_ALPHA + ((SYSTOLE_NOTCH_ALPHA - SYSTOLE_TROUGH_ALPHA) * t)
+    } else if p < SYSTOLE_DECAY_END_NS {
+        let span: f32 = (SYSTOLE_DECAY_END_NS - SYSTOLE_NOTCH_NS).to_f32()
+        let t: f32 = (p - SYSTOLE_NOTCH_NS).to_f32() / span
+        SYSTOLE_NOTCH_ALPHA + ((SYSTOLE_MIN_ALPHA - SYSTOLE_NOTCH_ALPHA) * t)
+    } else {
+        SYSTOLE_MIN_ALPHA
+    }
+}
+
+/// Focus and blink mode for resolving Systole cursor alpha.
+@derive(Copy, Eq, Show)
+pub enum CursorPulseMode {
+    /// Window is unfocused: cursor is dimmed/hollow and does not beat.
+    Unfocused,
+    /// Window is focused with a steady cursor (blink disabled).
+    FocusedSteady,
+    /// Window is focused with a beating cursor (subject to `Motion`).
+    FocusedBeating,
+}
+
+/// Resolve the effective cursor alpha honouring `motion` and `mode`.
+pub fn cursor_alpha_for_motion(
+    motion: ichor.marrow.Motion,
+    phase_ns: u64,
+    mode: CursorPulseMode,
+) -> f32 {
+    match mode {
+        .Unfocused => 0.55f32,
+        .FocusedSteady => 1.0f32,
+        .FocusedBeating => {
+            if motion.allows_systole() {
+                systole_alpha(phase_ns)
+            } else {
+                1.0f32
+            }
+        },
+    }
+}
+
+/// Bleed settle progress in `[0.0, 1.0]` over 180 ms (ease-out cubic).
+/// `0.0` = freshly arrived (`#F0434F`); `1.0` = fully settled to true colour.
+pub fn bleed_progress(elapsed_ns: u64) -> f32 {
+    if elapsed_ns >= BLEED_DURATION_NS {
+        1.0f32
+    } else {
+        ease_out_cubic(elapsed_ns.to_f32() / BLEED_DURATION_NS.to_f32())
+    }
+}
+
+/// Remaining `fresh` `#F0434F` weight in `[0.0, 1.0]` (`1.0` at `t=0`, `0.0` at `t>=180 ms`).
+pub fn bleed_fresh_weight(elapsed_ns: u64) -> f32 {
+    1.0f32 - bleed_progress(elapsed_ns)
+}
+
+/// Compute a bleeding cell's foreground color at `elapsed_ns` since it was written.
+pub fn bleed_color(true_fg: ui.Color, fresh_fg: ui.Color, elapsed_ns: u64) -> ui.Color {
+    let fresh_w: f32 = bleed_fresh_weight(elapsed_ns)
+    if fresh_w <= 0.0f32 {
+        true_fg
+    } else {
+        ui.Color.mix_srgb(fresh_fg.with_alpha(true_fg.a), true_fg, 1.0f32 - fresh_w)
+    }
+}
+
+/// Flush intensity in `[0.0, 1.0]` over 420 ms, warming toward `venous` (0..210 ms)
+/// and returning to ground (210..420 ms), ease-in-out on both halves.
+pub fn flush_amount(elapsed_ns: u64) -> f32 {
+    if elapsed_ns >= FLUSH_DURATION_NS {
+        0.0f32
+    } else if elapsed_ns <= FLUSH_HALF_NS {
+        ease_in_out_cubic(elapsed_ns.to_f32() / FLUSH_HALF_NS.to_f32())
+    } else {
+        let down: f32 = (elapsed_ns - FLUSH_HALF_NS).to_f32() / FLUSH_HALF_NS.to_f32()
+        1.0f32 - ease_in_out_cubic(down)
+    }
+}
+
+/// Compute the ground color during a Flush bell response.
+pub fn flush_ground_color(bg: ui.Color, venous: ui.Color, elapsed_ns: u64) -> ui.Color {
+    let a: f32 = flush_amount(elapsed_ns)
+    if a <= 0.0f32 {
+        bg
+    } else {
+        ui.Color.mix_srgb(bg, venous, a)
+    }
+}
+
+/// Clamp underline slide progress in `[0.0, 1.0]` over 160 ms, ease-out cubic.
+pub fn clamp_progress(elapsed_ns: u64) -> f32 {
+    if elapsed_ns >= CLAMP_DURATION_NS {
+        1.0f32
+    } else {
+        ease_out_cubic(elapsed_ns.to_f32() / CLAMP_DURATION_NS.to_f32())
+    }
+}
+
+/// Interpolate a scalar (position or width) for the Clamp active-vein underline slide.
+pub fn clamp_lerp(from: f32, to: f32, elapsed_ns: u64) -> f32 {
+    let p: f32 = clamp_progress(elapsed_ns)
+    from + ((to - from) * p)
+}
+
+/// Font face slots used for terminal text styles.
+@derive(Copy, Eq, Show)
+pub struct FontFaces {
+    pub regular: u8 = ui.FACE_MONO,
+    pub bold: u8 = ui.FACE_MONO,
+    pub italic: u8 = ui.FACE_MONO,
+    pub bold_italic: u8 = ui.FACE_MONO,
+}
+
+/// Built-in monospace face slots.
+pub fn FontFaces.default_mono() -> FontFaces {
+    FontFaces {}
+}
+
+/// Resolve face slots for a configured font family name.
+/// Built-in `"monospace"` uses `ui.FACE_MONO`; custom families use `FACE_TERM_*`.
+pub fn FontFaces.for_family(family: str) -> FontFaces {
+    let trimmed: str = std.text.ascii_lower_str(family.trim())
+    if trimmed.is_empty() || trimmed == "monospace" {
+        FontFaces.default_mono()
+    } else {
+        FontFaces {
+            regular: FACE_TERM_REGULAR,
+            bold: FACE_TERM_BOLD,
+            italic: FACE_TERM_REGULAR,
+            bold_italic: FACE_TERM_BOLD,
+        }
+    }
+}
+
+/// Select the face slot matching `style`'s bold/italic attributes.
+priv fn select_font_face(f: FontFaces, style: ResolvedStyle) -> u8 {
+    if style.bold && style.italic {
+        f.bold_italic
+    } else if style.bold {
+        f.bold
+    } else if style.italic {
+        f.italic
+    } else {
+        f.regular
+    }
+}
+
+/// Measured logical-point dimensions of a single terminal character cell.
+@derive(Copy, Eq, Show)
+pub struct CellMetrics {
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub baseline: f32,
+    pub font_size: f32,
+}
+
+/// True when `m` has finite, strictly positive cell dimensions and font size.
+pub fn CellMetrics.is_valid(m: CellMetrics) -> bool {
+    std.f32.is_finite(m.cell_width)
+        && std.f32.is_finite(m.cell_height)
+        && std.f32.is_finite(m.baseline)
+        && std.f32.is_finite(m.font_size)
+        && m.cell_width > 0.0f32
+        && m.cell_height > 0.0f32
+        && m.font_size > 0.0f32
+}
+
+/// Convert `CellMetrics` into `ichor.pulse.GridMetrics` for pointer hit-testing.
+pub fn CellMetrics.to_pulse_metrics(
+    m: CellMetrics,
+    origin_x: f32,
+    origin_y: f32,
+    scale: f32,
+) -> ichor.pulse.GridMetrics {
+    let safe_scale: f32 = if std.f32.is_finite(scale) && scale > 0.0f32 { scale } else { 1.0f32 }
+    ichor.pulse.GridMetrics {
+        origin_x,
+        origin_y,
+        cell_width: m.cell_width,
+        cell_height: m.cell_height,
+        scale: safe_scale,
+    }
+}
+
+/// Fully resolved UI colors and text attributes for a `vt.Style` + `vt.Palette`.
+@derive(Copy, Eq)
+pub struct ResolvedStyle {
+    pub fg: ui.Color,
+    pub bg: ui.Color,
+    pub bg_is_default: bool,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: vt.Underline,
+    pub underline_color: ui.Color,
+    pub strikethrough: bool,
+    pub inverse: bool,
+    pub invisible: bool,
+}
+
+/// True when an empty cell with this style paints nothing at all (default background,
+/// no underline, no strikethrough).
+pub fn ResolvedStyle.is_noop_blank(s: ResolvedStyle) -> bool {
+    s.bg_is_default && s.underline == .None && !s.strikethrough
+}
+
+/// Contiguous half-open `[start_col, end_col)` run of cells on one viewport row
+/// sharing a single `ResolvedStyle`.
+@derive(Eq)
+pub struct StyledRun {
+    pub row: u64,
+    pub start_col: u64,
+    pub end_col: u64,
+    pub text: str,
+    pub style: ResolvedStyle,
+    pub has_text: bool,
+}
+
+/// Cached coalesced runs for one viewport row.
+@derive(Eq)
+pub struct RowRuns {
+    pub row: u64,
+    pub runs: Vec<StyledRun>,
+}
+
+/// Computed logical-point geometry for the terminal cursor.
+@derive(Copy)
+pub struct CursorGeometry {
+    pub rect: ui.Rect,
+    pub filled: bool,
+    pub border_w: f32,
+    pub shape: vt.CursorShape,
+    pub vp_row: u64,
+    pub col: u64,
+}
+
+/// Per-frame visual options passed when perfusing a terminal viewport.
+pub struct PerfusionOptions {
+    pub origin_x: f32 = 0.0f32,
+    pub origin_y: f32 = 0.0f32,
+    pub metrics: CellMetrics,
+    pub faces: FontFaces = FontFaces.default_mono(),
+    pub focused: bool = true,
+    pub blink_on: bool = true,
+    pub cursor_alpha: f32 = 1.0f32,
+    pub bg_override: Option<ui.Color> = .None,
+    pub bleed_now_ns: u64 = 0u64,
+    pub bleed_fresh: ui.Color = rgb_to_ui(ichor.serum.FRESH_RGB),
+    pub motion: ichor.marrow.Motion = .Full,
+    pub selection_bg: ui.Color,
+    pub selection_fg: ui.Color,
+}
+
+/// Retained viewport run cache keyed by `vt.Terminal.generation()` and updated
+/// incrementally via `vt.Terminal.dirty_words()`. Also owns per-cell Bleed
+/// arrival timestamps when `motion = full`, while keeping idle frames zero-work.
+pub struct PerfusionCache {
+    pub rows: u64,
+    pub cols: u64,
+    pub generation: u64,
+    pub frame_rev: u64,
+    pub last_rebuilt_rows: u64,
+    pub row_runs: Vec<RowRuns>,
+    priv viewport_offset: u64,
+    priv reverse_video: bool,
+    priv palette_hash: u64,
+    priv has_snapshot: bool,
+    priv bleed_initialized: bool,
+    priv row_keys: Vec<vt.RowKey>,
+    priv prev_cells: Vec<Vec<vt.Cell>>,
+    priv row_bleeds: Vec<Vec<Option<u64>>>,
+    priv active_bleed_rows: u64,
+}
+
+/// Construct an empty `PerfusionCache` that will build all rows on its first sync.
+pub fn PerfusionCache.new() -> PerfusionCache {
+    PerfusionCache {
+        rows: 0u64,
+        cols: 0u64,
+        generation: 0u64,
+        frame_rev: 0u64,
+        last_rebuilt_rows: 0u64,
+        row_runs: Vec.new<RowRuns>(),
+        viewport_offset: 0u64,
+        reverse_video: false,
+        palette_hash: 0u64,
+        has_snapshot: false,
+        bleed_initialized: false,
+        row_keys: Vec.new<vt.RowKey>(),
+        prev_cells: Vec.new<Vec<vt.Cell>>(),
+        row_bleeds: Vec.new<Vec<Option<u64>>>(),
+        active_bleed_rows: 0u64,
+    }
+}
+
+/// Force the next `sync` to rebuild all viewport rows.
+pub fn PerfusionCache.invalidate(mut c: PerfusionCache) {
+    c.has_snapshot = false
+    c.clear_bleed()
+}
+
+/// True when at least one viewport cell currently has an active Bleed animation.
+pub fn PerfusionCache.has_active_bleed(c: PerfusionCache) -> bool {
+    c.active_bleed_rows > 0u64
+}
+
+/// Return the Bleed arrival timestamp (ns) for `(row, col)`, or `.None` if calm.
+pub fn PerfusionCache.bleed_started_at(c: PerfusionCache, row: u64, col: u64) -> Option<u64> {
+    if c.active_bleed_rows == 0u64 || row >= c.row_bleeds.len() {
+        return .None
+    }
+    if col >= c.row_bleeds[row].len() {
+        return .None
+    }
+    c.row_bleeds[row][col]
+}
+
+/// Clear all active Bleed timestamps and snapshot buffers.
+pub fn PerfusionCache.clear_bleed(mut c: PerfusionCache) {
+    c.bleed_initialized = false
+    c.row_keys.clear()
+    c.prev_cells.clear()
+    c.row_bleeds.clear()
+    c.active_bleed_rows = 0u64
+}
+
+/// Expire finished Bleed entries as of `now_ns`.
+/// Returns `true` if any Bleed cells were active at entry (including cells that
+/// just completed on this tick so the caller can repaint the final settled frame).
+/// O(1) no-op returning `false` when no Bleed is active.
+pub fn PerfusionCache.prune_bleed(mut c: PerfusionCache, now_ns: u64) -> bool {
+    if c.active_bleed_rows == 0u64 {
+        return false
+    }
+    let remaining_rows: u64 = 0u64
+    let r: u64 = 0u64
+    while r < c.row_bleeds.len() {
+        if c.row_bleeds[r].len() > 0u64 {
+            let row_still_active: bool = false
+            let col: u64 = 0u64
+            while col < c.row_bleeds[r].len() {
+                if c.row_bleeds[r][col] is .Some(started) {
+                    if elapsed_ns_since(now_ns, started) >= BLEED_DURATION_NS {
+                        c.row_bleeds[r][col] = .None
+                    } else {
+                        row_still_active = true
+                    }
+                }
+                col += 1u64
+            }
+            if row_still_active {
+                remaining_rows += 1u64
+            } else {
+                c.row_bleeds[r].clear()
+            }
+        }
+        r += 1u64
+    }
+    c.active_bleed_rows = remaining_rows
+    true
+}
+
+/// Synchronize `c` with `term` and `palette`, optionally recording per-cell Bleed
+/// arrival timestamps at `now_ns` when `bleed_enabled` is `true` (`motion = full`).
+///
+/// Uses `term.generation()` to short-circuit unchanged frames with zero work, and
+/// `term.dirty_words()` to coalesce only dirty rows when the terminal changed.
+/// Returns `true` when cached row data was updated.
+pub fn PerfusionCache.sync(
+    mut c: PerfusionCache,
+    term: vt.Terminal,
+    palette: vt.Palette,
+    now_ns: u64 = 0u64,
+    bleed_enabled: bool = false,
+) -> bool {
+    if !bleed_enabled && (c.active_bleed_rows > 0u64 || c.bleed_initialized) {
+        c.clear_bleed()
+    }
+
+    let size: vt.GridSize = term.size()
+    let gen: u64 = term.generation()
+    let vp_off: u64 = term.viewport_offset()
+    let rev_vid: bool = term.modes().reverse_video
+    let pal_hash: u64 = hash_palette(palette)
+
+    let need_full: bool = !c.has_snapshot
+        || c.rows != size.rows
+        || c.cols != size.cols
+        || c.viewport_offset != vp_off
+        || c.reverse_video != rev_vid
+        || c.palette_hash != pal_hash
+        || c.row_runs.len() != size.rows
+
+    if need_full {
+        c.row_runs.clear()
+        let r: u64 = 0u64
+        while r < size.rows {
+            c.row_runs.push(RowRuns {
+                row: r,
+                runs: coalesce_row(term, r, palette, rev_vid),
+            })
+            r += 1u64
+        }
+        c.rows = size.rows
+        c.cols = size.cols
+        c.generation = gen
+        c.viewport_offset = vp_off
+        c.reverse_video = rev_vid
+        c.palette_hash = pal_hash
+        c.has_snapshot = true
+        c.last_rebuilt_rows = size.rows
+        c.frame_rev = c.frame_rev.wrapping_add(1u64)
+
+        if bleed_enabled {
+            capture_bleed_baseline(mut c, term, size)
+        }
+        return true
+    }
+
+    // Unchanged terminal generation: do zero row work.
+    if gen == c.generation {
+        c.last_rebuilt_rows = 0u64
+        return false
+    }
+
+    // Generation advanced: consult `dirty_words()` bitset to coalesce only dirty rows.
+    let dirty_rows: Vec<u64> = collect_dirty_rows(term, size.rows)
+    let rebuilt: u64 = 0u64
+    for row in dirty_rows {
+        c.row_runs[row] = RowRuns {
+            row,
+            runs: coalesce_row(term, row, palette, rev_vid),
+        }
+        rebuilt += 1u64
+    }
+
+    if bleed_enabled && dirty_rows.len() > 0u64 {
+        if !c.bleed_initialized
+            || c.row_keys.len() != size.rows
+            || c.prev_cells.len() != size.rows
+            || c.row_bleeds.len() != size.rows
+        {
+            capture_bleed_baseline(mut c, term, size)
+        } else {
+            update_bleed_for_dirty_rows(mut c, term, size, dirty_rows.view_of(), now_ns)
+        }
+    }
+
+    c.generation = gen
+    c.last_rebuilt_rows = rebuilt
+    if rebuilt > 0u64 {
+        c.frame_rev = c.frame_rev.wrapping_add(1u64)
+    }
+    rebuilt > 0u64
+}
+
+/// Synchronize `c` with `term` (with optional per-cell Bleed tracking at `now_ns`)
+/// and clear `term`'s dirty row bitset afterward so subsequent edits only flag
+/// newly modified rows.
+pub fn PerfusionCache.sync_and_clear(
+    mut c: PerfusionCache,
+    mut term: vt.Terminal,
+    palette: vt.Palette,
+    now_ns: u64 = 0u64,
+    bleed_enabled: bool = false,
+) -> bool {
+    let changed: bool = c.sync(term, palette, now_ns, bleed_enabled)
+    if term.has_dirty() {
+        term.clear_dirty()
+    }
+    changed
+}
+
+/// Convert a 24-bit sRGB `vt.Rgb` triplet into a linear `ui.Color` with full alpha.
+pub fn rgb_to_ui(c: vt.Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0f32)
+}
+
+/// Resolve one `vt.Color` against `palette`, using `default_target` for `vt.Color.Default`.
+pub fn resolve_vt_color(
+    c: vt.Color,
+    palette: vt.Palette,
+    default_target: vt.ColorTarget,
+) -> ui.Color {
+    match c {
+        .Default => rgb_to_ui(palette.get(default_target)),
+        .Indexed(idx) => rgb_to_ui(palette.get(.Palette(idx))),
+        .Rgb { r, g, b } => ui.Color.srgb(r, g, b, 1.0f32),
+    }
+}
+
+/// Map a `vt.Style` and `vt.Palette` (plus screen `reverse_video`) to concrete UI colors
+/// and style flags: bold, dim, italic, underline (and its color), strikethrough,
+/// inverse, and invisible.
+pub fn map_style(style: vt.Style, palette: vt.Palette, reverse_video: bool) -> ResolvedStyle {
+    let bold: bool = style.has_attr(vt.ATTR_BOLD)
+    let dim: bool = style.has_attr(vt.ATTR_DIM)
+    let italic: bool = style.has_attr(vt.ATTR_ITALIC)
+    let inverse: bool = style.has_attr(vt.ATTR_REVERSE) != reverse_video
+    let invisible: bool = style.has_attr(vt.ATTR_HIDDEN)
+    let strikethrough: bool = style.has_attr(vt.ATTR_STRIKE)
+
+    let underline: vt.Underline = match style.underline() {
+        .None => if style.has_attr(vt.ATTR_UNDERLINE) { .Single } else { .None },
+        other => other,
+    }
+
+    let default_bg: ui.Color = rgb_to_ui(palette.get(.Background))
+
+    // Bold brightens standard ANSI foreground colors 0..7 to 8..15.
+    let raw_fg_color: vt.Color = match style.fg() {
+        .Indexed(idx) if bold && idx < 8u8 => .Indexed(idx + 8u8),
+        other => other,
+    }
+    let fg: ui.Color = resolve_vt_color(raw_fg_color, palette, .Foreground)
+    let bg: ui.Color = resolve_vt_color(style.bg(), palette, .Background)
+
+    if inverse {
+        let tmp: ui.Color = fg
+        fg = bg
+        bg = tmp
+    }
+
+    let bg_is_default: bool = bg == default_bg && !inverse && style.bg() == .Default
+
+    if dim {
+        fg = ui.Color.scale_alpha(fg, DIM_ALPHA_FACTOR)
+    }
+
+    let underline_color: ui.Color = match style.underline_color() {
+        .Default => fg,
+        other => resolve_vt_color(other, palette, .Foreground),
+    }
+
+    if invisible {
+        fg = ui.Color.clear()
+        underline_color = ui.Color.clear()
+    }
+
+    ResolvedStyle {
+        fg,
+        bg,
+        bg_is_default,
+        bold,
+        dim,
+        italic,
+        underline,
+        underline_color,
+        strikethrough,
+        inverse,
+        invisible,
+    }
+}
+
+/// Construct deterministic fallback `CellMetrics` for `font_size` when no host font
+/// metrics have been measured yet.
+pub fn fallback_cell_metrics(font_size: f32) -> CellMetrics {
+    let pt: f32 = clamp_font_size(font_size)
+    let fm: ui.FontMetrics = ui.FontMetrics.fallback(pt / 13.0f32)
+    CellMetrics {
+        cell_width: pt * FALLBACK_WIDTH_RATIO,
+        cell_height: fm.line_h(),
+        baseline: fm.ascent,
+        font_size: pt,
+    }
+}
+
+/// Derive `CellMetrics` from a measured horizontal sample width and vertical `ui.FontMetrics`.
+pub fn cell_metrics_from_font(
+    font_size: f32,
+    sample_width: f32,
+    sample_chars: u64,
+    fm: ui.FontMetrics,
+) -> CellMetrics {
+    let pt: f32 = clamp_font_size(font_size)
+    let fallback: CellMetrics = fallback_cell_metrics(pt)
+
+    let cell_width: f32 = if sample_chars > 0u64 && std.f32.is_finite(sample_width) && sample_width > 0.0f32 {
+        sample_width / sample_chars.to_f32()
+    } else {
+        fallback.cell_width
+    }
+
+    let valid_fm: bool = fm.valid() && std.f32.is_finite(fm.line_h()) && fm.line_h() > 0.0f32
+    let cell_height: f32 = if valid_fm { fm.line_h() } else { fallback.cell_height }
+    let baseline: f32 = if valid_fm { fm.ascent } else { fallback.baseline }
+
+    CellMetrics {
+        cell_width,
+        cell_height,
+        baseline,
+        font_size: pt,
+    }
+}
+
+/// Measure `CellMetrics` inside `draw` using `ui.View.measure_text` and optional host
+/// vertical `ui.FontMetrics`.
+pub fn measure_cell_metrics<S>(
+    mut v: ui.View<S>,
+    font_size: f32,
+    face: u8,
+    host_metrics: Option<ui.FontMetrics>,
+) -> CellMetrics {
+    let pt: f32 = clamp_font_size(font_size)
+    let font: ui.Font = ui.Font.sized(pt, face)
+    let sample_w: f32 = v.measure_text(CELL_MEASURE_SAMPLE, font)
+    let fm: ui.FontMetrics = host_metrics ?? ui.FontMetrics.fallback(font.effective_scale())
+    cell_metrics_from_font(pt, sample_w, CELL_MEASURE_SAMPLE_LEN, fm)
+}
+
+/// Derive the terminal `vt.GridSize` (clamped to `1..=4096`) from window logical size,
+/// symmetric window padding, and measured `CellMetrics`.
+pub fn derive_grid_size(
+    window_width: f32,
+    window_height: f32,
+    padding: f32,
+    metrics: CellMetrics,
+) -> vt.GridSize {
+    derive_grid_size_with_chrome(window_width, window_height, padding, 0.0f32, metrics)
+}
+
+/// Derive the terminal `vt.GridSize` subtracting both top chrome height (e.g. vein bar)
+/// and symmetric viewport padding on all four sides.
+pub fn derive_grid_size_with_chrome(
+    window_width: f32,
+    window_height: f32,
+    padding: f32,
+    top_chrome_h: f32,
+    metrics: CellMetrics,
+) -> vt.GridSize {
+    if !metrics.is_valid() || !std.f32.is_finite(window_width) || !std.f32.is_finite(window_height) {
+        return vt.GridSize { rows: vt.MIN_DIM, cols: vt.MIN_DIM }
+    }
+    let pad: f32 = if std.f32.is_finite(padding) && padding > 0.0f32 { padding } else { 0.0f32 }
+    let chrome: f32 = if std.f32.is_finite(top_chrome_h) && top_chrome_h > 0.0f32 { top_chrome_h } else { 0.0f32 }
+
+    let avail_w: f32 = window_width - (2.0f32 * pad)
+    let avail_h: f32 = window_height - chrome - (2.0f32 * pad)
+
+    let cols: u64 = if avail_w >= metrics.cell_width {
+        std.f32.floor(avail_w / metrics.cell_width).to_u64()
+    } else {
+        vt.MIN_DIM
+    }
+    let rows: u64 = if avail_h >= metrics.cell_height {
+        std.f32.floor(avail_h / metrics.cell_height).to_u64()
+    } else {
+        vt.MIN_DIM
+    }
+
+    ichor.vein.clamp_grid_size(rows, cols)
+}
+
+/// Walk one viewport row of `term` and coalesce contiguous cells sharing a `ResolvedStyle`
+/// into `StyledRun`s. Blank cells with a no-op style are trimmed from leading and trailing
+/// edges so empty default-style cells emit zero draw work.
+pub fn coalesce_row(
+    term: vt.Terminal,
+    row: u64,
+    palette: vt.Palette,
+    reverse_video: bool,
+) -> Vec<StyledRun> {
+    let out: Vec<StyledRun> = Vec.new<StyledRun>()
+    let size: vt.GridSize = term.size()
+    if row >= size.rows || size.cols == 0u64 {
+        return out
+    }
+
+    let col: u64 = 0u64
+    let has_open: bool = false
+    let run_start: u64 = 0u64
+    let run_end: u64 = 0u64
+    let run_style: ResolvedStyle = map_style(vt.Style.default(), palette, reverse_video)
+    let run_buf: std.text.Builder = std.text.Builder.new()
+    let run_has_text: bool = false
+    let run_last_nonblank_end: u64 = 0u64
+    let run_last_nonblank_bytes: u64 = 0u64
+
+    while col < size.cols {
+        let cell: vt.Cell = term.cell(row, col)
+        let width: vt.CellWidth = cell.width()
+        if width is .WideTail {
+            col += 1u64
+            continue
+        }
+
+        let span: u64 = match width {
+            .Wide => if col + 1u64 < size.cols { 2u64 } else { 1u64 },
+            _ => 1u64,
+        }
+        let style: ResolvedStyle = map_style(term.style_at(row, col), palette, reverse_video)
+        let (cell_text, is_blank_glyph): (str, bool) = decode_cell_text(term, row, col, cell, width)
+
+        // Skip leading blank cells that paint neither background nor line decorations.
+        if !has_open && is_blank_glyph && style.is_noop_blank() {
+            col += span
+            continue
+        }
+
+        // Flush the open run when the resolved style changes.
+        if has_open && style != run_style {
+            let finished_buf: std.text.Builder = std.mem.replace(mut run_buf, std.text.Builder.new())
+            flush_run(
+                mut out,
+                row,
+                run_start,
+                run_end,
+                run_style,
+                move finished_buf,
+                run_has_text,
+                run_last_nonblank_end,
+                run_last_nonblank_bytes,
+            )
+            has_open = false
+            run_has_text = false
+            run_last_nonblank_end = 0u64
+            run_last_nonblank_bytes = 0u64
+
+            if is_blank_glyph && style.is_noop_blank() {
+                col += span
+                continue
+            }
+        }
+
+        if !has_open {
+            has_open = true
+            run_start = col
+            run_end = col
+            run_style = style
+            run_has_text = false
+            run_last_nonblank_end = col
+            run_last_nonblank_bytes = 0u64
+        }
+
+        run_buf.push_str(cell_text)
+        run_end = col + span
+        if !is_blank_glyph {
+            run_has_text = true
+            run_last_nonblank_end = run_end
+            run_last_nonblank_bytes = run_buf.len()
+        }
+
+        col += span
+    }
+
+    if has_open {
+        flush_run(
+            mut out,
+            row,
+            run_start,
+            run_end,
+            run_style,
+            move run_buf,
+            run_has_text,
+            run_last_nonblank_end,
+            run_last_nonblank_bytes,
+        )
+    }
+
+    out
+}
+
+/// Coalesce every visible viewport row of `term` into `RowRuns`.
+pub fn coalesce_viewport(term: vt.Terminal, palette: vt.Palette) -> Vec<RowRuns> {
+    let size: vt.GridSize = term.size()
+    let rev_vid: bool = term.modes().reverse_video
+    let out: Vec<RowRuns> = Vec.with_capacity(size.rows)
+    let r: u64 = 0u64
+    while r < size.rows {
+        out.push(RowRuns {
+            row: r,
+            runs: coalesce_row(term, r, palette, rev_vid),
+        })
+        r += 1u64
+    }
+    out
+}
+
+/// Absolute row index corresponding to visible viewport row `0`.
+pub fn viewport_top_abs_row(term: vt.Terminal) -> u64 {
+    let clot: u64 = term.scrollback_len()
+    let off: u64 = term.viewport_offset()
+    if off >= clot { 0u64 } else { clot - off }
+}
+
+/// Compute the half-open `[start_col, end_col)` selected column span on `abs_row`,
+/// or `.None` if `abs_row` is not covered by `sel`.
+pub fn selection_row_span(sel: vt.Selection, abs_row: u64, cols: u64) -> Option<(u64, u64)> {
+    if cols == 0u64 {
+        return .None
+    }
+    let (start, end): (vt.AbsPoint, vt.AbsPoint) = sel.ordered()
+    if abs_row < start.abs_row || abs_row > end.abs_row {
+        return .None
+    }
+
+    let (lo, hi): (u64, u64) = match sel.kind {
+        .Line => (0u64, cols),
+        .Block => {
+            let c_lo: u64 = if sel.anchor.col <= sel.focus.col { sel.anchor.col } else { sel.focus.col }
+            let c_hi: u64 = if sel.anchor.col >= sel.focus.col { sel.anchor.col } else { sel.focus.col }
+            (c_lo, c_hi + 1u64)
+        },
+        .Char | .Word => {
+            let c_lo: u64 = if abs_row == start.abs_row { start.col } else { 0u64 }
+            let c_hi: u64 = if abs_row == end.abs_row { end.col + 1u64 } else { cols }
+            (c_lo, c_hi)
+        },
+    }
+
+    let clamped_lo: u64 = if lo > cols { cols } else { lo }
+    let clamped_hi: u64 = if hi > cols { cols } else { hi }
+    if clamped_lo >= clamped_hi {
+        .None
+    } else {
+        .Some((clamped_lo, clamped_hi))
+    }
+}
+
+/// Compute logical-point highlight rectangles for `term.selection()` in the active viewport.
+pub fn selection_rects(
+    term: vt.Terminal,
+    origin_x: f32,
+    origin_y: f32,
+    metrics: CellMetrics,
+) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = Vec.new<ui.Rect>()
+    if !metrics.is_valid() {
+        return out
+    }
+    let .Some(sel) = term.selection() else {
+        return out
+    }
+    let size: vt.GridSize = term.size()
+    let vp_top: u64 = viewport_top_abs_row(term)
+    let r: u64 = 0u64
+    while r < size.rows {
+        let abs_row: u64 = vp_top + r
+        if selection_row_span(sel, abs_row, size.cols) is .Some((lo, hi)) {
+            out.push(ui.Rect {
+                x: origin_x + (lo.to_f32() * metrics.cell_width),
+                y: origin_y + (r.to_f32() * metrics.cell_height),
+                w: (hi - lo).to_f32() * metrics.cell_width,
+                h: metrics.cell_height,
+            })
+        }
+        r += 1u64
+    }
+    out
+}
+
+/// Focus and blink phase for cursor perfusion.
+@derive(Copy, Eq, Show)
+priv enum CursorDisplay {
+    FocusedVisible,
+    FocusedBlinkHidden,
+    Unfocused,
+}
+
+/// Compute the cursor's logical-point rectangle and fill/outline mode, respecting
+/// visibility, blink state, viewport clot offset, shape, and window focus.
+priv fn compute_cursor_geometry(
+    term: vt.Terminal,
+    display: CursorDisplay,
+    origin_x: f32,
+    origin_y: f32,
+    metrics: CellMetrics,
+) -> Option<CursorGeometry> {
+    if !metrics.is_valid() {
+        return .None
+    }
+    let cur: vt.Cursor = term.cursor()
+    if !cur.visible {
+        return .None
+    }
+    let focused: bool = match display {
+        .FocusedVisible => true,
+        .FocusedBlinkHidden => {
+            if cur.blink {
+                return .None
+            }
+            true
+        },
+        .Unfocused => false,
+    }
+    let size: vt.GridSize = term.size()
+    if size.rows == 0u64 || size.cols == 0u64 {
+        return .None
+    }
+
+    let clot: u64 = term.scrollback_len()
+    let vp_top: u64 = viewport_top_abs_row(term)
+    let cursor_abs_row: u64 = clot + cur.row
+    if cursor_abs_row < vp_top || cursor_abs_row >= vp_top + size.rows {
+        return .None
+    }
+    let vp_row: u64 = cursor_abs_row - vp_top
+    let col: u64 = if cur.col >= size.cols { size.cols - 1u64 } else { cur.col }
+
+    let cell_x: f32 = origin_x + (col.to_f32() * metrics.cell_width)
+    let cell_y: f32 = origin_y + (vp_row.to_f32() * metrics.cell_height)
+
+    // Wide cell under cursor widens a block/underline cursor across both columns.
+    let cell_span: u64 = match term.cell(vp_row, col).width() {
+        .Wide => if col + 1u64 < size.cols { 2u64 } else { 1u64 },
+        _ => 1u64,
+    }
+    let span_w: f32 = cell_span.to_f32() * metrics.cell_width
+
+    match cur.shape {
+        .Block => {
+            .Some(CursorGeometry {
+                rect: ui.Rect { x: cell_x, y: cell_y, w: span_w, h: metrics.cell_height },
+                filled: focused,
+                border_w: if focused { 0.0f32 } else { CURSOR_OUTLINE_WIDTH },
+                shape: .Block,
+                vp_row,
+                col,
+            })
+        },
+        .Underline => {
+            let h: f32 = if metrics.cell_height < CURSOR_UNDERLINE_HEIGHT {
+                metrics.cell_height
+            } else {
+                CURSOR_UNDERLINE_HEIGHT
+            }
+            .Some(CursorGeometry {
+                rect: ui.Rect {
+                    x: cell_x,
+                    y: cell_y + metrics.cell_height - h,
+                    w: span_w,
+                    h,
+                },
+                filled: true,
+                border_w: 0.0f32,
+                shape: .Underline,
+                vp_row,
+                col,
+            })
+        },
+        .Bar => {
+            let w: f32 = if metrics.cell_width < CURSOR_BAR_WIDTH {
+                metrics.cell_width
+            } else {
+                CURSOR_BAR_WIDTH
+            }
+            .Some(CursorGeometry {
+                rect: ui.Rect { x: cell_x, y: cell_y, w, h: metrics.cell_height },
+                filled: true,
+                border_w: 0.0f32,
+                shape: .Bar,
+                vp_row,
+                col,
+            })
+        },
+    }
+}
+
+/// Compute a compact memoization stamp covering every input affecting the painted viewport.
+pub fn frame_stamp(cache: PerfusionCache, term: vt.Terminal, opts: PerfusionOptions) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    h = mix_u64(h, cache.frame_rev)
+    h = mix_u64(h, cache.generation)
+    h = mix_u64(h, cache.rows)
+    h = mix_u64(h, cache.cols)
+    h = mix_u64(h, term.viewport_offset())
+
+    let cur: vt.Cursor = term.cursor()
+    h = mix_u64(h, cur.row)
+    h = mix_u64(h, cur.col)
+    h = mix_u64(h, cursor_shape_tag(cur.shape))
+    h = mix_u64(h, bool_u64(cur.visible))
+    h = mix_u64(h, bool_u64(cur.blink))
+    h = mix_u64(h, bool_u64(opts.focused))
+    h = mix_u64(h, bool_u64(opts.blink_on))
+    h = mix_u64(h, f32_bits_u64(opts.cursor_alpha))
+    h = mix_u64(h, motion_tag(opts.motion))
+    match opts.bg_override {
+        .Some(bg_ov) => {
+            h = mix_u64(h, 1u64)
+            h = mix_u64(h, hash_ui_color(bg_ov))
+        },
+        .None => {
+            h = mix_u64(h, 0u64)
+        },
+    }
+    if opts.motion.allows_effects() && cache.has_active_bleed() {
+        h = mix_u64(h, 1u64)
+        h = mix_u64(h, opts.bleed_now_ns)
+        h = mix_u64(h, hash_ui_color(opts.bleed_fresh))
+    } else {
+        h = mix_u64(h, 0u64)
+    }
+
+    h = mix_u64(h, f32_bits_u64(opts.origin_x))
+    h = mix_u64(h, f32_bits_u64(opts.origin_y))
+    h = mix_u64(h, f32_bits_u64(opts.metrics.cell_width))
+    h = mix_u64(h, f32_bits_u64(opts.metrics.cell_height))
+    h = mix_u64(h, f32_bits_u64(opts.metrics.font_size))
+    h = mix_u64(h, opts.faces.regular.to_u64())
+    h = mix_u64(h, opts.faces.bold.to_u64())
+
+    if term.selection() is .Some(sel) {
+        h = mix_u64(h, 1u64)
+        h = mix_u64(h, sel.anchor.abs_row)
+        h = mix_u64(h, sel.anchor.col)
+        h = mix_u64(h, sel.focus.abs_row)
+        h = mix_u64(h, sel.focus.col)
+        h = mix_u64(h, selection_kind_tag(sel.kind))
+    } else {
+        h = mix_u64(h, 0u64)
+    }
+
+    h = mix_u64(h, hash_ui_color(opts.selection_bg))
+    h = mix_u64(h, hash_ui_color(opts.selection_fg))
+    h
+}
+
+/// Emit the terminal viewport into `v` using a pre-synced `PerfusionCache` and `View.col_rev`
+/// memoization so an unchanged frame replays its cached draw list with no new work.
+pub fn draw_viewport_cached<S: std.Clone>(
+    mut v: ui.View<S>,
+    cache: PerfusionCache,
+    term: vt.Terminal,
+    palette: vt.Palette,
+    opts: PerfusionOptions,
+) {
+    let stamp: u64 = frame_stamp(cache, term, opts)
+    let bg_color: ui.Color = opts.bg_override ?? rgb_to_ui(palette.get(.Background))
+    let bg_style: ui.StyleId = v.style(ui.Style.plain().with_bg(bg_color))
+    let box_fill: ui.Box = ui.Box.fill().with_style(bg_style)
+
+    v.col_rev("vt_viewport", stamp, box_fill) { mut v =>
+        paint_rows_and_overlays(mut v, cache.row_runs, cache, term, palette, bg_color, opts)
+    }
+}
+
+/// Coalesce and emit the terminal viewport directly from `term` (convenience wrapper
+/// when no retained `PerfusionCache` is held).
+pub fn draw_viewport<S: std.Clone>(
+    mut v: ui.View<S>,
+    term: vt.Terminal,
+    palette: vt.Palette,
+    opts: PerfusionOptions,
+) {
+    let rows: Vec<RowRuns> = coalesce_viewport(term, palette)
+    let empty_cache: PerfusionCache = PerfusionCache.new()
+    let bg_color: ui.Color = opts.bg_override ?? rgb_to_ui(palette.get(.Background))
+    let bg_style: ui.StyleId = v.style(ui.Style.plain().with_bg(bg_color))
+    v.col("vt_viewport_direct", ui.Box.fill().with_style(bg_style)) { mut v =>
+        paint_rows_and_overlays(mut v, rows, empty_cache, term, palette, bg_color, opts)
+    }
+}
+
+priv fn blend_rgb_srgb(bg: vt.Rgb, fg: vt.Rgb, alpha: f32) -> vt.Rgb {
+    let a: f32 = clamp01(alpha)
+    let inv: f32 = 1.0f32 - a
+    let r: u8 = std.f32.round((bg.r.to_f32() * inv) + (fg.r.to_f32() * a)).to_u8()
+    let g: u8 = std.f32.round((bg.g.to_f32() * inv) + (fg.g.to_f32() * a)).to_u8()
+    let b: u8 = std.f32.round((bg.b.to_f32() * inv) + (fg.b.to_f32() * a)).to_u8()
+    vt.Rgb.new(r, g, b)
+}
+
+priv fn paint_rows_and_overlays<S>(
+    mut v: ui.View<S>,
+    rows: Vec<RowRuns>,
+    cache: PerfusionCache,
+    term: vt.Terminal,
+    palette: vt.Palette,
+    bg_color: ui.Color,
+    opts: PerfusionOptions,
+) {
+    let m: CellMetrics = opts.metrics
+    if !m.is_valid() {
+        return
+    }
+    let do_bleed: bool = opts.motion.allows_effects() && cache.has_active_bleed()
+
+    // Layer 1 (underlay + text): cell backgrounds, selection highlight rects, and coalesced text runs.
+    // Inside a `View` container, `paint_rect` marks draw beneath `paint_text` marks, so selection
+    // backgrounds and cell backgrounds naturally paint cleanly behind the foreground glyphs.
+    v.stack("vt_layers", ui.Box.fill()) { mut v =>
+        v.col("vt_cells", ui.Box.fill()) { mut v =>
+            let sel_rects: Vec<ui.Rect> = selection_rects(term, opts.origin_x, opts.origin_y, m)
+            for r in rows {
+                let row_y: f32 = opts.origin_y + (r.row.to_f32() * m.cell_height)
+                let row_has_bleed: bool = do_bleed && r.row < cache.row_bleeds.len() && cache.row_bleeds[r.row].len() > 0u64
+                for run in r.runs {
+                    let run_x: f32 = opts.origin_x + (run.start_col.to_f32() * m.cell_width)
+                    let run_w: f32 = (run.end_col - run.start_col).to_f32() * m.cell_width
+                    if !run.style.bg_is_default {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: run_x, y: row_y, w: run_w, h: m.cell_height },
+                            fill: run.style.bg,
+                        })
+                    }
+                    if run.has_text && !run.style.invisible && !run.text.is_empty() {
+                        let face: u8 = select_font_face(opts.faces, run.style)
+                        let font: ui.Font = ui.Font.sized(m.font_size, face)
+                        if row_has_bleed && run_has_active_bleed(cache, r.row, run.start_col, run.end_col, opts.bleed_now_ns) {
+                            paint_run_with_bleed(mut v, term, r.row, run, cache, row_y, m, font, opts)
+                        } else {
+                            let _ = v.paint_text(run.text, ui.PaintText {
+                                at: ui.Rect { x: run_x, y: row_y, w: run_w + m.cell_width, h: m.cell_height },
+                                color: run.style.fg,
+                                font,
+                            })
+                        }
+                    }
+                }
+            }
+
+            // Selection highlight painted behind text (with alpha so underlying bg tint remains subtle).
+            for srect in sel_rects {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: srect,
+                    fill: opts.selection_bg.with_alpha(0.75f32),
+                })
+            }
+        }
+
+        // Layer 2 (overlays): underlines, strikethroughs, and cursor (drawn over cell text).
+        v.col("vt_overlays", ui.Box.fill()) { mut v =>
+            for r in rows {
+                let row_y: f32 = opts.origin_y + (r.row.to_f32() * m.cell_height)
+                for run in r.runs {
+                    if run.style.invisible {
+                        continue
+                    }
+                    let run_x: f32 = opts.origin_x + (run.start_col.to_f32() * m.cell_width)
+                    let run_w: f32 = (run.end_col - run.start_col).to_f32() * m.cell_width
+                    if run.style.underline != .None {
+                        paint_underline(mut v, run.style.underline, run_x, row_y, run_w, m.cell_height, run.style.underline_color)
+                    }
+                    if run.style.strikethrough {
+                        let strike_y: f32 = row_y + (m.cell_height * 0.5f32)
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: run_x, y: strike_y, w: run_w, h: 1.0f32 },
+                            fill: run.style.fg,
+                        })
+                    }
+                }
+            }
+
+            let cursor_display: CursorDisplay = if !opts.focused {
+                .Unfocused
+            } else if opts.blink_on {
+                .FocusedVisible
+            } else {
+                .FocusedBlinkHidden
+            }
+            if compute_cursor_geometry(term, cursor_display, opts.origin_x, opts.origin_y, m) is .Some(cg) {
+                let cursor_rgb: vt.Rgb = palette.get(.Cursor)
+                let cursor_color: ui.Color = rgb_to_ui(cursor_rgb)
+                if cg.filled {
+                    let alpha: f32 = if opts.focused { clamp01(opts.cursor_alpha) } else { 0.55f32 }
+                    let fill: ui.Color = cursor_color.scale_alpha(alpha)
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: cg.rect,
+                        fill,
+                    })
+                    // For a filled block cursor, choose the higher-contrast glyph color against
+                    // the blended cursor surface so text stays legible across the entire systole wave.
+                    if cg.shape == .Block && opts.focused {
+                        let cell: vt.Cell = term.cell(cg.vp_row, cg.col)
+                        let (glyph, is_blank): (str, bool) = decode_cell_text(term, cg.vp_row, cg.col, cell, cell.width())
+                        let cell_style: ResolvedStyle = map_style(
+                            term.style_at(cg.vp_row, cg.col),
+                            palette,
+                            term.modes().reverse_video,
+                        )
+                        if !is_blank && !cell_style.invisible {
+                            let bg_rgb: vt.Rgb = palette.get(.Background)
+                            let fg_rgb: vt.Rgb = palette.get(.Foreground)
+                            let cursor_surface: vt.Rgb = blend_rgb_srgb(bg_rgb, cursor_rgb, alpha)
+                            let inv_fg: ui.Color = if ichor.serum.contrast_ratio(bg_rgb, cursor_surface)
+                                >= ichor.serum.contrast_ratio(fg_rgb, cursor_surface)
+                            {
+                                bg_color
+                            } else {
+                                cell_style.fg
+                            }
+                            let face: u8 = select_font_face(opts.faces, cell_style)
+                            let font: ui.Font = ui.Font.sized(m.font_size, face)
+                            let _ = v.paint_text(glyph, ui.PaintText {
+                                at: ui.Rect { x: cg.rect.x, y: cg.rect.y, w: cg.rect.w + m.cell_width, h: cg.rect.h },
+                                color: inv_fg,
+                                font,
+                            })
+                        }
+                    }
+                } else {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: cg.rect,
+                        fill: ui.Color.clear(),
+                        border_w: cg.border_w,
+                        border_color: cursor_color,
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn run_has_active_bleed(
+    cache: PerfusionCache,
+    row: u64,
+    start_col: u64,
+    end_col: u64,
+    now_ns: u64,
+) -> bool {
+    let col: u64 = start_col
+    while col < end_col {
+        if cache.bleed_started_at(row, col) is .Some(started) {
+            if elapsed_ns_since(now_ns, started) < BLEED_DURATION_NS {
+                return true
+            }
+        }
+        col += 1u64
+    }
+    false
+}
+
+priv fn paint_run_with_bleed<S>(
+    mut v: ui.View<S>,
+    term: vt.Terminal,
+    row: u64,
+    run: StyledRun,
+    cache: PerfusionCache,
+    row_y: f32,
+    m: CellMetrics,
+    font: ui.Font,
+    opts: PerfusionOptions,
+) {
+    let size: vt.GridSize = term.size()
+    let col: u64 = run.start_col
+    let seg_open: bool = false
+    let seg_start: u64 = run.start_col
+    let seg_end: u64 = run.start_col
+    let seg_buf: std.text.Builder = std.text.Builder.new()
+    let seg_has_text: bool = false
+
+    while col < run.end_col && col < size.cols {
+        let cell: vt.Cell = term.cell(row, col)
+        let width: vt.CellWidth = cell.width()
+        if width is .WideTail {
+            col += 1u64
+            continue
+        }
+        let span: u64 = match width {
+            .Wide => if col + 1u64 < size.cols { 2u64 } else { 1u64 },
+            _ => 1u64,
+        }
+        let (cell_text, is_blank): (str, bool) = decode_cell_text(term, row, col, cell, width)
+
+        let active_elapsed: Option<u64> = if !is_blank {
+            match cache.bleed_started_at(row, col) {
+                .Some(started) => {
+                    let el: u64 = elapsed_ns_since(opts.bleed_now_ns, started)
+                    if el < BLEED_DURATION_NS { .Some(el) } else { .None }
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+
+        if active_elapsed is .Some(el) {
+            if seg_open {
+                let done_buf: std.text.Builder = std.mem.replace(mut seg_buf, std.text.Builder.new())
+                if seg_has_text {
+                    let seg_x: f32 = opts.origin_x + (seg_start.to_f32() * m.cell_width)
+                    let seg_w: f32 = (seg_end - seg_start).to_f32() * m.cell_width
+                    let _ = v.paint_text(done_buf.finish(), ui.PaintText {
+                        at: ui.Rect { x: seg_x, y: row_y, w: seg_w + m.cell_width, h: m.cell_height },
+                        color: run.style.fg,
+                        font,
+                    })
+                }
+                seg_open = false
+                seg_has_text = false
+            }
+
+            let cell_x: f32 = opts.origin_x + (col.to_f32() * m.cell_width)
+            let cell_w: f32 = span.to_f32() * m.cell_width
+            let tinted: ui.Color = bleed_color(run.style.fg, opts.bleed_fresh, el)
+            let _ = v.paint_text(cell_text, ui.PaintText {
+                at: ui.Rect { x: cell_x, y: row_y, w: cell_w + m.cell_width, h: m.cell_height },
+                color: tinted,
+                font,
+            })
+        } else {
+            if !seg_open {
+                seg_open = true
+                seg_start = col
+                seg_end = col
+                seg_has_text = false
+            }
+            seg_buf.push_str(cell_text)
+            seg_end = col + span
+            if !is_blank {
+                seg_has_text = true
+            }
+        }
+        col += span
+    }
+
+    if seg_open && seg_has_text {
+        let seg_x: f32 = opts.origin_x + (seg_start.to_f32() * m.cell_width)
+        let seg_w: f32 = (seg_end - seg_start).to_f32() * m.cell_width
+        let _ = v.paint_text(seg_buf.finish(), ui.PaintText {
+            at: ui.Rect { x: seg_x, y: row_y, w: seg_w + m.cell_width, h: m.cell_height },
+            color: run.style.fg,
+            font,
+        })
+    }
+}
+
+priv fn collect_dirty_rows(term: vt.Terminal, max_rows: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let dirty: [u64] = term.dirty_words()
+    let w_idx: u64 = 0u64
+    while w_idx < dirty.len() {
+        let word: u64 = dirty[w_idx]
+        if word != 0u64 {
+            let base_row: u64 = w_idx * 64u64
+            let bit: u64 = 0u64
+            while bit < 64u64 {
+                if ((word >> bit) & 1u64) != 0u64 {
+                    let row: u64 = base_row + bit
+                    if row < max_rows {
+                        out.push(row)
+                    }
+                }
+                bit += 1u64
+            }
+        }
+        w_idx += 1u64
+    }
+    out
+}
+
+priv fn snapshot_row_cells(term: vt.Terminal, row: u64, cols: u64) -> Vec<vt.Cell> {
+    let out: Vec<vt.Cell> = Vec.with_capacity(cols)
+    let col: u64 = 0u64
+    while col < cols {
+        out.push(term.cell(row, col))
+        col += 1u64
+    }
+    out
+}
+
+priv fn is_bleedable_cell(term: vt.Terminal, row: u64, col: u64, cell: vt.Cell) -> bool {
+    let width: vt.CellWidth = cell.width()
+    if width is .WideTail || width is .WideHead {
+        return false
+    }
+    match cell.content() {
+        .Empty | .BgPalette(_) | .BgRgb { .. } => false,
+        .Scalar(cp) => cp != 0u32 && cp != 32u32,
+        .Grapheme(_) => {
+            let g: str = term.grapheme_at(row, col)
+            !g.is_empty() && g != " "
+        },
+    }
+}
+
+priv fn capture_bleed_baseline(mut c: PerfusionCache, term: vt.Terminal, size: vt.GridSize) {
+    c.row_keys.clear()
+    c.prev_cells.clear()
+    c.row_bleeds.clear()
+    let r: u64 = 0u64
+    while r < size.rows {
+        c.row_keys.push(term.row_key(r))
+        c.prev_cells.push(snapshot_row_cells(term, r, size.cols))
+        c.row_bleeds.push(Vec.new<Option<u64>>())
+        r += 1u64
+    }
+    c.active_bleed_rows = 0u64
+    c.bleed_initialized = true
+}
+
+priv fn find_prev_row_by_id(keys: [vt.RowKey], target_id: vt.RowId, hint: u64) -> Option<u64> {
+    let n: u64 = keys.len()
+    if hint < n && keys[hint].id == target_id {
+        return .Some(hint)
+    }
+    if hint + 1u64 < n && keys[hint + 1u64].id == target_id {
+        return .Some(hint + 1u64)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if keys[i].id == target_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv struct DirtyRowBleedUpdate {
+    row: u64,
+    key: vt.RowKey,
+    cells: Vec<vt.Cell>,
+    bleeds: Vec<Option<u64>>,
+}
+
+priv fn update_bleed_for_dirty_rows(
+    mut c: PerfusionCache,
+    term: vt.Terminal,
+    size: vt.GridSize,
+    dirty_rows: [u64],
+    now_ns: u64,
+) {
+    let updates: Vec<DirtyRowBleedUpdate> = Vec.with_capacity(dirty_rows.len())
+    let prev_keys_view: [vt.RowKey] = c.row_keys.view_of()
+
+    for row in dirty_rows {
+        let new_key: vt.RowKey = term.row_key(row)
+        let new_cells: Vec<vt.Cell> = snapshot_row_cells(term, row, size.cols)
+        let new_bleeds: Vec<Option<u64>> = Vec.new<Option<u64>>()
+
+        match find_prev_row_by_id(prev_keys_view, new_key.id, row) {
+            .Some(old_r) => {
+                if c.row_keys[old_r].gen == new_key.gen {
+                    // Row scrolled intact without cell edits: preserve any live bleeds on it.
+                    if c.row_bleeds[old_r].len() == size.cols {
+                        let any_live: bool = false
+                        let carried: Vec<Option<u64>> = Vec.with_capacity(size.cols)
+                        let col: u64 = 0u64
+                        while col < size.cols {
+                            let entry: Option<u64> = match c.row_bleeds[old_r][col] {
+                                .Some(st) if elapsed_ns_since(now_ns, st) < BLEED_DURATION_NS => {
+                                    any_live = true
+                                    .Some(st)
+                                },
+                                _ => .None,
+                            }
+                            carried.push(entry)
+                            col += 1u64
+                        }
+                        if any_live {
+                            new_bleeds = move carried
+                        }
+                    }
+                } else {
+                    // Same logical row edited in place: diff per-cell against previous snapshot.
+                    let any_live: bool = false
+                    let candidate: Vec<Option<u64>> = Vec.with_capacity(size.cols)
+                    let old_has_bleeds: bool = c.row_bleeds[old_r].len() == size.cols
+                    let old_has_cells: bool = c.prev_cells[old_r].len() == size.cols
+                    let col: u64 = 0u64
+                    while col < size.cols {
+                        let cell: vt.Cell = new_cells[col]
+                        let changed: bool = !old_has_cells || cell != c.prev_cells[old_r][col]
+                        let entry: Option<u64> = if changed {
+                            if is_bleedable_cell(term, row, col, cell) {
+                                any_live = true
+                                .Some(now_ns)
+                            } else {
+                                .None
+                            }
+                        } else if old_has_bleeds {
+                            match c.row_bleeds[old_r][col] {
+                                .Some(st) if elapsed_ns_since(now_ns, st) < BLEED_DURATION_NS => {
+                                    any_live = true
+                                    .Some(st)
+                                },
+                                _ => .None,
+                            }
+                        } else {
+                            .None
+                        }
+                        candidate.push(entry)
+                        col += 1u64
+                    }
+                    if any_live {
+                        new_bleeds = move candidate
+                    }
+                }
+            },
+            .None => {
+                // Brand-new logical row: every non-blank cell arrived fresh.
+                let any_live: bool = false
+                let candidate: Vec<Option<u64>> = Vec.with_capacity(size.cols)
+                let col: u64 = 0u64
+                while col < size.cols {
+                    let cell: vt.Cell = new_cells[col]
+                    let entry: Option<u64> = if is_bleedable_cell(term, row, col, cell) {
+                        any_live = true
+                        .Some(now_ns)
+                    } else {
+                        .None
+                    }
+                    candidate.push(entry)
+                    col += 1u64
+                }
+                if any_live {
+                    new_bleeds = move candidate
+                }
+            },
+        }
+
+        updates.push(DirtyRowBleedUpdate {
+            row,
+            key: new_key,
+            cells: move new_cells,
+            bleeds: move new_bleeds,
+        })
+    }
+
+    for upd in move updates {
+        let r: u64 = upd.row
+        c.row_keys[r] = upd.key
+        c.prev_cells[r] = move upd.cells
+        c.row_bleeds[r] = move upd.bleeds
+    }
+
+    let count: u64 = 0u64
+    let r: u64 = 0u64
+    while r < c.row_bleeds.len() {
+        if c.row_bleeds[r].len() > 0u64 {
+            count += 1u64
+        }
+        r += 1u64
+    }
+    c.active_bleed_rows = count
+}
+
+priv fn paint_underline<S>(
+    mut v: ui.View<S>,
+    kind: vt.Underline,
+    x: f32,
+    row_y: f32,
+    w: f32,
+    cell_h: f32,
+    color: ui.Color,
+) {
+    let base_y: f32 = row_y + cell_h - 2.0f32
+    match kind {
+        .None => {},
+        .Single => {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x, y: base_y, w, h: 1.5f32 },
+                fill: color,
+            })
+        },
+        .Double => {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x, y: base_y - 2.0f32, w, h: 1.0f32 },
+                fill: color,
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x, y: base_y, w, h: 1.0f32 },
+                fill: color,
+            })
+        },
+        .Dotted => {
+            let cur: f32 = 0.0f32
+            while cur < w {
+                let seg: f32 = if cur + 2.0f32 <= w { 2.0f32 } else { w - cur }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: x + cur, y: base_y, w: seg, h: 1.5f32 },
+                    fill: color,
+                })
+                cur += 4.0f32
+            }
+        },
+        .Dashed => {
+            let cur: f32 = 0.0f32
+            while cur < w {
+                let seg: f32 = if cur + 4.0f32 <= w { 4.0f32 } else { w - cur }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: x + cur, y: base_y, w: seg, h: 1.5f32 },
+                    fill: color,
+                })
+                cur += 7.0f32
+            }
+        },
+        .Curly => {
+            let cur: f32 = 0.0f32
+            let flip: bool = false
+            while cur < w {
+                let seg: f32 = if cur + 3.0f32 <= w { 3.0f32 } else { w - cur }
+                let dy: f32 = if flip { -1.0f32 } else { 0.5f32 }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: x + cur, y: base_y + dy, w: seg, h: 1.5f32 },
+                    fill: color,
+                })
+                flip = !flip
+                cur += 3.0f32
+            }
+        },
+    }
+}
+
+priv fn decode_cell_text(
+    term: vt.Terminal,
+    row: u64,
+    col: u64,
+    cell: vt.Cell,
+    width: vt.CellWidth,
+) -> (str, bool) {
+    if width is .WideHead {
+        return (" ", true)
+    }
+    match cell.content() {
+        .Empty => (" ", true),
+        .BgPalette(_) => (" ", true),
+        .BgRgb { .. } => (" ", true),
+        .Scalar(cp) => {
+            if cp == 0u32 || cp == 32u32 {
+                (" ", true)
+            } else {
+                (scalar_to_str(cp), false)
+            }
+        },
+        .Grapheme(_) => {
+            let g: str = term.grapheme_at(row, col)
+            if g.is_empty() || g == " " {
+                (" ", true)
+            } else {
+                (move g, false)
+            }
+        },
+    }
+}
+
+priv fn flush_run(
+    mut out: Vec<StyledRun>,
+    row: u64,
+    start_col: u64,
+    end_col: u64,
+    style: ResolvedStyle,
+    move buf: std.text.Builder,
+    has_text: bool,
+    last_nonblank_end: u64,
+    last_nonblank_bytes: u64,
+) {
+    let raw_text: str = buf.finish()
+
+    if style.is_noop_blank() {
+        if !has_text || last_nonblank_end <= start_col {
+            return
+        }
+        let trimmed: str = if last_nonblank_bytes < raw_text.len() {
+            raw_text[0u64..last_nonblank_bytes].clone()
+        } else {
+            move raw_text
+        }
+        out.push(StyledRun {
+            row,
+            start_col,
+            end_col: last_nonblank_end,
+            text: move trimmed,
+            style,
+            has_text: true,
+        })
+    } else {
+        out.push(StyledRun {
+            row,
+            start_col,
+            end_col,
+            text: move raw_text,
+            style,
+            has_text,
+        })
+    }
+}
+
+priv fn scalar_to_str(cp: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = b.push_scalar(cp)
+    b.into_str_lossy()
+}
+
+priv fn clamp_font_size(size: f32) -> f32 {
+    if !std.f32.is_finite(size) {
+        ichor.marrow.DEFAULT_FONT_SIZE
+    } else if size < ichor.marrow.MIN_FONT_SIZE {
+        ichor.marrow.MIN_FONT_SIZE
+    } else if size > ichor.marrow.MAX_FONT_SIZE {
+        ichor.marrow.MAX_FONT_SIZE
+    } else {
+        size
+    }
+}
+
+priv fn mix_u64(acc: u64, v: u64) -> u64 {
+    (acc ^ v).wrapping_mul(0x100000001B3u64)
+}
+
+priv fn bool_u64(b: bool) -> u64 {
+    if b { 1u64 } else { 0u64 }
+}
+
+priv fn f32_bits_u64(v: f32) -> u64 {
+    std.f32.to_bits(v).to_u64()
+}
+
+priv fn hash_rgb(acc: u64, c: vt.Rgb) -> u64 {
+    let packed: u64 = (c.r.to_u64() << 16u64) | (c.g.to_u64() << 8u64) | c.b.to_u64()
+    mix_u64(acc, packed)
+}
+
+priv fn hash_ui_color(c: ui.Color) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    h = mix_u64(h, f32_bits_u64(c.r))
+    h = mix_u64(h, f32_bits_u64(c.g))
+    h = mix_u64(h, f32_bits_u64(c.b))
+    mix_u64(h, f32_bits_u64(c.a))
+}
+
+priv fn hash_palette(p: vt.Palette) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    h = hash_rgb(h, p.get(.Foreground))
+    h = hash_rgb(h, p.get(.Background))
+    h = hash_rgb(h, p.get(.Cursor))
+    let i: u8 = 0u8
+    while i < 16u8 {
+        h = hash_rgb(h, p.get(.Palette(i)))
+        i += 1u8
+    }
+    let j: u64 = 16u64
+    while j < p.overrides.len() {
+        if p.overrides[j] is .Some(rgb) {
+            h = mix_u64(h, j)
+            h = hash_rgb(h, rgb)
+        }
+        j += 1u64
+    }
+    h
+}
+
+priv fn cursor_shape_tag(s: vt.CursorShape) -> u64 {
+    match s {
+        .Block => 1u64,
+        .Underline => 2u64,
+        .Bar => 3u64,
+    }
+}
+
+priv fn selection_kind_tag(k: vt.SelectionKind) -> u64 {
+    match k {
+        .Char => 1u64,
+        .Word => 2u64,
+        .Line => 3u64,
+        .Block => 4u64,
+    }
+}
+
+priv fn motion_tag(m: ichor.marrow.Motion) -> u64 {
+    match m {
+        .Full => 1u64,
+        .Calm => 2u64,
+        .Still => 3u64,
+    }
+}
+
+// ============================================================================
+// Tests (windowless: pure functions over hand-fed vt.Terminal)
+// ============================================================================
+
+test "grid size derivation subtracts padding and chrome and clamps to valid bounds" {
+    let fm: ui.FontMetrics = ui.FontMetrics {
+        ascent: 14.0f32,
+        descent: 4.0f32,
+        leading: 2.0f32,
+        cap_height: 10.0f32,
+    }
+    let m: CellMetrics = cell_metrics_from_font(14.0f32, 80.0f32, 10u64, fm)
+    assert m.cell_width == 8.0f32
+    assert m.cell_height == 20.0f32
+    assert m.baseline == 14.0f32
+    assert m.is_valid()
+
+    // Window 816x496 with 8pt padding on all sides -> inner 800x480 -> 100 cols x 24 rows.
+    let g1: vt.GridSize = derive_grid_size(816.0f32, 496.0f32, 8.0f32, m)
+    assert g1 == vt.GridSize { rows: 24u64, cols: 100u64 }
+
+    // Subtracting a 30pt vein bar leaves 450pt height -> floor(450/20) = 22 rows.
+    let g2: vt.GridSize = derive_grid_size_with_chrome(816.0f32, 496.0f32, 8.0f32, 30.0f32, m)
+    assert g2 == vt.GridSize { rows: 22u64, cols: 100u64 }
+
+    // Fractional pixels floor cleanly rather than overflowing the viewport.
+    let g3: vt.GridSize = derive_grid_size(815.9f32, 495.9f32, 8.0f32, m)
+    assert g3 == vt.GridSize { rows: 23u64, cols: 99u64 }
+
+    // Tiny, zero, negative, or NaN dimensions clamp safely to MIN_DIM (1x1).
+    assert derive_grid_size(10.0f32, 10.0f32, 8.0f32, m) == vt.GridSize { rows: 1u64, cols: 1u64 }
+    assert derive_grid_size(0.0f32, 0.0f32, 0.0f32, m) == vt.GridSize { rows: 1u64, cols: 1u64 }
+    assert derive_grid_size(std.f32.NAN, 500.0f32, 8.0f32, m) == vt.GridSize { rows: 1u64, cols: 1u64 }
+
+    // Huge dimensions clamp safely to vt.MAX_ROWS / vt.MAX_COLS.
+    assert derive_grid_size(1000000.0f32, 1000000.0f32, 0.0f32, m)
+        == vt.GridSize { rows: vt.MAX_ROWS, cols: vt.MAX_COLS }
+
+    // Fallback metrics when sample width or font metrics are invalid.
+    let bad_fm: ui.FontMetrics = ui.FontMetrics {
+        ascent: 0.0f32,
+        descent: 0.0f32,
+        leading: 0.0f32,
+        cap_height: 0.0f32,
+    }
+    let fb: CellMetrics = cell_metrics_from_font(14.0f32, 0.0f32, 10u64, bad_fm)
+    assert fb == fallback_cell_metrics(14.0f32)
+    assert fb.is_valid()
+}
+
+test "map_style resolves bold, dim, italic, underline color, strikethrough, inverse, and invisible" {
+    let s: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = s.to_palette()
+    let def_fg: ui.Color = rgb_to_ui(s.fg)
+    let def_bg: ui.Color = rgb_to_ui(s.bg)
+
+    // Default style.
+    let s0: ResolvedStyle = map_style(vt.Style.default(), pal, false)
+    assert s0.fg == def_fg
+    assert s0.bg == def_bg
+    assert s0.bg_is_default == true
+    assert !s0.bold && !s0.dim && !s0.italic && !s0.strikethrough && !s0.inverse && !s0.invisible
+    assert s0.underline == .None
+    assert s0.is_noop_blank()
+
+    // Bold brightens ANSI 1 (red) -> ANSI 9 (bright red).
+    let bold_red: vt.Style = vt.Style {
+        fg: vt.PackedColor.indexed(1u8),
+        attrs: vt.ATTR_BOLD,
+        ..vt.Style.default()
+    }
+    let rb: ResolvedStyle = map_style(bold_red, pal, false)
+    assert rb.bold == true
+    assert rb.fg == rgb_to_ui(s.ansi[9])
+    assert rb.bg == def_bg
+
+    // Dim attenuates foreground alpha without losing hue.
+    let dim_style: vt.Style = vt.Style {
+        fg: vt.PackedColor.rgb(100u8, 150u8, 200u8),
+        attrs: vt.ATTR_DIM,
+        ..vt.Style.default()
+    }
+    let rd: ResolvedStyle = map_style(dim_style, pal, false)
+    assert rd.dim == true
+    assert rd.fg == ui.Color.scale_alpha(ui.Color.srgb(100u8, 150u8, 200u8, 1.0f32), DIM_ALPHA_FACTOR)
+    assert rd.fg.a == DIM_ALPHA_FACTOR
+
+    // Italic + strikethrough + curly underline with explicit RGB underline color.
+    let fancy: vt.Style = vt.Style {
+        fg: vt.PackedColor.indexed(2u8),
+        underline_color: vt.PackedColor.rgb(255u8, 0u8, 128u8),
+        attrs: vt.ATTR_ITALIC | vt.ATTR_STRIKE,
+        underline: .Curly,
+        ..vt.Style.default()
+    }
+    let rf: ResolvedStyle = map_style(fancy, pal, false)
+    assert rf.italic == true
+    assert rf.strikethrough == true
+    assert rf.underline == .Curly
+    assert rf.underline_color == ui.Color.srgb(255u8, 0u8, 128u8, 1.0f32)
+    assert !rf.is_noop_blank()
+
+    // Default underline color follows resolved foreground (including after inverse).
+    let inv_ul: vt.Style = vt.Style {
+        fg: vt.PackedColor.indexed(3u8),
+        bg: vt.PackedColor.indexed(4u8),
+        attrs: vt.ATTR_REVERSE,
+        underline: .Single,
+        ..vt.Style.default()
+    }
+    let ri: ResolvedStyle = map_style(inv_ul, pal, false)
+    assert ri.inverse == true
+    assert ri.fg == rgb_to_ui(s.ansi[4])
+    assert ri.bg == rgb_to_ui(s.ansi[3])
+    assert ri.bg_is_default == false
+    assert ri.underline == .Single
+    assert ri.underline_color == ri.fg
+
+    // Inverse on default style swaps fg and bg and forces bg painting (not default).
+    let inv_def: vt.Style = vt.Style {
+        attrs: vt.ATTR_REVERSE,
+        ..vt.Style.default()
+    }
+    let rid: ResolvedStyle = map_style(inv_def, pal, false)
+    assert rid.fg == def_bg
+    assert rid.bg == def_fg
+    assert rid.bg_is_default == false
+
+    // Screen reverse_video XORs with ATTR_REVERSE.
+    let r_global: ResolvedStyle = map_style(vt.Style.default(), pal, true)
+    assert r_global.inverse == true
+    assert r_global.fg == def_bg
+    assert r_global.bg == def_fg
+    let r_double: ResolvedStyle = map_style(inv_def, pal, true)
+    assert r_double.inverse == false
+    assert r_double.fg == def_fg
+    assert r_double.bg == def_bg
+
+    // Invisible hides foreground and underline while preserving explicit background.
+    let hidden: vt.Style = vt.Style {
+        fg: vt.PackedColor.indexed(1u8),
+        bg: vt.PackedColor.indexed(2u8),
+        attrs: vt.ATTR_HIDDEN,
+        underline: .Double,
+        ..vt.Style.default()
+    }
+    let rh: ResolvedStyle = map_style(hidden, pal, false)
+    assert rh.invisible == true
+    assert rh.fg == ui.Color.clear()
+    assert rh.underline_color == ui.Color.clear()
+    assert rh.bg == rgb_to_ui(s.ansi[2])
+    assert rh.bg_is_default == false
+}
+
+test "coalesce_row merges same-style cells, splits on style boundaries, trims default blanks, and preserves bg blanks" {
+    let s: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = s.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(6u64, 40u64)
+    term.set_palette(s.to_palette())
+
+    // Row 0: plain text with internal space and trailing blank cells -> single coalesced run.
+    term.feed_str("hello world")
+    // Row 1: leading spaces then styled runs red + green + bold.
+    term.feed_str("\r\n   \x1b[31mred\x1b[32mgreen\x1b[1mBOLD\x1b[0m")
+    // Row 2: colored background spaces MUST NOT be trimmed.
+    term.feed_str("\r\n\x1b[44m   \x1b[0m")
+    // Row 3: completely blank default-style row -> 0 runs.
+    term.feed_str("\r\n")
+    // Row 4: wide CJK characters occupy 2 columns each.
+    term.feed_str("\r\n日本a")
+
+    let r0: Vec<StyledRun> = coalesce_row(term, 0u64, pal, false)
+    assert r0.len() == 1u64
+    assert r0[0].start_col == 0u64
+    assert r0[0].end_col == 11u64
+    assert r0[0].text == "hello world"
+    assert r0[0].has_text == true
+
+    let r1: Vec<StyledRun> = coalesce_row(term, 1u64, pal, false)
+    assert r1.len() == 3u64
+    assert r1[0].start_col == 3u64
+    assert r1[0].end_col == 6u64
+    assert r1[0].text == "red"
+    assert r1[0].style.fg == rgb_to_ui(s.ansi[1])
+
+    assert r1[1].start_col == 6u64
+    assert r1[1].end_col == 11u64
+    assert r1[1].text == "green"
+    assert r1[1].style.fg == rgb_to_ui(s.ansi[2])
+
+    assert r1[2].start_col == 11u64
+    assert r1[2].end_col == 15u64
+    assert r1[2].text == "BOLD"
+    assert r1[2].style.bold == true
+    assert r1[2].style.fg == rgb_to_ui(s.ansi[10]) // bold green -> bright green
+
+    let r2: Vec<StyledRun> = coalesce_row(term, 2u64, pal, false)
+    assert r2.len() == 1u64
+    assert r2[0].start_col == 0u64
+    assert r2[0].end_col == 3u64
+    assert r2[0].style.bg == rgb_to_ui(s.ansi[4])
+    assert r2[0].style.bg_is_default == false
+    assert r2[0].has_text == false
+
+    let r3: Vec<StyledRun> = coalesce_row(term, 3u64, pal, false)
+    assert r3.len() == 0u64
+
+    let r4: Vec<StyledRun> = coalesce_row(term, 4u64, pal, false)
+    assert r4.len() == 1u64
+    assert r4[0].start_col == 0u64
+    assert r4[0].end_col == 5u64 // 2 + 2 + 1
+    assert r4[0].text == "日本a"
+}
+
+test "PerfusionCache uses generation and dirty_words to skip unchanged frames and only rebuild dirty rows" {
+    let s: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = s.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(10u64, 40u64)
+    term.feed_str("row0\r\nrow1\r\nrow2")
+
+    let cache: PerfusionCache = PerfusionCache.new()
+
+    // First sync builds all 10 rows and clears dirty bits.
+    assert cache.sync_and_clear(mut term, pal) == true
+    assert cache.last_rebuilt_rows == 10u64
+    let rev1: u64 = cache.frame_rev
+    assert cache.row_runs[0].runs[0].text == "row0"
+    assert cache.row_runs[2].runs[0].text == "row2"
+
+    // Unchanged frame: generation matches -> zero rows rebuilt, frame_rev unchanged.
+    assert cache.sync_and_clear(mut term, pal) == false
+    assert cache.last_rebuilt_rows == 0u64
+    assert cache.frame_rev == rev1
+
+    // Modify only row 5 via CUP (CSI 6 ; 1 H) -> only 1 row rebuilt via dirty_words!
+    term.feed_str("\x1b[6;1Honly-row-5")
+    assert cache.sync_and_clear(mut term, pal) == true
+    assert cache.last_rebuilt_rows == 1u64
+    assert cache.frame_rev == rev1 + 1u64
+    assert cache.row_runs[5].runs.len() == 1u64
+    assert cache.row_runs[5].runs[0].text == "only-row-5"
+    assert cache.row_runs[0].runs[0].text == "row0"
+
+    // Quiet frame again -> zero work.
+    assert cache.sync_and_clear(mut term, pal) == false
+    assert cache.last_rebuilt_rows == 0u64
+
+    // Palette change invalidates cache and rebuilds all rows.
+    let light_pal: vt.Palette = ichor.serum.plasma().to_palette()
+    assert cache.sync_and_clear(mut term, light_pal) == true
+    assert cache.last_rebuilt_rows == 10u64
+}
+
+test "cursor geometry respects shape, focus, blink, visibility, and clot" {
+    let m: CellMetrics = CellMetrics {
+        cell_width: 10.0f32,
+        cell_height: 20.0f32,
+        baseline: 15.0f32,
+        font_size: 14.0f32,
+    }
+    let term: vt.Terminal = vt.Terminal.new(5u64, 20u64)
+    term.feed_str("abc") // cursor at row 0, col 3
+
+    // Focused Block cursor -> filled rect at (38, 8, 10, 20).
+    let g_block: Option<CursorGeometry> = compute_cursor_geometry(term, .FocusedVisible, 8.0f32, 8.0f32, m)
+    assert g_block.is_some()
+    if g_block is .Some(cg) {
+        assert cg.shape == .Block
+        assert cg.filled == true
+        assert cg.border_w == 0.0f32
+        assert cg.rect.x == 38.0f32
+        assert cg.rect.y == 8.0f32
+        assert cg.rect.w == 10.0f32
+        assert cg.rect.h == 20.0f32
+    }
+
+    // Unfocused Block cursor -> hollow outline rect.
+    let g_unfocused: Option<CursorGeometry> = compute_cursor_geometry(term, .Unfocused, 8.0f32, 8.0f32, m)
+    assert g_unfocused.is_some()
+    if g_unfocused is .Some(cg) {
+        assert cg.shape == .Block
+        assert cg.filled == false
+        assert cg.border_w == CURSOR_OUTLINE_WIDTH
+    }
+
+    // Bar cursor (DECSCUSR 6 = steady bar).
+    term.feed_str("\x1b[6 q")
+    let g_bar: Option<CursorGeometry> = compute_cursor_geometry(term, .FocusedVisible, 0.0f32, 0.0f32, m)
+    assert g_bar.is_some()
+    if g_bar is .Some(cg) {
+        assert cg.shape == .Bar
+        assert cg.rect.x == 30.0f32
+        assert cg.rect.w == CURSOR_BAR_WIDTH
+        assert cg.rect.h == 20.0f32
+    }
+
+    // Underline blinking cursor (DECSCUSR 3): hidden on blink_off when focused, visible on blink_on.
+    term.feed_str("\x1b[3 q")
+    assert compute_cursor_geometry(term, .FocusedBlinkHidden, 0.0f32, 0.0f32, m).is_none()
+    let g_ul: Option<CursorGeometry> = compute_cursor_geometry(term, .FocusedVisible, 0.0f32, 0.0f32, m)
+    assert g_ul.is_some()
+    if g_ul is .Some(cg) {
+        assert cg.shape == .Underline
+        assert cg.rect.y == 20.0f32 - CURSOR_UNDERLINE_HEIGHT
+        assert cg.rect.h == CURSOR_UNDERLINE_HEIGHT
+    }
+
+    // DECTCEM hide cursor (CSI ? 25 l) -> None.
+    term.feed_str("\x1b[?25l")
+    assert compute_cursor_geometry(term, .FocusedVisible, 0.0f32, 0.0f32, m).is_none()
+}
+
+test "selection rects cover char, line, and block selections across viewport" {
+    let m: CellMetrics = CellMetrics {
+        cell_width: 10.0f32,
+        cell_height: 20.0f32,
+        baseline: 15.0f32,
+        font_size: 14.0f32,
+    }
+    let term: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    term.feed_str("0123456789\r\nabcdefghij\r\nABCDEFGHIJ")
+
+    // Multi-row Char selection: row 0 col 2 .. row 2 col 4.
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 0u64, col: 2u64 },
+        focus: vt.AbsPoint { abs_row: 2u64, col: 4u64 },
+        kind: .Char,
+    })
+    let rects: Vec<ui.Rect> = selection_rects(term, 5.0f32, 10.0f32, m)
+    assert rects.len() == 3u64
+    // Row 0: cols 2..10 -> x=25, w=80
+    assert rects[0].x == 25.0f32 && rects[0].y == 10.0f32 && rects[0].w == 80.0f32 && rects[0].h == 20.0f32
+    // Row 1: cols 0..10 -> x=5, w=100
+    assert rects[1].x == 5.0f32 && rects[1].y == 30.0f32 && rects[1].w == 100.0f32
+    // Row 2: cols 0..5 -> x=5, w=50
+    assert rects[2].x == 5.0f32 && rects[2].y == 50.0f32 && rects[2].w == 50.0f32
+
+    // Block selection: cols 3..=6 on rows 0..=1.
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 1u64, col: 6u64 },
+        focus: vt.AbsPoint { abs_row: 0u64, col: 3u64 },
+        kind: .Block,
+    })
+    let brects: Vec<ui.Rect> = selection_rects(term, 0.0f32, 0.0f32, m)
+    assert brects.len() == 2u64
+    assert brects[0].x == 30.0f32 && brects[0].w == 40.0f32
+    assert brects[1].x == 30.0f32 && brects[1].w == 40.0f32
+
+    // Line selection covers full width.
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 1u64, col: 2u64 },
+        focus: vt.AbsPoint { abs_row: 1u64, col: 2u64 },
+        kind: .Line,
+    })
+    let lrects: Vec<ui.Rect> = selection_rects(term, 0.0f32, 0.0f32, m)
+    assert lrects.len() == 1u64
+    assert lrects[0].x == 0.0f32 && lrects[0].w == 100.0f32 && lrects[0].y == 20.0f32
+}
+
+priv fn approx_f32(actual: f32, expected: f32, tol: f32) -> bool {
+    std.f32.abs(actual - expected) <= tol
+}
+
+test "systole_alpha follows exact DESIGN.md 833ms cardiac breakpoints including dicrotic notch" {
+    let eps: f32 = 1e-4f32
+
+    // t = 0 ms: baseline diastolic floor 0.35
+    assert approx_f32(systole_alpha(0u64), 0.35f32, eps)
+    // Mid-upstroke (45 ms): halfway between 0.35 and 1.0 = 0.675
+    assert approx_f32(systole_alpha(45_000_000u64), 0.675f32, eps)
+    // t = 90 ms: systolic upstroke peak 1.0
+    assert approx_f32(systole_alpha(90_000_000u64), 1.0f32, eps)
+    // Mid-fall (175 ms): halfway between 1.0 and 0.55 = 0.775
+    assert approx_f32(systole_alpha(175_000_000u64), 0.775f32, eps)
+    // t = 260 ms: pre-notch trough 0.55
+    assert approx_f32(systole_alpha(260_000_000u64), 0.55f32, eps)
+    // Mid-notch rise (290 ms): halfway between 0.55 and 0.68 = 0.615
+    assert approx_f32(systole_alpha(290_000_000u64), 0.615f32, eps)
+    // t = 320 ms: dicrotic notch secondary peak 0.68
+    assert approx_f32(systole_alpha(320_000_000u64), 0.68f32, eps)
+    // Mid-decay (470 ms): halfway between 0.68 and 0.35 = 0.515
+    assert approx_f32(systole_alpha(470_000_000u64), 0.515f32, eps)
+    // t = 620 ms: decay reaches diastolic hold 0.35
+    assert approx_f32(systole_alpha(620_000_000u64), 0.35f32, eps)
+    // Hold through end of cycle (750 ms and 832 ms)
+    assert approx_f32(systole_alpha(750_000_000u64), 0.35f32, eps)
+    assert approx_f32(systole_alpha(832_000_000u64), 0.35f32, eps)
+    // Wrap at 833 ms and 833+90 ms (second beat)
+    assert approx_f32(systole_alpha(833_000_000u64), 0.35f32, eps)
+    assert approx_f32(systole_alpha(923_000_000u64), 1.0f32, eps)
+    assert approx_f32(systole_alpha(1_153_000_000u64), 0.68f32, eps)
+
+    // Motion.Still always holds cursor steady at 1.0 regardless of phase.
+    assert cursor_alpha_for_motion(.Still, 0u64, .FocusedBeating) == 1.0f32
+    assert cursor_alpha_for_motion(.Still, 320_000_000u64, .FocusedBeating) == 1.0f32
+    assert cursor_alpha_for_motion(.Full, 0u64, .FocusedSteady) == 1.0f32
+    assert cursor_alpha_for_motion(.Full, 90_000_000u64, .Unfocused) == 0.55f32
+    // Calm and Full both run systole when focused + beating.
+    assert approx_f32(cursor_alpha_for_motion(.Calm, 320_000_000u64, .FocusedBeating), 0.68f32, eps)
+    assert approx_f32(cursor_alpha_for_motion(.Full, 90_000_000u64, .FocusedBeating), 1.0f32, eps)
+}
+
+test "bleed, flush, and clamp motion curves hit exact DESIGN.md breakpoints" {
+    let eps: f32 = 1e-4f32
+    let s: ichor.serum.Serum = ichor.serum.arterial()
+    let fresh_ui: ui.Color = rgb_to_ui(ichor.serum.FRESH_RGB)
+    let fg_ui: ui.Color = rgb_to_ui(s.fg)
+    let bg_ui: ui.Color = rgb_to_ui(s.bg)
+    let venous_ui: ui.Color = rgb_to_ui(s.venous)
+
+    // Bleed: 180 ms ease-out cubic (progress 0 -> 1, fresh weight 1 -> 0).
+    assert approx_f32(bleed_progress(0u64), 0.0f32, eps)
+    assert approx_f32(bleed_fresh_weight(0u64), 1.0f32, eps)
+    assert bleed_color(fg_ui, fresh_ui, 0u64) == fresh_ui
+    // Midpoint (90 ms): 1 - 0.5^3 = 0.875 progress, 0.125 fresh remaining.
+    assert approx_f32(bleed_progress(90_000_000u64), 0.875f32, eps)
+    assert approx_f32(bleed_fresh_weight(90_000_000u64), 0.125f32, eps)
+    // End of bleed (180 ms) and past end (500 ms): settled to true colour.
+    assert approx_f32(bleed_progress(180_000_000u64), 1.0f32, eps)
+    assert approx_f32(bleed_fresh_weight(180_000_000u64), 0.0f32, eps)
+    assert bleed_color(fg_ui, fresh_ui, 180_000_000u64) == fg_ui
+    assert bleed_color(fg_ui, fresh_ui, 500_000_000u64) == fg_ui
+
+    // Flush: 420 ms ease-in-out out to venous (210 ms) and back to ground (420 ms).
+    assert approx_f32(flush_amount(0u64), 0.0f32, eps)
+    assert flush_ground_color(bg_ui, venous_ui, 0u64) == bg_ui
+    // Quarter (105 ms): halfway up -> 0.5
+    assert approx_f32(flush_amount(105_000_000u64), 0.5f32, eps)
+    // Peak (210 ms): full venous -> 1.0
+    assert approx_f32(flush_amount(210_000_000u64), 1.0f32, eps)
+    assert flush_ground_color(bg_ui, venous_ui, 210_000_000u64) == venous_ui
+    // Three-quarter (315 ms): halfway back -> 0.5
+    assert approx_f32(flush_amount(315_000_000u64), 0.5f32, eps)
+    // End (420 ms) and beyond: back to ground -> 0.0
+    assert approx_f32(flush_amount(420_000_000u64), 0.0f32, eps)
+    assert flush_ground_color(bg_ui, venous_ui, 420_000_000u64) == bg_ui
+    assert approx_f32(flush_amount(900_000_000u64), 0.0f32, eps)
+
+    // Clamp: 160 ms ease-out cubic underline slide.
+    assert approx_f32(clamp_progress(0u64), 0.0f32, eps)
+    assert approx_f32(clamp_lerp(10.0f32, 110.0f32, 0u64), 10.0f32, eps)
+    // Midpoint (80 ms): ease-out cubic = 0.875 -> 10 + 87.5 = 97.5
+    assert approx_f32(clamp_progress(80_000_000u64), 0.875f32, eps)
+    assert approx_f32(clamp_lerp(10.0f32, 110.0f32, 80_000_000u64), 97.5f32, eps)
+    // End (160 ms) and beyond: exact target.
+    assert approx_f32(clamp_progress(160_000_000u64), 1.0f32, eps)
+    assert approx_f32(clamp_lerp(10.0f32, 110.0f32, 160_000_000u64), 110.0f32, eps)
+    assert approx_f32(clamp_lerp(10.0f32, 110.0f32, 300_000_000u64), 110.0f32, eps)
+}
+
+test "PerfusionCache tracks per-cell bleed across writes and scrolls without breaking idle fast path" {
+    let s: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = s.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    term.feed_str("hello")
+
+    let cache: PerfusionCache = PerfusionCache.new()
+    // Initial full snapshot establishes baseline without false bleed.
+    assert cache.sync_and_clear(mut term, pal, 100_000_000u64, true) == true
+    assert !cache.has_active_bleed()
+
+    // Idle frame: generation matches -> zero work, zero bleed.
+    assert cache.sync_and_clear(mut term, pal, 150_000_000u64, true) == false
+    assert cache.last_rebuilt_rows == 0u64
+    assert !cache.has_active_bleed()
+
+    // Append "!" at col 5 on row 0: ONLY cell (0, 5) bleeds, cols 0..4 stay calm!
+    term.feed_str("!")
+    assert cache.sync_and_clear(mut term, pal, 200_000_000u64, true) == true
+    assert cache.last_rebuilt_rows == 1u64
+    assert cache.has_active_bleed()
+    assert cache.bleed_started_at(0u64, 0u64).is_none()
+    assert cache.bleed_started_at(0u64, 4u64).is_none()
+    assert cache.bleed_started_at(0u64, 5u64) == .Some(200_000_000u64)
+    assert cache.bleed_started_at(0u64, 6u64).is_none()
+
+    // Scroll by pushing 4 new lines so row 0 scrolls off and a fresh bottom row arrives:
+    // Previously written unchanged rows do not falsely bleed; only the newly written cells bleed.
+    term.feed_str("\r\nrow1\r\nrow2\r\nrow3\r\nfresh")
+    assert cache.sync_and_clear(mut term, pal, 250_000_000u64, true) == true
+    assert cache.bleed_started_at(3u64, 0u64) == .Some(250_000_000u64)
+    assert cache.bleed_started_at(3u64, 4u64) == .Some(250_000_000u64)
+    assert cache.bleed_started_at(3u64, 5u64).is_none()
+
+    // Prune mid-bleed (t = 350 ms -> 100 ms elapsed < 180 ms): still active.
+    assert cache.prune_bleed(350_000_000u64) == true
+    assert cache.has_active_bleed()
+
+    // Prune after 180 ms (t = 450 ms -> 200 ms elapsed): expires cleanly, then next prune is O(1) no-op.
+    assert cache.prune_bleed(450_000_000u64) == true
+    assert !cache.has_active_bleed()
+    assert cache.prune_bleed(500_000_000u64) == false
+
+    // When bleed is disabled (calm/still), new writes never activate bleed.
+    term.feed_str("X")
+    assert cache.sync_and_clear(mut term, pal, 600_000_000u64, false) == true
+    assert !cache.has_active_bleed()
+}
