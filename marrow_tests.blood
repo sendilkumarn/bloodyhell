@@ -1,0 +1,195 @@
+namespace ichor.marrow
+
+priv fn assert_valid_marrow(m: Marrow) {
+    assert !m.font_family.is_empty()
+    assert std.f32.is_finite(m.font_size)
+    assert m.font_size >= MIN_FONT_SIZE && m.font_size <= MAX_FONT_SIZE
+    assert !m.serum.is_empty()
+    assert m.clot_lines <= vt.MAX_SCROLLBACK_LINES
+    assert std.f32.is_finite(m.window_padding)
+    assert m.window_padding >= 0.0f32 && m.window_padding <= MAX_WINDOW_PADDING
+    assert !m.shell.is_empty()
+}
+
+priv fn assert_parse_invariants(input: str, move base: Marrow) {
+    let line_count: u64 = std.text.lines(input).len()
+    match try parse_over(move base, input) {
+        .Ok(res) => {
+            assert_valid_marrow(res.marrow)
+            for w in res.warnings {
+                assert w.line >= 1u64
+                assert w.line <= line_count
+                assert !w.key.is_empty()
+                assert !w.message.is_empty()
+            }
+        },
+        .Err(err) => {
+            assert err.line >= 1u64
+            assert err.line <= line_count
+            assert !err.detail.is_empty()
+        },
+    }
+}
+
+priv fn build_hostile_config(mut t: std.Tape) -> str {
+    let keys: [str; 16] = [
+        "font_family",
+        "font_size",
+        "serum",
+        "theme",
+        "clot_lines",
+        "clot",
+        "scrollback_lines",
+        "cursor_shape",
+        "cursor_blink",
+        "window_padding",
+        "shell",
+        "shell_args",
+        "option_as_alt",
+        "confirm_on_close",
+        "motion",
+        "unknown-custom-key",
+    ]
+    let vals: [str; 22] = [
+        "",
+        "   ",
+        "\"\"",
+        "''",
+        "\"unterminated",
+        "'unterminated",
+        "\"dangling\\\"",
+        "\"escaped \\\"quote\\\" \\n \\t \\\\\"",
+        "0",
+        "-1",
+        "4",
+        "256",
+        "256.5",
+        "nan",
+        "inf",
+        "-inf",
+        "1e999",
+        "18446744073709551616",
+        "9999999999",
+        "true",
+        "still",
+        "-l -c \"echo # not comment\" 'a b'",
+    ]
+    let out: std.text.Builder = std.text.Builder.new()
+    let n_lines: u64 = t.uint_span(0u64, 10u64)
+    let i: u64 = 0u64
+    while i < n_lines {
+        let form: u64 = t.pick(6u64)
+        if form == 0u64 {
+            // Known or unknown key = interesting edge value + optional inline comment.
+            let k: str = keys[t.pick(16u64)]
+            let v: str = vals[t.pick(22u64)]
+            out.push_str(k)
+            out.push_str(" = ")
+            out.push_str(v)
+            if t.bool() {
+                out.push_str(" # trailing comment")
+            }
+        } else if form == 1u64 {
+            // Arbitrary UTF-8 key and value separated by '='.
+            out.push_str(t.utf8(16u64))
+            out.push_str("=")
+            out.push_str(t.utf8(32u64))
+        } else if form == 2u64 {
+            // Raw arbitrary UTF-8 line (missing '=', comments, NULs, quotes, escapes).
+            out.push_str(t.utf8(40u64))
+        } else if form == 3u64 {
+            // Comment or whitespace line.
+            if t.bool() {
+                out.push_str("  # ")
+                out.push_str(t.ascii(20u64))
+            } else {
+                out.push_str("   \t  ")
+            }
+        } else if form == 4u64 {
+            // shell_args with arbitrary quoting/backslash chaos.
+            out.push_str("shell_args = ")
+            out.push_str(t.utf8(36u64))
+        } else {
+            // Arbitrary bytes decoded lossily (replacement chars + control bytes).
+            let raw: Vec<u8> = t.bytes(32u64)
+            out.push_str(std.bytes.Bytes.from_vec(move raw).into_str_lossy())
+        }
+        if t.bool() {
+            out.push_str("\r\n")
+        } else {
+            out.push_str("\n")
+        }
+        i += 1u64
+    }
+    out.finish()
+}
+
+@tag("fuzz")
+test "fuzz: marrow parse survives arbitrary bytes and hostile configs without trapping" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // 1. Raw arbitrary byte stream decoded both strictly (UTF-8) and lossily.
+    let raw_bytes: Vec<u8> = t.bytes(128u64)
+    let strict: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw_bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if strict is .Some(s) {
+        assert_parse_invariants(s, move Marrow.default())
+    }
+    let lossy: str = std.bytes.Bytes.from_vec(move raw_bytes).into_str_lossy()
+    assert_parse_invariants(lossy, move Marrow.default())
+
+    // 2. Structured hostile UTF-8 config through parse_over.
+    let text: str = build_hostile_config(mut t)
+    assert_parse_invariants(text, move Marrow.default())
+}
+
+test "property: marrow parser invariants and atomic rejection on mid-file error" {
+    verify.property(verify.TrialOptions { seed: 0x4D415252u64, trials: 200u64, name: "marrow_parse" }) { mut t =>
+        let text: str = build_hostile_config(mut t)
+        let lines: Vec<str> = std.text.lines(text)
+        let ok: bool = match try parse(text) {
+            .Ok(res) => {
+                let m: Marrow = res.marrow
+                let valid_m: bool = !m.font_family.is_empty()
+                    && std.f32.is_finite(m.font_size)
+                    && m.font_size >= MIN_FONT_SIZE
+                    && m.font_size <= MAX_FONT_SIZE
+                    && !m.serum.is_empty()
+                    && m.clot_lines <= vt.MAX_SCROLLBACK_LINES
+                    && std.f32.is_finite(m.window_padding)
+                    && m.window_padding >= 0.0f32
+                    && m.window_padding <= MAX_WINDOW_PADDING
+                    && !m.shell.is_empty()
+                let valid_w: bool = true
+                for w in res.warnings {
+                    if w.line < 1u64 || w.line > lines.len() || w.key.is_empty() {
+                        valid_w = false
+                    }
+                }
+                valid_m && valid_w
+            },
+            .Err(err) => {
+                err.line >= 1u64 && err.line <= lines.len() && !err.detail.is_empty()
+            },
+        }
+        ok
+    }
+
+    // Atomic rejection: valid lines before a failing line must NOT leak partial mutations
+    // through load_marrow(); it must return clean Marrow.default().
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let partial_bad: str = "font_family = CustomMono\n"
+            .concat("font_size = 24\n")
+            .concat("serum = plasma\n")
+            .concat("clot_lines = 42\n")
+            .concat("motion = still\n")
+            .concat("window_padding = -99\n")
+        std.sys.write_text("/partial.marrow", partial_bad)?
+        std.sys.Env.Test.set("ICHOR_MARROW", "/partial.marrow")
+        let loaded: Marrow = ichor.load_marrow()
+        assert loaded == Marrow.default()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("line 6")
+    }
+}

@@ -1,0 +1,91 @@
+namespace ichor.serum
+
+priv fn draw_rgb(mut t: std.Tape) -> vt.Rgb {
+    let r: u8 = t.uint_span(0u64, 255u64).to_u8()
+    let g: u8 = t.uint_span(0u64, 255u64).to_u8()
+    let b: u8 = t.uint_span(0u64, 255u64).to_u8()
+    vt.Rgb.new(r, g, b)
+}
+
+priv fn check_contrast_laws(mut t: std.Tape) -> bool {
+    let a: vt.Rgb = draw_rgb(mut t)
+    let b: vt.Rgb = draw_rgb(mut t)
+
+    let la: f64 = relative_luminance(a)
+    let lb: f64 = relative_luminance(b)
+    if !(std.f64.is_finite(la) && la >= 0.0f64 && la <= 1.0f64) {
+        return false
+    }
+    if !(std.f64.is_finite(lb) && lb >= 0.0f64 && lb <= 1.0f64) {
+        return false
+    }
+
+    // Symmetry, bounds [1.0, 21.0], and reflexive identity contrast(a, a) == 1.0.
+    let cab: f64 = contrast_ratio(a, b)
+    let cba: f64 = contrast_ratio(b, a)
+    let caa: f64 = contrast_ratio(a, a)
+    if !std.f64.is_finite(cab) || cab < 1.0f64 || cab > 21.0f64 + 1e-9f64 {
+        return false
+    }
+    if std.f64.abs(cab - cba) > 1e-12f64 {
+        return false
+    }
+    if std.f64.abs(caa - 1.0f64) > 1e-12f64 {
+        return false
+    }
+
+    // Monotonicity as the lighter color lightens further:
+    // Increasing any RGB channel of the lighter color strictly raises luminance
+    // and never decreases contrast against the darker color.
+    let (dark, light): (vt.Rgb, vt.Rgb) = if la <= lb { (a, b) } else { (b, a) }
+    let dr: u64 = t.uint_span(0u64, (255u8 - light.r).to_u64())
+    let dg: u64 = t.uint_span(0u64, (255u8 - light.g).to_u64())
+    let db: u64 = t.uint_span(0u64, (255u8 - light.b).to_u64())
+    let lighter: vt.Rgb = vt.Rgb.new(
+        (light.r.to_u64() + dr).to_u8(),
+        (light.g.to_u64() + dg).to_u8(),
+        (light.b.to_u64() + db).to_u8(),
+    )
+    let l_before: f64 = relative_luminance(light)
+    let l_after: f64 = relative_luminance(lighter)
+    if dr + dg + db > 0u64 {
+        if !(l_after > l_before) {
+            return false
+        }
+    } else if l_after != l_before {
+        return false
+    }
+    let c_before: f64 = contrast_ratio(light, dark)
+    let c_after: f64 = contrast_ratio(lighter, dark)
+    if c_after + 1e-12f64 < c_before {
+        return false
+    }
+
+    // Dual monotonicity: darkening the darker color never decreases contrast against the lighter color.
+    let kr: u64 = t.uint_span(0u64, dark.r.to_u64())
+    let kg: u64 = t.uint_span(0u64, dark.g.to_u64())
+    let kb: u64 = t.uint_span(0u64, dark.b.to_u64())
+    let darker: vt.Rgb = vt.Rgb.new(
+        (dark.r.to_u64() - kr).to_u8(),
+        (dark.g.to_u64() - kg).to_u8(),
+        (dark.b.to_u64() - kb).to_u8(),
+    )
+    let c_dark: f64 = contrast_ratio(light, darker)
+    if c_dark + 1e-12f64 < c_before {
+        return false
+    }
+
+    true
+}
+
+@tag("fuzz")
+test "fuzz: WCAG contrast symmetry, bounds, and monotonicity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert check_contrast_laws(mut t)
+}
+
+test "property: WCAG contrast symmetry, bounds, and monotonicity" {
+    verify.property(verify.TrialOptions { seed: 0x57434147u64, trials: 400u64, name: "wcag_contrast" }) { mut t =>
+        check_contrast_laws(mut t)
+    }
+}

@@ -1,0 +1,488 @@
+namespace ichor.heart
+
+priv fn assert_body_parallel_arrays_aligned(b: Body) {
+    let n: u64 = b.veins.len()
+    assert b.vein_caches.len() == n
+    assert b.vein_titles.len() == n
+    assert b.vein_cwds.len() == n
+    assert b.vein_ids.len() == n
+    assert b.vein_cursor_failed.len() == n
+    assert b.vein_flatline_start.len() == n
+    if n > 0u64 {
+        assert b.active_vein < n
+    } else {
+        assert b.active_vein == 0u64
+    }
+}
+
+priv fn expected_body_pixel_size(b: Body, grid: vt.GridSize) -> Option<vt.PixelSize> {
+    let px_w: u32 = std.f32.floor(grid.cols.to_f32() * b.metrics.cell_width * b.scale).to_u32_sat()
+    let px_h: u32 = std.f32.floor(grid.rows.to_f32() * b.metrics.cell_height * b.scale).to_u32_sat()
+    if px_w > 0u32 && px_h > 0u32 {
+        .Some(vt.PixelSize { width: px_w, height: px_h })
+    } else {
+        .None
+    }
+}
+
+priv fn assert_all_veins_and_caches_consistent(b: Body) {
+    assert_body_parallel_arrays_aligned(b)
+    let grid: vt.GridSize = b.grid_size()
+    let px: Option<vt.PixelSize> = expected_body_pixel_size(b, grid)
+    let ws: pty.WinSize = ichor.vein.grid_to_winsize_with_pixels(grid, px)
+    let i: u64 = 0u64
+    while i < b.veins.len() {
+        assert b.veins[i].terminal.size() == grid
+        assert b.veins[i].terminal.pixel_size() == px
+        assert b.veins[i].winsize == ws
+        let cur: vt.Cursor = b.veins[i].terminal.cursor()
+        assert cur.row < grid.rows && cur.col < grid.cols
+        assert b.vein_caches[i].rows == grid.rows
+        assert b.vein_caches[i].cols == grid.cols
+        assert b.vein_caches[i].row_runs.len() == grid.rows
+        i += 1u64
+    }
+}
+
+test "resize storm leaves grid, PTY winsize, pixel size, and perfusion caches consistent across live and detached veins" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/cat",
+            shell_args: Vec.new<str>(),
+            motion: .Full,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ser: ichor.serum.Serum = ichor.serum.arterial()
+
+        // Vein 0: live spawned /bin/cat PTY; Vein 1: detached vein with scrollback & wrapped text.
+        let v_live: ichor.vein.Vein = ichor.vein.Vein.spawn(m, 24u64, 80u64)?
+        let t_det: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
+        let li: u64 = 0u64
+        while li < 40u64 {
+            t_det.feed_str("storm-line-$li-0123456789abcdefghijklmnopqrstuvwxyz\r\n")
+            li += 1u64
+        }
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(move v_live)
+        veins.push(ichor.vein.Vein.new(move t_det, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // 60 rapid resizes: tiny, wide, tall, retina scale toggles, NaN/zero noise, interleaved with font changes.
+        let widths: [f32; 12] = [60.0f32, 180.0f32, 1600.0f32, 240.0f32, 900.0f32, 80.0f32, 2200.0f32, 320.0f32, 1280.0f32, 100.0f32, 740.0f32, 1024.0f32]
+        let heights: [f32; 12] = [60.0f32, 400.0f32, 140.0f32, 900.0f32, 580.0f32, 70.0f32, 1400.0f32, 200.0f32, 800.0f32, 95.0f32, 520.0f32, 640.0f32]
+        let scales: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 1.5f32]
+
+        let step: u64 = 0u64
+        while step < 60u64 {
+            let w: f32 = widths[step % 12u64] + ((step % 5u64).to_f32() * 3.5f32)
+            let h: f32 = heights[(step * 5u64) % 12u64] + ((step % 7u64).to_f32() * 2.25f32)
+            let sc: f32 = scales[step % 4u64]
+            on(mut body, Signal.WindowChanged(ui.WindowInfo {
+                w,
+                h,
+                scale: sc,
+                focused: (step % 3u64) != 0u64,
+            }), mut cmds)
+            assert_all_veins_and_caches_consistent(body)
+
+            if step % 10u64 == 3u64 {
+                on(mut body, Signal.Reflex(.Dilate), mut cmds)
+                assert_all_veins_and_caches_consistent(body)
+            } else if step % 10u64 == 7u64 {
+                on(mut body, Signal.Reflex(.Constrict), mut cmds)
+                assert_all_veins_and_caches_consistent(body)
+            }
+
+            if step % 15u64 == 0u64 {
+                body.veins[1].terminal.feed_str("post-resize-$step\r\n")
+                on(mut body, Signal.Pump, mut cmds)
+                assert_all_veins_and_caches_consistent(body)
+            }
+            step += 1u64
+        }
+
+        // Hostile non-finite / zero WindowChanged after storm must not corrupt dimensions or caches.
+        let stable_w: f32 = body.window_w
+        let stable_h: f32 = body.window_h
+        let stable_scale: f32 = body.scale
+        on(mut body, Signal.WindowChanged(ui.WindowInfo {
+            w: std.f32.NAN,
+            h: -100.0f32,
+            scale: 0.0f32,
+            focused: true,
+        }), mut cmds)
+        assert body.window_w == stable_w
+        assert body.window_h == stable_h
+        assert body.scale == stable_scale
+        assert_all_veins_and_caches_consistent(body)
+
+        // Live /bin/cat child still round-trips I/O cleanly after 60 rapid PTY resizes.
+        assert body.veins[0].write(b"storm-ok\n") == .Ok(9u64)
+        let echoed: bool = false
+        let tries: u64 = 0u64
+        while tries < 100u64 && !echoed {
+            let _ = body.veins[0].pump_within(std.time.millis(20i64))
+            let r: u64 = 0u64
+            while r < body.veins[0].terminal.rows() {
+                if body.veins[0].terminal.row_text(r).contains("storm-ok") {
+                    echoed = true
+                }
+                r += 1u64
+            }
+            tries += 1u64
+        }
+        assert echoed
+
+        // Headless draw succeeds cleanly after the storm.
+        let scene: ui.Scene<Signal> = ui.Scene.open<Signal>(256u64, body.window_w, body.window_h)
+        let fake: ui.FakeShell = ui.FakeShell {}
+        let text_eng: ui.OutlineText = ui.OutlineText {}
+        let dummy: () = ()
+        let _ = scene.step_with(dummy, mut fake, text_eng) { _, mut v => draw(body, mut v) }
+        assert fake.presented == 1u64
+
+        body.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "vein churn isolates titles, caches, failed-cursor state, and GPU images with zero leaks" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            motion: .Full,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ser: ichor.serum.Serum = ichor.serum.arterial()
+
+        // Anchor vein 0 that survives the entire churn with its own title, text, and Kitty image (vt id=1).
+        let t_anchor: vt.Terminal = ichor.vein.build_terminal(m, 8u64, 40u64)
+        t_anchor.feed_str("\x1b]2;anchor-vein\x07\x1b]7;/anchor\x07anchor-content")
+        t_anchor.feed_str("\x1b_Ga=T,i=1,f=32,s=1,v=1,c=2,r=1;/wAA/w==\x1b\\")
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t_anchor, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        let sink: BodyFakeImageSink = BodyFakeImageSink {
+            next_raw: 100u32,
+            uploads: 0u64,
+            replaces: 0u64,
+            releases: 0u64,
+            released_ids: Vec.new<ui.ImageId>(),
+        }
+
+        on(mut body, Signal.Pump, mut cmds)
+        sync_body_images_fake(mut body, mut sink)
+        assert sink.uploads == 1u64
+        let anchor_vid: u64 = body.vein_ids[0]
+        let anchor_ui_img: ui.ImageId = body.image_cache.lookup(anchor_vid, 1u32)
+        assert !anchor_ui_img.is_none()
+
+        // Churn 24 ephemeral veins: open in waves, collide on vt_image_id=1, set distinct titles/cwds/errors,
+        // switch rapidly across veins, and clamp from middle/front/back.
+        let expected_ephemeral_uploads: u64 = 0u64
+        let wave: u64 = 0u64
+        while wave < 8u64 {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let tag: u64 = (wave * 3u64) + k + 1u64
+                let tv: vt.Terminal = ichor.vein.build_terminal(m, 8u64, 40u64)
+                tv.feed_str("\x1b]2;churn-$tag\x07\x1b]7;/dir/$tag\x07payload-$tag")
+                // Every ephemeral vein uses the SAME vt_image_id=1 to stress vein-id isolation.
+                tv.feed_str("\x1b_Ga=T,i=1,f=32,s=1,v=1,c=2,r=1;AP8A/w==\x1b\\")
+                // Alternate veins trigger OSC 133 failure (venous cursor + flatline).
+                if tag % 2u64 == 0u64 {
+                    tv.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07fail\r\n\x1b]133;C\x07\x1b]133;D;1\x07")
+                }
+                body.add_vein(ichor.vein.Vein.new(move tv, .None))
+                expected_ephemeral_uploads += 1u64
+                k += 1u64
+            }
+
+            on(mut body, Signal.Pump, mut cmds)
+            sync_body_images_fake(mut body, mut sink)
+            assert_body_parallel_arrays_aligned(body)
+            assert body.image_cache.live_count() == body.veins.len()
+
+            // Switch around and verify every vein's title, cwd, cache text, and cursor_failed stay isolated.
+            let check_i: u64 = 0u64
+            while check_i < body.veins.len() {
+                on(mut body, Signal.SwitchVein(check_i), mut cmds)
+                if check_i == 0u64 {
+                    assert body.window_title() == "anchor-vein"
+                    assert body.vein_cwds[0] == "/anchor"
+                    assert !body.cursor_failed()
+                    assert body.vein_caches[0].row_runs[0].runs[0].text.contains("anchor-content")
+                    assert body.image_cache.lookup(body.vein_ids[0], 1u32) == anchor_ui_img
+                } else {
+                    assert body.window_title().starts_with("churn-")
+                    assert body.vein_cwds[check_i].starts_with("/dir/")
+                    let img_id: ui.ImageId = body.image_cache.lookup(body.vein_ids[check_i], 1u32)
+                    assert !img_id.is_none() && img_id != anchor_ui_img
+                }
+                check_i += 1u64
+            }
+
+            // Clamp the 3 ephemeral veins in different orders (middle, active, last) while keeping anchor (0).
+            on(mut body, Signal.SwitchVein(2u64), mut cmds)
+            on(mut body, Signal.ClampVeinAt(2u64), mut cmds) // clamp active middle
+            on(mut body, Signal.ClampVeinAt(2u64), mut cmds) // clamp last
+            on(mut body, Signal.ClampVeinAt(1u64), mut cmds) // clamp remaining ephemeral
+            sync_body_images_fake(mut body, mut sink)
+
+            assert body.veins.len() == 1u64
+            assert body.active_vein == 0u64
+            assert_body_parallel_arrays_aligned(body)
+            assert body.window_title() == "anchor-vein"
+            assert body.vein_cwds[0] == "/anchor"
+            assert !body.cursor_failed()
+            assert !body.flatline_active()
+            assert body.image_cache.live_count() == 1u64
+            assert body.image_cache.lookup(anchor_vid, 1u32) == anchor_ui_img
+            wave += 1u64
+        }
+
+        // Every single evicted vein's GPU texture was released 1-for-1; zero leaks!
+        assert sink.uploads == 1u64 + expected_ephemeral_uploads
+        assert sink.releases == expected_ephemeral_uploads
+        assert !body.image_cache.has_pending_releases()
+
+        // Open one fresh vein with no title or image: must NOT inherit any stale state from churned veins.
+        let t_fresh: vt.Terminal = ichor.vein.build_terminal(m, 8u64, 40u64)
+        t_fresh.feed_str("clean-slate")
+        body.add_vein(ichor.vein.Vein.new(move t_fresh, .None))
+        assert body.active_vein == 1u64
+        assert body.window_title() == DEFAULT_TITLE
+        assert body.vein_title(1u64) == "Vein 2"
+        assert body.vein_cwds[1] == ""
+        assert !body.cursor_failed()
+        assert body.image_cache.lookup(body.vein_ids[1], 1u32).is_none()
+
+        // Clamping the remaining veins releases anchor's texture and leaves live_count == 0.
+        on(mut body, Signal.ClampVeinAt(1u64), mut cmds)
+        on(mut body, Signal.ClampVeinAt(0u64), mut cmds)
+        assert body.should_quit
+        sync_body_images_fake(mut body, mut sink)
+        assert body.image_cache.live_count() == 0u64
+        assert sink.releases == sink.uploads
+
+        body.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "font size at both clamp extremes (MIN_FONT_SIZE and MAX_FONT_SIZE) stays valid and renders cleanly" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            font_size: 14.0f32,
+            ..ichor.marrow.Marrow.default()
+        }
+        let ser: ichor.serum.Serum = ichor.serum.arterial()
+        let t0: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
+        t0.feed_str("clamp-extremes-test")
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t0, .None))
+        let body: Body = Body.from_veins(move veins, m, ser)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // 1. Constrict down to and past MIN_FONT_SIZE (4.0 pt).
+        let i: u64 = 0u64
+        while i < 20u64 {
+            on(mut body, Signal.Reflex(.Constrict), mut cmds)
+            i += 1u64
+        }
+        assert body.font_size == ichor.marrow.MIN_FONT_SIZE
+        assert body.metrics.is_valid()
+        assert body.metrics.font_size == ichor.marrow.MIN_FONT_SIZE
+        let min_grid: vt.GridSize = body.grid_size()
+        assert min_grid.rows >= vt.MIN_DIM && min_grid.rows <= vt.MAX_ROWS
+        assert min_grid.cols >= vt.MIN_DIM && min_grid.cols <= vt.MAX_COLS
+        assert_all_veins_and_caches_consistent(body)
+
+        // Further Constrict at MIN_FONT_SIZE is an exact no-op (does not trigger spurious redraw).
+        body.needs_redraw = false
+        on(mut body, Signal.Reflex(.Constrict), mut cmds)
+        assert body.font_size == ichor.marrow.MIN_FONT_SIZE
+        assert !body.needs_redraw
+
+        // Headless draw succeeds cleanly at MIN_FONT_SIZE.
+        let scene_min: ui.Scene<Signal> = ui.Scene.open<Signal>(256u64, body.window_w, body.window_h)
+        let fake_min: ui.FakeShell = ui.FakeShell {}
+        let text_eng: ui.OutlineText = ui.OutlineText {}
+        let dummy: () = ()
+        let _ = scene_min.step_with(dummy, mut fake_min, text_eng) { _, mut v => draw(body, mut v) }
+        assert fake_min.presented == 1u64
+        assert fake_min.quads > 0u64
+
+        // 2. Dilate all the way up to and past MAX_FONT_SIZE (256.0 pt).
+        let j: u64 = 0u64
+        while j < 260u64 {
+            on(mut body, Signal.Reflex(.Dilate), mut cmds)
+            j += 1u64
+        }
+        assert body.font_size == ichor.marrow.MAX_FONT_SIZE
+        assert body.metrics.is_valid()
+        assert body.metrics.font_size == ichor.marrow.MAX_FONT_SIZE
+        let max_grid: vt.GridSize = body.grid_size()
+        assert max_grid.rows >= vt.MIN_DIM && max_grid.cols >= vt.MIN_DIM
+        assert max_grid.rows < min_grid.rows && max_grid.cols < min_grid.cols
+        assert_all_veins_and_caches_consistent(body)
+
+        // Further Dilate at MAX_FONT_SIZE is an exact no-op (no spurious redraw).
+        body.needs_redraw = false
+        on(mut body, Signal.Reflex(.Dilate), mut cmds)
+        assert body.font_size == ichor.marrow.MAX_FONT_SIZE
+        assert !body.needs_redraw
+
+        // Even inside a tiny window smaller than one 256pt cell, grid clamps safely to 1x1 and draws.
+        on(mut body, Signal.WindowChanged(ui.WindowInfo {
+            w: 100.0f32,
+            h: 100.0f32,
+            scale: 1.0f32,
+            focused: true,
+        }), mut cmds)
+        assert body.grid_size() == vt.GridSize { rows: 1u64, cols: 1u64 }
+        assert_all_veins_and_caches_consistent(body)
+
+        let scene_max: ui.Scene<Signal> = ui.Scene.open<Signal>(256u64, 100.0f32, 100.0f32)
+        let fake_max: ui.FakeShell = ui.FakeShell {}
+        let _ = scene_max.step_with(dummy, mut fake_max, text_eng) { _, mut v => draw(body, mut v) }
+        assert fake_max.presented == 1u64
+
+        // 3. Normalize restores marrow.font_size and resizes grid cleanly.
+        on(mut body, Signal.WindowChanged(ui.WindowInfo {
+            w: DEFAULT_WINDOW_WIDTH,
+            h: DEFAULT_WINDOW_HEIGHT,
+            scale: 1.0f32,
+            focused: true,
+        }), mut cmds)
+        on(mut body, Signal.Reflex(.Normalize), mut cmds)
+        assert body.font_size == 14.0f32
+        assert_all_veins_and_caches_consistent(body)
+
+        body.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+priv fn make_idle_opts(b: Body, ser: ichor.serum.Serum) -> ichor.perfuse.PerfusionOptions {
+    ichor.perfuse.PerfusionOptions {
+        origin_x: b.marrow.window_padding,
+        origin_y: b.marrow.window_padding,
+        metrics: b.metrics,
+        focused: b.focused,
+        blink_on: true,
+        cursor_alpha: b.cursor_alpha(),
+        cursor_color_override: b.cursor_color_override(),
+        bg_override: if b.flush_amount() > 0.0f32 { .Some(b.ground_color()) } else { .None },
+        bleed_now_ns: b.now_ns,
+        motion: b.marrow.motion,
+        selection_bg: ichor.perfuse.rgb_to_ui(ser.selection_bg),
+        selection_fg: ichor.perfuse.rgb_to_ui(ser.selection_fg),
+        scale: b.scale,
+        image_cache_rev: b.image_cache.revision(),
+    }
+}
+
+test "idle fast path holds under each motion mode (Full, Calm, Still) once transient effects settle" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let ser: ichor.serum.Serum = ichor.serum.arterial()
+        let modes: [ichor.marrow.Motion; 3] = [.Full, .Calm, .Still]
+
+        let mi: u64 = 0u64
+        while mi < 3u64 {
+            let mode: ichor.marrow.Motion = modes[mi]
+            let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+                motion: mode,
+                ..ichor.marrow.Marrow.default()
+            }
+            let t0: vt.Terminal = ichor.vein.build_terminal(m, 8u64, 40u64)
+            let t1: vt.Terminal = ichor.vein.build_terminal(m, 8u64, 40u64)
+            let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+            veins.push(ichor.vein.Vein.new(move t0, .None))
+            veins.push(ichor.vein.Vein.new(move t1, .None))
+            let body: Body = Body.from_veins(move veins, m, ser)
+            let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+            // Trigger every transient motion source: text output (Bleed), bell (Flush),
+            // OSC 133 non-zero exit (Flatline), and vein switch (Clamp).
+            body.veins[0].terminal.feed_str("\x07hello-idle\x1b]133;A\x07$ \x1b]133;B\x07bad\r\n\x1b]133;C\x07\x1b]133;D;1\x07")
+            on(mut body, Signal.Pump, mut cmds)
+            on(mut body, Signal.SwitchVein(1u64), mut cmds)
+            on(mut body, Signal.SwitchVein(0u64), mut cmds)
+
+            // Advance past all transient durations (Bleed 180ms, Clamp 160ms, Flush 420ms, Flatline 600ms).
+            // Under Full, Flatline ends at 600ms and resets systole epoch to 600ms; at 600 + 620 = 1220ms
+            // systole enters its 620..833ms diastolic plateau (constant alpha 0.35).
+            // Under Calm, epoch is 0ms; at 833 + 620 = 1453ms systole is in its diastolic plateau.
+            let settle_ns: u64 = match mode {
+                .Full => 1_240_000_000u64,  // 600ms + 640ms (inside 620..833ms diastolic hold)
+                .Calm => 1_473_000_000u64,  // 833ms + 640ms (inside 620..833ms diastolic hold)
+                .Still => 1_000_000_000u64,
+            }
+            let _ = body.advance_motion(settle_ns)
+            assert !body.has_active_bleed()
+            assert body.flush_amount() == 0.0f32
+            assert !body.flatline_active()
+            assert body.clamp_position() == 0.0f32
+
+            // 1. Quiet Pump rebuilds ZERO rows and leaves needs_redraw false in every motion mode.
+            body.needs_redraw = false
+            on(mut body, Signal.Pump, mut cmds)
+            assert !body.needs_redraw
+            assert body.vein_caches[0].last_rebuilt_rows == 0u64
+            assert !body.image_cache.vein_needs_sync(body.active_vein_id(), body.veins[0].terminal)
+
+            // 2. Advancing across the diastolic plateau (or any time under Still) triggers ZERO redraws
+            //    and produces identical frame_stamps (col_rev memoization fast path holds!).
+            let stamp_a: u64 = ichor.perfuse.frame_stamp(
+                body.vein_caches[0],
+                body.veins[0].terminal,
+                make_idle_opts(body, ser),
+            )
+            assert body.advance_motion(settle_ns + 50_000_000u64) == false
+            assert body.advance_motion(settle_ns + 120_000_000u64) == false
+            assert !body.needs_redraw
+            let stamp_b: u64 = ichor.perfuse.frame_stamp(
+                body.vein_caches[0],
+                body.veins[0].terminal,
+                make_idle_opts(body, ser),
+            )
+            assert stamp_a == stamp_b
+
+            // 3. When unfocused (or cursor hidden via DECTCEM), EVERY motion mode drops to
+            //    has_active_motion() == false and zero-work advance_motion across full cardiac cycles.
+            on(mut body, Signal.FocusChanged(false), mut cmds)
+            body.needs_redraw = false
+            assert !body.has_active_motion()
+            let stamp_blur0: u64 = ichor.perfuse.frame_stamp(
+                body.vein_caches[0],
+                body.veins[0].terminal,
+                make_idle_opts(body, ser),
+            )
+            assert body.advance_motion(settle_ns + 500_000_000u64) == false
+            assert body.advance_motion(settle_ns + 1_000_000_000u64) == false
+            assert !body.needs_redraw
+            let stamp_blur1: u64 = ichor.perfuse.frame_stamp(
+                body.vein_caches[0],
+                body.veins[0].terminal,
+                make_idle_opts(body, ser),
+            )
+            assert stamp_blur0 == stamp_blur1
+
+            // Refocus and hide cursor (CSI ? 25 l): still zero active motion and zero idle work.
+            on(mut body, Signal.FocusChanged(true), mut cmds)
+            body.veins[0].terminal.feed_str("\x1b[?25l")
+            on(mut body, Signal.Pump, mut cmds)
+            body.needs_redraw = false
+            assert !body.has_active_motion()
+            assert body.advance_motion(settle_ns + 1_300_000_000u64) == false
+            assert body.advance_motion(settle_ns + 1_600_000_000u64) == false
+            assert !body.needs_redraw
+
+            body.clamp_all()
+            mi += 1u64
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}

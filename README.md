@@ -321,6 +321,13 @@ parsing, serum palettes, VT/PTY veins (including live `/bin/echo` and
 dirty-row caching, vein lifecycle transitions, and a `ui.Scene` draw pass
 via `ui.FakeShell` and `ui.OutlineText`.
 
+## Known issues
+
+See [KNOWN-ISSUES.md](KNOWN-ISSUES.md). The one most likely to surprise you:
+**`clot_lines` is converted to a byte budget at your terminal's width**, so a
+narrow window retains considerably more lines than the number you set. Memory
+stays bounded (512 KiB - 1 MiB); the line count does not.
+
 ## Disclaimer
 
 **Use at your own risk.**

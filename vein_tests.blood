@@ -1,0 +1,241 @@
+namespace ichor.vein
+
+priv fn push_str_bytes(mut dst: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        dst.push(s.byte(i))
+        i += 1u64
+    }
+}
+
+priv fn push_hostile_vt_chunk(mut t: std.Tape, mut out: Vec<u8>) {
+    let kind: u64 = t.pick(10u64)
+    if kind == 0u64 {
+        // Completely arbitrary raw bytes (invalid UTF-8, NUL, C0/C1 controls, high bytes).
+        let raw: Vec<u8> = t.bytes(48u64)
+        for b in raw {
+            out.push(b)
+        }
+    } else if kind == 1u64 {
+        // CSI sequence with hostile/extreme parameters and arbitrary final byte.
+        out.push(0x1Bu8)
+        out.push('[')
+        if t.bool() {
+            let priv_ch: [u8; 4] = ['?', '>', '=', '<']
+            out.push(priv_ch[t.pick(4u64)])
+        }
+        let n_params: u64 = t.uint_span(0u64, 5u64)
+        let p: u64 = 0u64
+        while p < n_params {
+            if p > 0u64 {
+                out.push(if t.bool() { ';' } else { ':' })
+            }
+            let val: u64 = match t.pick(5u64) {
+                0u64 => 0u64,
+                1u64 => t.uint_span(1u64, 40u64),
+                2u64 => t.uint_span(100u64, 2000u64),
+                3u64 => 999999u64,
+                _ => 2147483647u64,
+            }
+            let s: str = "$val"
+            push_str_bytes(mut out, s)
+            p += 1u64
+        }
+        let finals: [u8; 22] = [
+            'H', 'f', 'A', 'B', 'C', 'D', 'J', 'K', 'L', 'M', 'P', 'S', 'T',
+            'X', 'm', 'r', 'h', 'l', 'n', 't', 'u', 'q',
+        ]
+        if t.bool() {
+            out.push(finals[t.pick(22u64)])
+        } else {
+            // Truncated or arbitrary final byte (tests mid-sequence fragmentation).
+            out.push(t.uint_span(0x20u64, 0x7Eu64).to_u8())
+        }
+    } else if kind == 2u64 {
+        // Explicit attempt to resize or query via XTWINOPS / CSI 8;r;ct / alt-screen / DECOM.
+        let seqs: [str; 10] = [
+            "\x1b[8;500;500t",
+            "\x1b[8;0;0t",
+            "\x1b[?1049h",
+            "\x1b[?1049l",
+            "\x1b[?6h",
+            "\x1b[?6l",
+            "\x1b[1;2r",
+            "\x1b[r",
+            "\x1b[6n",
+            "\x1b[?2048h",
+        ]
+        push_str_bytes(mut out, seqs[t.pick(10u64)])
+    } else if kind == 3u64 {
+        // OSC sequences: title, cwd, OSC 52 (good/bad base64/query), OSC 133, OSC 8, truncated.
+        let osc_prefixes: [str; 8] = [
+            "\x1b]0;",
+            "\x1b]2;",
+            "\x1b]7;",
+            "\x1b]9;9;",
+            "\x1b]52;c;",
+            "\x1b]133;A;",
+            "\x1b]133;D;",
+            "\x1b]8;;https://example.invalid\x07link",
+        ]
+        push_str_bytes(mut out, osc_prefixes[t.pick(8u64)])
+        let body: Vec<u8> = t.bytes(24u64)
+        for b in body {
+            out.push(b)
+        }
+        match t.pick(3u64) {
+            0u64 => out.push(0x07u8),
+            1u64 => {
+                out.push(0x1Bu8)
+                out.push('\\')
+            },
+            _ => {}, // Intentionally unterminated OSC fragment.
+        }
+    } else if kind == 4u64 {
+        // APC / Kitty graphics fragment (valid-ish, malformed, or truncated).
+        push_str_bytes(mut out, "\x1b_G")
+        let body: Vec<u8> = t.bytes(32u64)
+        for b in body {
+            out.push(b)
+        }
+        if t.bool() {
+            out.push(0x1Bu8)
+            out.push('\\')
+        }
+    } else if kind == 5u64 {
+        // DCS / Sixel fragment.
+        push_str_bytes(mut out, "\x1bP0;1q")
+        let body: Vec<u8> = t.bytes(32u64)
+        for b in body {
+            out.push(b)
+        }
+        if t.bool() {
+            out.push(0x1Bu8)
+            out.push('\\')
+        }
+    } else if kind == 6u64 {
+        // Wide CJK, emoji, combining marks, and line floods to stress scrollback bound.
+        let samples: [str; 6] = [
+            "日本語テスト\r\n",
+            "🚀👨‍👩‍👧‍👦🇯🇵\r\n",
+            "e\u{0301}a\u{0308}x\r\n",
+            "0123456789abcdefghijklmnopqrstuvwxyz\r\n",
+            "\x1b[38;2;240;67;79mred\x1b[0m\r\n",
+            "\r\n\r\n\r\n\r\n",
+        ]
+        let reps: u64 = t.uint_span(1u64, 5u64)
+        let r: u64 = 0u64
+        while r < reps {
+            push_str_bytes(mut out, samples[t.pick(6u64)])
+            r += 1u64
+        }
+    } else if kind == 7u64 {
+        // Single-byte C0/ESC/UTF-8 continuation edge bytes.
+        let edge: [u8; 10] = [0x00u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Du8, 0x1Bu8, 0x7Fu8, 0x9Bu8, 0xFFu8]
+        let n: u64 = t.uint_span(1u64, 8u64)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(edge[t.pick(10u64)])
+            i += 1u64
+        }
+    } else if kind == 8u64 {
+        // RIS / DECSTR terminal resets + scrollback pressure.
+        if t.bool() {
+            push_str_bytes(mut out, "\x1bc")
+        } else {
+            push_str_bytes(mut out, "\x1b[!p")
+        }
+    } else {
+        // Arbitrary valid UTF-8 text.
+        push_str_bytes(mut out, t.utf8(32u64))
+    }
+}
+
+/// Upper bound on cells vt may hold for any grid and clot setting reachable from
+/// this property. Measured: a 24x80 grid with clot_lines=100 settles at 1 MiB, and
+/// 200k lines into a 1-column grid settles at 768 KiB. 4 MiB leaves generous slack
+/// while still failing loudly if retention ever becomes unbounded.
+priv const CLOT_BYTE_CEILING: u64 = 4u64 * 1024u64 * 1024u64
+
+priv fn check_vt_feed_invariants(mut t: std.Tape) -> bool {
+    let rows: u64 = t.uint_span(1u64, 16u64)
+    let cols: u64 = t.uint_span(1u64, 32u64)
+    let clot_limit: u64 = t.uint_span(0u64, 24u64)
+    let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        clot_lines: clot_limit,
+        ..ichor.marrow.Marrow.default()
+    }
+    let term: vt.Terminal = build_terminal(m, rows, cols)
+    let expected_size: vt.GridSize = vt.GridSize { rows, cols }
+    let pal: vt.Palette = ichor.serum.arterial().to_palette()
+
+    let chunks: u64 = t.uint_span(1u64, 12u64)
+    let c: u64 = 0u64
+    while c < chunks {
+        let buf: Vec<u8> = Vec.new<u8>()
+        push_hostile_vt_chunk(mut t, mut buf)
+        term.feed(buf.view_of())
+
+        // Drain symptoms and replies on every chunk to test Vein's event translation path.
+        let syms: Vec<Symptom> = Vec.new<Symptom>()
+        let reps: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        drain_terminal_events(mut term, mut syms, mut reps)
+
+        // Invariant 1: grid dimensions are never altered by terminal content.
+        if term.size() != expected_size {
+            return false
+        }
+        // Invariant 2: cursor stays strictly inside the grid.
+        let cur: vt.Cursor = term.cursor()
+        if cur.row >= rows || cur.col >= cols {
+            return false
+        }
+        // Invariant 3: the clot is bounded by BYTES, not by line count.
+        // `clot_lines` is converted to a byte budget once, at the configured
+        // width, so a narrow grid legitimately retains many more rows than the
+        // nominal line count while memory stays capped. Assert the real
+        // contract: allocation never runs away, and a disabled clot keeps
+        // nothing. Asserting `scrollback_len() <= clot_lines` would be
+        // asserting a promise vt does not make.
+        let sb: u64 = term.scrollback_len()
+        if clot_limit == 0u64 && sb != 0u64 {
+            return false
+        }
+        if term.allocated_cell_bytes() > CLOT_BYTE_CEILING {
+            return false
+        }
+        // Invariant 4: viewport offset never exceeds scrollback length.
+        if term.viewport_offset() > sb {
+            return false
+        }
+        c += 1u64
+    }
+
+    // Invariant 5: perfuse run coalescing never traps on any fuzzed terminal state,
+    // and every emitted run stays within [0, cols) without overlapping.
+    let r: u64 = 0u64
+    while r < rows {
+        let runs: Vec<ichor.perfuse.StyledRun> = ichor.perfuse.coalesce_row(term, r, pal, false)
+        let prev_end: u64 = 0u64
+        for run in runs {
+            if run.start_col < prev_end || run.end_col <= run.start_col || run.end_col > cols {
+                return false
+            }
+            prev_end = run.end_col
+        }
+        r += 1u64
+    }
+    true
+}
+
+@tag("fuzz")
+test "fuzz: VT feed path preserves grid, cursor, scrollback, and coalesce invariants under hostile bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert check_vt_feed_invariants(mut t)
+}
+
+test "property: VT feed path preserves grid, cursor, scrollback, and coalesce invariants" {
+    verify.property(verify.TrialOptions { seed: 0x56544645u64, trials: 200u64, name: "vt_feed_invariants" }) { mut t =>
+        check_vt_feed_invariants(mut t)
+    }
+}

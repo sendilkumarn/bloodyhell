@@ -1184,7 +1184,7 @@ pub fn frame_stamp(cache: PerfusionCache, term: vt.Terminal, opts: PerfusionOpti
 
 /// Emit the terminal viewport into `v` using a pre-synced `PerfusionCache` and `View.col_rev`
 /// memoization so an unchanged frame replays its cached draw list with no new work.
-pub fn draw_viewport_cached<S: std.Clone>(
+priv fn draw_viewport_cached<S: std.Clone>(
     mut v: ui.View<S>,
     cache: PerfusionCache,
     term: vt.Terminal,

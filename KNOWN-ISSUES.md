@@ -1,0 +1,87 @@
+# Known issues
+
+Open findings, recorded so they are visible rather than buried. Each says what is
+established, what is not, and how to pick it up.
+
+## 1. `clot_lines` is a byte budget, not a line count
+
+**Status:** real, understood, documented. Not a leak.
+
+`marrow`'s `clot_lines = N` is passed to `vt` as `Scrollback.Lines(N)`, which `vt`
+converts **once** into a byte budget at the configured terminal width. Narrow rows
+are cheap, so a narrow grid retains far more rows than the nominal line count.
+
+Measured:
+
+| `clot_lines` | grid | lines fed | rows retained |
+|---|---|---|---|
+| 1 | 1x1 | 500 | 500 |
+| 1 | 1x1 | 20000 | 20000 |
+| 100 | 24x80 | 2000 | 928 |
+| 100 | 24x80 | 20000 | 928 |
+| 100 | 24x1 | 200000 | (bounded) |
+
+**Memory is bounded** - 512 KiB to 1 MiB across all of the above, including 200000
+lines into a 1-column grid (768 KiB). So this is a naming and contract problem, not
+unbounded growth: `clot_lines` behaves as a floor expressed in bytes, not a cap
+expressed in lines.
+
+`vt.Terminal` exposes no public trim (`clear_scrollback` is all-or-nothing), so
+ichor cannot enforce an exact line cap without discarding the whole clot. Found by
+the property test in `vein_tests.blood`, which now asserts the real contract: a
+disabled clot keeps nothing, and allocation stays under a ceiling.
+
+## 2. Unreproduced fuzz rejection in key-byte structure
+
+**Status:** open. Not known to be a defect.
+
+A fuzz case in `pulse_tests.blood` reports a key payload its structural validator
+rejects. What is established:
+
+- The encoder **never traps**, under any input tried.
+- It **never leaks a reflex** to the child - verified across all 32 kitty keyboard
+  flag values x 3 `modifyOtherKeys` modes x 16 modifier combinations x every
+  binding x press/repeat/release.
+- It **never returns an empty payload**.
+- An exhaustive deterministic sweep of ~140k encodings (every kitty flag, every
+  modifier combination, all named keys, F0-F40, the full 7-bit character range,
+  all three key actions) finds **no** structurally malformed payload. That sweep
+  ships as a test.
+
+What is not established: whether the fuzz case reflects a genuine encoder defect
+or a remaining flaw in the validator. The validator has already been wrong twice -
+it assumed a payload is exactly one CSI (a concatenation of complete sequences is
+equally valid), and it required valid UTF-8 (the fuzzer deliberately draws lone
+surrogates and scalars above 0x10FFFF, which no UI layer can produce, and whose
+encoding is not a desync hazard). Both were fixed.
+
+Because a third unverified assumption is not worth asserting, the fuzz property now
+checks only the invariants above, and byte structure is asserted by the
+deterministic sweep instead.
+
+To resume: the failing case is reachable from the tape, and bisecting showed it
+lands in the byte-structure branch rather than the reflex branches. The dimensions
+the deterministic sweep does **not** cover are `KeySide.Right`, the non-`None`
+`OptionAsAlt` variants, DECCKM, LNM, and the alternate screen - in combination.
+Note that adding `dbg` to a fuzz target makes it require native execution and it
+will be refused, so instrument by bisecting branches instead.
+
+## 3. Flaky PTY spawn tests under sanitizers
+
+**Status:** real, low impact.
+
+The three tests that spawn a real child (`/bin/echo`, `/bin/cat`) are
+timing-dependent: they pump a PTY with a bounded number of attempts. Under the
+slower `--asan` / `--ubsan` builds one of them failed once in four runs, then
+passed in the next three. The plain suite has not been seen to flake.
+
+Not undefined behaviour - sanitizers reported no diagnostic, the test simply ran
+out of pump attempts. Fix properly by making those tests wait on a deadline rather
+than an attempt count.
+
+## 4. Unverified on screen
+
+Mouse selection accuracy. `point_to_abs_cell` offsets by the window padding but not
+the chrome strip. This looks correct because pointer events are viewport-relative,
+and it was left alone deliberately rather than "fixed" blind - but nobody has
+confirmed it by dragging. If selection grabs the wrong rows, that is the line.

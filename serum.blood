@@ -218,10 +218,6 @@ pub fn default_serum() -> Serum {
     arterial()
 }
 
-/// Return the default `vt.Palette` (`"arterial"`).
-pub fn default_palette() -> vt.Palette {
-    default_serum().to_palette()
-}
 
 /// Canonical names of all built-in serums.
 pub fn names() -> Vec<str> {

@@ -59,6 +59,10 @@ pub struct Marrow {
     pub font_family: str = DEFAULT_FONT_FAMILY,
     pub font_size: f32 = DEFAULT_FONT_SIZE,
     pub serum: str = DEFAULT_SERUM,
+    /// Clot (scrollback) retention. NOTE: vt converts this to a BYTE budget once,
+    /// at the configured width, so a narrow grid retains considerably more rows
+    /// than this number. Memory stays bounded; the line count is a floor, not a
+    /// cap. See KNOWN-ISSUES.md.
     pub clot_lines: u64 = DEFAULT_CLOT_LINES,
     pub cursor_shape: vt.CursorShape = .Block,
     pub cursor_blink: bool = DEFAULT_CURSOR_BLINK,

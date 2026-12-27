@@ -1,0 +1,442 @@
+namespace ichor.perfuse
+
+priv fn check_cell_geometry_laws(mut t: std.Tape) -> bool {
+    let eps: f32 = 1e-3f32
+    let exact_metrics: bool = t.bool()
+    let font_size: f32 = t.uint_span(4u64, 256u64).to_f32()
+    let cw: f32 = if exact_metrics {
+        // Exact dyadic cell widths (multiples of 0.5 pt): zero float rounding error.
+        t.uint_span(4u64, 80u64).to_f32() * 0.5f32
+    } else {
+        // Fractional cell widths (e.g. 0.1 pt increments like 14 * 0.6 = 8.4).
+        t.uint_span(20u64, 400u64).to_f32() * 0.1f32
+    }
+    let ch: f32 = if exact_metrics {
+        t.uint_span(8u64, 120u64).to_f32() * 0.5f32
+    } else {
+        t.uint_span(40u64, 600u64).to_f32() * 0.1f32
+    }
+    let m: CellMetrics = CellMetrics {
+        cell_width: cw,
+        cell_height: ch,
+        baseline: ch * 0.75f32,
+        font_size,
+    }
+    if !m.is_valid() {
+        return false
+    }
+
+    let ox: f32 = t.uint_span(0u64, 64u64).to_f32()
+    let oy: f32 = t.uint_span(0u64, 64u64).to_f32()
+    let rows: u64 = t.uint_span(2u64, 32u64)
+    let cols: u64 = t.uint_span(2u64, 80u64)
+
+    let term: vt.Terminal = vt.Terminal.new(rows, cols)
+    let r: u64 = t.uint_span(0u64, rows - 1u64)
+    let c: u64 = t.uint_span(0u64, cols - 2u64)
+
+    // 1. Adjacent horizontal cell rects (r, c) and (r, c + 1): never gap, never overlap.
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: r, col: c },
+        focus: vt.AbsPoint { abs_row: r, col: c },
+        kind: .Char,
+    })
+    let sel_left: Vec<ui.Rect> = selection_rects(term, ox, oy, m)
+    if sel_left.len() != 1u64 {
+        return false
+    }
+    let rect_left: ui.Rect = sel_left[0]
+
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: r, col: c + 1u64 },
+        focus: vt.AbsPoint { abs_row: r, col: c + 1u64 },
+        kind: .Char,
+    })
+    let sel_right: Vec<ui.Rect> = selection_rects(term, ox, oy, m)
+    if sel_right.len() != 1u64 {
+        return false
+    }
+    let rect_right: ui.Rect = sel_right[0]
+
+    let right_edge: f32 = rect_left.x + rect_left.w
+    if rect_left.y != rect_right.y || rect_left.h != rect_right.h {
+        return false
+    }
+    if exact_metrics {
+        if right_edge != rect_right.x {
+            return false
+        }
+    } else if std.f32.abs(right_edge - rect_right.x) > eps {
+        return false
+    }
+
+    // 2. Adjacent vertical cell rects (r, c) and (r + 1, c) when r + 1 < rows: never gap, never overlap.
+    if r + 1u64 < rows {
+        term.set_selection(vt.Selection {
+            anchor: vt.AbsPoint { abs_row: r + 1u64, col: c },
+            focus: vt.AbsPoint { abs_row: r + 1u64, col: c },
+            kind: .Char,
+        })
+        let sel_below: Vec<ui.Rect> = selection_rects(term, ox, oy, m)
+        if sel_below.len() != 1u64 {
+            return false
+        }
+        let rect_below: ui.Rect = sel_below[0]
+        let bot_edge: f32 = rect_left.y + rect_left.h
+        if rect_left.x != rect_below.x || rect_left.w != rect_below.w {
+            return false
+        }
+        if exact_metrics {
+            if bot_edge != rect_below.y {
+                return false
+            }
+        } else if std.f32.abs(bot_edge - rect_below.y) > eps {
+            return false
+        }
+    }
+
+    // 3. Block cursor rect at (r, c) equals the exact cell rect at (r, c).
+    let r1: u64 = r + 1u64
+    let c1: u64 = c + 1u64
+    term.feed_str("\x1b[$r1;${c1}H\x1b[2 q")
+    let .Some(cg_block) = compute_cursor_geometry(term, .FocusedVisible, ox, oy, m) else {
+        return false
+    }
+    if cg_block.vp_row != r || cg_block.col != c {
+        return false
+    }
+    if cg_block.rect.x != rect_left.x
+        || cg_block.rect.y != rect_left.y
+        || cg_block.rect.w != rect_left.w
+        || cg_block.rect.h != rect_left.h
+    {
+        return false
+    }
+
+    // 4. Bar and Underline cursor rects stay strictly inside the cell rect at (r, c).
+    term.feed_str("\x1b[6 q")
+    let .Some(cg_bar) = compute_cursor_geometry(term, .FocusedVisible, ox, oy, m) else {
+        return false
+    }
+    if !(cg_bar.rect.w > 0.0f32 && cg_bar.rect.h > 0.0f32)
+        || cg_bar.rect.x != rect_left.x
+        || cg_bar.rect.y != rect_left.y
+        || cg_bar.rect.w > rect_left.w + eps
+        || cg_bar.rect.h != rect_left.h
+    {
+        return false
+    }
+
+    term.feed_str("\x1b[4 q")
+    let .Some(cg_ul) = compute_cursor_geometry(term, .FocusedVisible, ox, oy, m) else {
+        return false
+    }
+    if !(cg_ul.rect.w > 0.0f32 && cg_ul.rect.h > 0.0f32)
+        || cg_ul.rect.x != rect_left.x
+        || cg_ul.rect.w != rect_left.w
+        || cg_ul.rect.y < rect_left.y - eps
+        || std.f32.abs((cg_ul.rect.y + cg_ul.rect.h) - (rect_left.y + rect_left.h)) > eps
+    {
+        return false
+    }
+
+    // 5. Block cursor on a wide cell at (r, c) equals the 2-column cell rect [c, c + 2).
+    term.feed_str("\x1b[$r1;${c1}H日\x1b[$r1;${c1}H\x1b[2 q")
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: r, col: c },
+        focus: vt.AbsPoint { abs_row: r, col: c + 1u64 },
+        kind: .Char,
+    })
+    let sel_wide: Vec<ui.Rect> = selection_rects(term, ox, oy, m)
+    let .Some(cg_wide) = compute_cursor_geometry(term, .FocusedVisible, ox, oy, m) else {
+        return false
+    }
+    if sel_wide.len() != 1u64 {
+        return false
+    }
+    let rw: ui.Rect = sel_wide[0]
+    if cg_wide.rect.x != rw.x || cg_wide.rect.y != rw.y || cg_wide.rect.w != rw.w || cg_wide.rect.h != rw.h {
+        return false
+    }
+
+    // 6. derive_grid_size_with_chrome never overflows the available viewport when >= 1 cell fits.
+    let pad: f32 = t.uint_span(0u64, 32u64).to_f32()
+    let chrome: f32 = t.uint_span(0u64, 48u64).to_f32()
+    let win_w: f32 = (2.0f32 * pad) + (cols.to_f32() * cw) + (t.uint_span(0u64, 9u64).to_f32() * 0.1f32 * cw)
+    let win_h: f32 = chrome + (2.0f32 * pad) + (rows.to_f32() * ch) + (t.uint_span(0u64, 9u64).to_f32() * 0.1f32 * ch)
+    let derived: vt.GridSize = derive_grid_size_with_chrome(win_w, win_h, pad, chrome, m)
+    let avail_w: f32 = win_w - (2.0f32 * pad)
+    let avail_h: f32 = win_h - chrome - (2.0f32 * pad)
+    if derived.cols.to_f32() * cw > avail_w + 1e-2f32 || derived.rows.to_f32() * ch > avail_h + 1e-2f32 {
+        return false
+    }
+    if derived.cols < vt.MIN_DIM || derived.rows < vt.MIN_DIM {
+        return false
+    }
+
+    true
+}
+
+@tag("fuzz")
+test "fuzz: cell geometry adjacent rects never gap or overlap and cursor rect matches cell rect" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert check_cell_geometry_laws(mut t)
+}
+
+test "property: cell geometry adjacent rects never gap or overlap and cursor rect matches cell rect" {
+    verify.property(verify.TrialOptions { seed: 0x47454F4Du64, trials: 300u64, name: "cell_geometry" }) { mut t =>
+        check_cell_geometry_laws(mut t)
+    }
+}
+
+test "wide CJK and emoji in run coalescing, style boundaries, line wrap, mid-cell overwrite, and bleed split" {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+
+    // 1. Mixed ASCII, CJK, and emoji (single-scalar, skin-tone, ZWJ, regional flag)
+    //    across explicit style boundaries on a 24-col row.
+    let term: vt.Terminal = vt.Terminal.new(6u64, 24u64)
+    term.set_palette(ser.to_palette())
+    term.feed_str("\x1b[31ma\x1b[32m日\x1b[33m🚀\x1b[34m👍🏽\x1b[35m👨‍👩‍👧‍👦\x1b[36m🇯🇵\x1b[0mz")
+
+    let r0: Vec<StyledRun> = coalesce_row(term, 0u64, pal, false)
+    assert r0.len() == 7u64
+    // Runs must be strictly contiguous with exact 1-col / 2-col spans and zero gaps/overlaps.
+    assert r0[0].start_col == 0u64 && r0[0].end_col == 1u64 && r0[0].text == "a"
+    assert r0[1].start_col == 1u64 && r0[1].end_col == 3u64 && r0[1].text == "日"
+    assert r0[2].start_col == 3u64 && r0[2].end_col == 5u64 && r0[2].text == "🚀"
+    assert r0[3].start_col == 5u64 && r0[3].end_col == 7u64 && r0[3].text == "👍🏽"
+    assert r0[4].start_col == 7u64 && r0[4].end_col == 9u64 && r0[4].text == "👨‍👩‍👧‍👦"
+    assert r0[5].start_col == 9u64 && r0[5].end_col == 11u64 && r0[5].text == "🇯🇵"
+    assert r0[6].start_col == 11u64 && r0[6].end_col == 12u64 && r0[6].text == "z"
+
+    // 2. Wide cell split across a line-wrap boundary (WideHead spacer at col 4 on 5-col row).
+    let narrow: vt.Terminal = vt.Terminal.new(4u64, 5u64)
+    narrow.set_palette(ser.to_palette())
+    narrow.feed_str("abcd日")
+    assert narrow.cell(0u64, 4u64).width() is .WideHead
+    assert narrow.cell(1u64, 0u64).width() is .Wide
+    assert narrow.cell(1u64, 1u64).width() is .WideTail
+
+    // Default bg: trailing WideHead spacer is trimmed as a no-op blank.
+    let w0: Vec<StyledRun> = coalesce_row(narrow, 0u64, pal, false)
+    assert w0.len() == 1u64
+    assert w0[0].start_col == 0u64 && w0[0].end_col == 4u64 && w0[0].text == "abcd"
+    let w1: Vec<StyledRun> = coalesce_row(narrow, 1u64, pal, false)
+    assert w1.len() == 1u64
+    assert w1[0].start_col == 0u64 && w1[0].end_col == 2u64 && w1[0].text == "日"
+
+    // Colored bg: the WideHead spacer at col 4 does NOT inherit the active SGR
+    // background - vt gives it the default style (verified: style_at(2,4).bg is
+    // PackedColor 0 while col 0 is the blue). coalesce_row therefore trims it as a
+    // no-op blank and the run spans [0, 4), not [0, 5).
+    narrow.feed_str("\x1b[3;1H\x1b[44mabcd🚀\x1b[0m")
+    let w2: Vec<StyledRun> = coalesce_row(narrow, 2u64, pal, false)
+    assert w2.len() == 1u64
+    assert w2[0].start_col == 0u64 && w2[0].end_col == 4u64
+    assert w2[0].style.bg == rgb_to_ui(ser.ansi[4])
+    assert narrow.style_at(2u64, 4u64).bg != narrow.style_at(2u64, 0u64).bg
+    let w3: Vec<StyledRun> = coalesce_row(narrow, 3u64, pal, false)
+    assert w3.len() == 1u64
+    assert w3[0].start_col == 0u64 && w3[0].end_col == 2u64 && w3[0].text == "🚀"
+    assert w3[0].style.bg == rgb_to_ui(ser.ansi[4])
+
+    // 3. Overwriting the right half (WideTail) or left half (Wide) of an existing wide cell
+    //    with a different style splits cleanly without orphaned tails or shifted columns.
+    let split_term: vt.Terminal = vt.Terminal.new(3u64, 12u64)
+    split_term.set_palette(ser.to_palette())
+    split_term.feed_str("\x1b[31m日本🚀\x1b[0m")
+    // Overwrite col 1 (WideTail of 日) with green 'X' -> col 0 blank, col 1 'X', cols 2..4 '本', cols 4..6 '🚀'.
+    split_term.feed_str("\x1b[1;2H\x1b[32mX")
+    // Overwrite col 2 (left half of 本) with blue 'Y' -> col 2 'Y', col 3 blank, cols 4..6 '🚀'.
+    split_term.feed_str("\x1b[1;3H\x1b[34mY")
+    // Overwrite col 5 (WideTail of 🚀) with yellow 'Z' -> col 4 blank, col 5 'Z'.
+    split_term.feed_str("\x1b[1;6H\x1b[33mZ")
+
+    let sr: Vec<StyledRun> = coalesce_row(split_term, 0u64, pal, false)
+    let prev_end: u64 = 0u64
+    for run in sr {
+        assert run.start_col >= prev_end
+        assert run.end_col > run.start_col
+        assert run.end_col <= 12u64
+        prev_end = run.end_col
+    }
+    // Verify exact column ownership for 'X' (col 1), 'Y' (col 2), 'Z' (col 5).
+    let found_x: bool = false
+    let found_y: bool = false
+    let found_z: bool = false
+    for run in sr {
+        if run.start_col == 1u64 && run.end_col == 2u64 && run.text == "X" && run.style.fg == rgb_to_ui(ser.ansi[2]) {
+            found_x = true
+        }
+        if run.start_col == 2u64 && run.end_col == 3u64 && run.text == "Y" && run.style.fg == rgb_to_ui(ser.ansi[4]) {
+            found_y = true
+        }
+        if run.start_col == 5u64 && run.end_col == 6u64 && run.text == "Z" && run.style.fg == rgb_to_ui(ser.ansi[3]) {
+            found_z = true
+        }
+    }
+    assert found_x && found_y && found_z
+
+    // 4. Wide cell inside a single StyledRun split across calm vs bleeding cells in paint_run_with_bleed.
+    let bleed_term: vt.Terminal = vt.Terminal.new(3u64, 16u64)
+    bleed_term.set_palette(ser.to_palette())
+    bleed_term.feed_str("日本a")
+    let cache: PerfusionCache = PerfusionCache.new()
+    assert cache.sync_and_clear(mut bleed_term, pal, 100_000_000u64, true) == true
+    assert !cache.has_active_bleed()
+
+    // Overwrite cols 2..4 with a fresh wide emoji while col 0..2 ('日') and col 4 ('a') stay calm,
+    // all sharing the identical default ResolvedStyle (single coalesced StyledRun).
+    bleed_term.feed_str("\x1b[1;3H🚀")
+    assert cache.sync_and_clear(mut bleed_term, pal, 200_000_000u64, true) == true
+    assert cache.row_runs[0].runs.len() == 1u64
+    assert cache.row_runs[0].runs[0].start_col == 0u64
+    assert cache.row_runs[0].runs[0].end_col == 5u64
+    assert cache.row_runs[0].runs[0].text == "日🚀a"
+    assert cache.bleed_started_at(0u64, 0u64).is_none()
+    assert cache.bleed_started_at(0u64, 2u64) == .Some(200_000_000u64)
+    assert cache.bleed_started_at(0u64, 4u64).is_none()
+
+    // Paint through ui.Scene to exercise paint_run_with_bleed across the calm->bleed->calm wide boundary.
+    let m: CellMetrics = CellMetrics {
+        cell_width: 10.0f32,
+        cell_height: 20.0f32,
+        baseline: 15.0f32,
+        font_size: 14.0f32,
+    }
+    let opts: PerfusionOptions = PerfusionOptions {
+        origin_x: 8.0f32,
+        origin_y: 8.0f32,
+        metrics: m,
+        focused: true,
+        blink_on: true,
+        cursor_alpha: 1.0f32,
+        bleed_now_ns: 240_000_000u64,
+        motion: .Full,
+        selection_bg: rgb_to_ui(ser.selection_bg),
+        selection_fg: rgb_to_ui(ser.selection_fg),
+        scale: 1.0f32,
+    }
+    let scene: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 300.0f32, 120.0f32)
+    let fake: ui.FakeShell = ui.FakeShell {}
+    let text_eng: ui.OutlineText = ui.OutlineText {}
+    let dummy: () = ()
+    let _ = scene.step_with(dummy, mut fake, text_eng) { _, mut v =>
+        draw_viewport_cached(mut v, cache, bleed_term, pal, opts)
+    }
+    assert fake.presented == 1u64
+    // `FakeShell.runs` counts shaped runs from text WIDGETS (`v.text`); perfuse
+    // draws the grid with `paint_text`/`paint_rect` marks instead, which the fake
+    // records as quads. Measured here: runs=0, quads=4. Asserting runs>0 would be
+    // asserting the wrong counter, not a real defect - the frame did paint.
+    assert fake.quads > 0u64
+}
+
+test "selection across soft-wrapped lines and across the clot/live-screen boundary" {
+    let m: CellMetrics = CellMetrics {
+        cell_width: 10.0f32,
+        cell_height: 20.0f32,
+        baseline: 15.0f32,
+        font_size: 14.0f32,
+    }
+    let cfg: vt.Config = vt.Config {
+        size: vt.GridSize { rows: 4u64, cols: 10u64 },
+        scrollback: .Lines(50u64),
+        color_scheme: .Dark,
+    }
+    let term: vt.Terminal = vt.Terminal.with_config(cfg)
+
+    // abs_row 0: "HEADER" (hard break)
+    // abs_row 1: "0123456789" (soft-wrapped -> abs_row 2)
+    // abs_row 2: "abcdefghij" (soft-wrapped -> abs_row 3)
+    // abs_row 3: "KLMNO" (hard break)
+    // abs_row 4: "TAIL1" (hard break)
+    // abs_row 5: "TAIL2" (live cursor row)
+    // Total 6 rows, 4 visible -> scrollback_len == 2 (clot = abs_rows 0..1, live = abs_rows 2..5).
+    term.feed_str("HEADER\r\n")
+    term.feed_str("0123456789abcdefghijKLMNO\r\n")
+    term.feed_str("TAIL1\r\nTAIL2")
+
+    assert term.scrollback_len() == 2u64
+    assert term.viewport_offset() == 0u64
+    assert term.row_wrapped(0u64) // live row 0 = abs_row 2 ("abcdefghij") wraps into abs_row 3
+
+    // 1. Forward Char selection straddling clot (abs_row 1 col 4) -> live screen (abs_row 3 col 2)
+    //    across TWO soft-wrapped rows.
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 1u64, col: 4u64 },
+        focus: vt.AbsPoint { abs_row: 3u64, col: 2u64 },
+        kind: .Char,
+    })
+    // Soft-wrapped rows must join cleanly without inserting spurious newlines.
+    assert term.selected_text() == "456789abcdefghijKLM"
+
+    // At live bottom (vp_top = 2): clot row 1 is culled; only abs_row 2 (vp 0) and abs_row 3 (vp 1) paint.
+    let r_live: Vec<ui.Rect> = selection_rects(term, 8.0f32, 12.0f32, m)
+    assert r_live.len() == 2u64
+    assert r_live[0].x == 8.0f32 && r_live[0].y == 12.0f32 && r_live[0].w == 100.0f32 && r_live[0].h == 20.0f32
+    assert r_live[1].x == 8.0f32 && r_live[1].y == 32.0f32 && r_live[1].w == 30.0f32 && r_live[1].h == 20.0f32
+
+    // Scroll 1 line up into clot (vp_top = 1): selection spans clot vp_row 0 AND live vp_rows 1..2.
+    term.scroll(.Delta(1i64))
+    assert viewport_top_abs_row(term) == 1u64
+    let r_straddle: Vec<ui.Rect> = selection_rects(term, 8.0f32, 12.0f32, m)
+    assert r_straddle.len() == 3u64
+    // vp_row 0 (clot abs_row 1): cols 4..10 -> x=48, w=60
+    assert r_straddle[0].x == 48.0f32 && r_straddle[0].y == 12.0f32 && r_straddle[0].w == 60.0f32
+    // vp_row 1 (live abs_row 2): cols 0..10 -> x=8, w=100
+    assert r_straddle[1].x == 8.0f32 && r_straddle[1].y == 32.0f32 && r_straddle[1].w == 100.0f32
+    // vp_row 2 (live abs_row 3): cols 0..3 -> x=8, w=30
+    assert r_straddle[2].x == 8.0f32 && r_straddle[2].y == 52.0f32 && r_straddle[2].w == 30.0f32
+
+    // Reversed Char selection (anchor in live screen, focus in clot) produces identical text & rects.
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 3u64, col: 2u64 },
+        focus: vt.AbsPoint { abs_row: 1u64, col: 4u64 },
+        kind: .Char,
+    })
+    assert term.selected_text() == "456789abcdefghijKLM"
+    let r_rev: Vec<ui.Rect> = selection_rects(term, 8.0f32, 12.0f32, m)
+    assert r_rev.len() == 3u64
+    assert r_rev[0].x == 48.0f32 && r_rev[0].w == 60.0f32
+    assert r_rev[1].x == 8.0f32 && r_rev[1].w == 100.0f32
+    assert r_rev[2].x == 8.0f32 && r_rev[2].w == 30.0f32
+
+    // 2. Selection crossing a hard break (abs_row 0 -> abs_row 2) preserves the hard newline
+    //    while still joining the soft-wrapped boundary (abs_row 1 -> abs_row 2).
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 0u64, col: 0u64 },
+        focus: vt.AbsPoint { abs_row: 2u64, col: 3u64 },
+        kind: .Char,
+    })
+    assert term.selected_text() == "HEADER\n0123456789abcd"
+
+    // 3. Block selection straddling clot (abs_row 1) and live screen (abs_row 2), cols 2..=5.
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 1u64, col: 5u64 },
+        focus: vt.AbsPoint { abs_row: 2u64, col: 2u64 },
+        kind: .Block,
+    })
+    let r_blk: Vec<ui.Rect> = selection_rects(term, 0.0f32, 0.0f32, m)
+    assert r_blk.len() == 2u64
+    assert r_blk[0].x == 20.0f32 && r_blk[0].y == 0.0f32 && r_blk[0].w == 40.0f32
+    assert r_blk[1].x == 20.0f32 && r_blk[1].y == 20.0f32 && r_blk[1].w == 40.0f32
+
+    // 4. Scrolling changes frame_stamp even with the same selection active.
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+    let cache: PerfusionCache = PerfusionCache.new()
+    let _ = cache.sync_and_clear(mut term, pal)
+    let opts: PerfusionOptions = PerfusionOptions {
+        metrics: m,
+        motion: .Still,
+        selection_bg: rgb_to_ui(ser.selection_bg),
+        selection_fg: rgb_to_ui(ser.selection_fg),
+    }
+    let s_mid: u64 = frame_stamp(cache, term, opts)
+    term.scroll(.Top)
+    let _ = cache.sync_and_clear(mut term, pal)
+    let s_top: u64 = frame_stamp(cache, term, opts)
+    assert s_mid != s_top
+}
