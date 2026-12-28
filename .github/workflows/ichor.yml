@@ -15,23 +15,30 @@ concurrency:
 
 jobs:
   test:
-    name: Check, test and build (macOS arm64)
-    runs-on: macos-15
+    name: Check, test and build (Linux x86_64)
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Install Linux build and test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang lld tmux libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libharfbuzz-dev libfontconfig1-dev libfreetype-dev libdbus-1-dev
+
       - name: Install Blood
         env:
           VERSION: 0.0.25
-          SHA256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+          SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
         run: |
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --retry 3 --output blood.tar.gz \
-            "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-macos-arm64.tar.gz"
-          echo "$SHA256  blood.tar.gz" | shasum -a 256 -c -
+            "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz"
+          echo "$SHA256  blood.tar.gz" | sha256sum --check -
           mkdir -p "$HOME/.blood/bin"
           tar -xzf blood.tar.gz -C "$HOME/.blood/bin"
 
@@ -52,12 +59,8 @@ jobs:
       - name: Run uncached tests with tmux
         env:
           BLOOD_NO_VERDICT_CACHE: "1"
-          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
-          if ! command -v tmux >/dev/null; then
-            brew install tmux
-          fi
           tmux -V
           export ICHOR_TEST_TMUX="$(command -v tmux)"
           blood test --frozen
