@@ -2443,7 +2443,7 @@ test "window title updates from OSC title symptoms and reflexes control font, cl
 }
 
 test "pumping a live vein requests redraw when bytes arrive and clamps flatlined last vein" {
-    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let args: Vec<str> = Vec.new<str>()
         args.push("hello-heart-pump")
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
@@ -2475,6 +2475,9 @@ test "pumping a live vein requests redraw when bytes arrive and clamps flatlined
             if cmds_has_quit(mut cmds) {
                 saw_quit = true
             }
+            // EOF can arrive before waitpid reports exit. Once the PTY stops
+            // blocking, yield between pumps as the window timer would.
+            if !body.should_quit { std.time.sleep(std.time.millis(2i64)) }
             attempts += 1u64
         }
 

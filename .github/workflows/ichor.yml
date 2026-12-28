@@ -1,0 +1,72 @@
+name: Test Ichor
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ichor-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Check, test and build (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang lld tmux libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libharfbuzz-dev libfontconfig1-dev libfreetype-dev libdbus-1-dev
+
+      - name: Install Blood
+        env:
+          VERSION: 0.0.25
+          SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz"
+          echo "$SHA256  blood.tar.gz" | sha256sum --check -
+          mkdir -p "$HOME/.blood/bin"
+          tar -xzf blood.tar.gz -C "$HOME/.blood/bin"
+
+      - name: Prepare locked dependencies
+        run: |
+          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+          test "$(command -v clang)" = /usr/bin/clang
+          blood version
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood load . --frozen
+
+      - name: Check
+        run: |
+          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+          blood check --frozen
+
+      - name: Run uncached tests with tmux
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: |
+          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+          tmux -V
+          export ICHOR_TEST_TMUX="$(command -v tmux)"
+          blood test --frozen
+
+      - name: Build native executable
+        run: |
+          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+          blood build --frozen
+          test -x ./ichor
