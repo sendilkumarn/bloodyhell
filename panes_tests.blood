@@ -1,0 +1,79 @@
+namespace ichor.panes
+
+priv fn sample() -> Layout {
+    let l = Layout.new()
+    l.add(10u64)
+    l.add(20u64)
+    l.split(10u64, 30u64, true)
+    l.split(30u64, 40u64, false)
+    l
+}
+
+test "panes nested splits hit test and directional focus stay in one tab" {
+    let l = sample()
+    assert l.count() == 2u64
+    assert l.selected(0u64) == 40u64
+    assert l.selected(1u64) == 20u64
+    let f = l.frame(10u64, 806.0f32, 606.0f32)
+    assert f.panes.len() == 3u64 && f.dividers.len() == 2u64
+    assert f.hit(399.0f32, 500.0f32) == 10u64
+    assert f.hit(400.0f32, 500.0f32) == 0u64
+    assert f.hit(406.0f32, 299.0f32) == 30u64
+    assert f.hit(406.0f32, 306.0f32) == 40u64
+    assert f.hit(806.0f32, 306.0f32) == 0u64
+    assert l.neighbor(10u64, 1i64, 0i64) == 30u64
+    assert l.neighbor(30u64, 0i64, 1i64) == 40u64
+    assert l.neighbor(40u64, 0i64, -1i64) == 30u64
+    assert l.neighbor(40u64, -1i64, 0i64) == 10u64
+    assert l.neighbor(40u64, 1i64, 0i64) == 40u64
+    l.focus(30u64)
+    l.toggle(30u64)
+    assert l.maximized(30u64)
+    assert l.frame(30u64, 806.0f32, 606.0f32).hit(0.0f32, 0.0f32) == 30u64
+    l.toggle(30u64)
+    assert l.frame(30u64, 806.0f32, 606.0f32).panes.len() == 3u64
+}
+
+test "panes drag uses local bounds and survives snapshot ID remapping" {
+    let l = sample()
+    let f = l.frame(40u64, 806.0f32, 606.0f32)
+    if f.divider(700.0f32, 303.0f32) is .Some(d) {
+        l.drag(d, 700.0f32, 453.0f32)
+    }
+    assert l.frame(40u64, 806.0f32, 606.0f32).hit(700.0f32, 420.0f32) == 30u64
+    l.toggle(40u64)
+    let before = Vec.new<u64>()
+    let after = Vec.new<u64>()
+    for i in 1u64..=4u64 {
+        before.push(i * 10u64)
+        after.push(i)
+    }
+    let saved = l.save(before)
+    let restored = restore(saved, after)
+    assert restored.count() == 2u64
+    assert restored.selected(0u64) == 4u64
+    assert restored.selected(1u64) == 2u64
+    assert restored.maximized(4u64)
+    restored.toggle(4u64)
+    assert restored.frame(4u64, 806.0f32, 606.0f32).hit(700.0f32, 420.0f32) == 3u64
+    after.push(5u64)
+    assert restore(saved, after).count() == 5u64
+    assert restore("invalid", after).count() == 5u64
+}
+
+test "panes closing promotes only the sibling subtree and preserves tab order" {
+    let l = sample()
+    l.split(10u64, 50u64, false)
+    l.split(30u64, 60u64, true)
+    l.focus(40u64)
+    assert l.close(40u64) == 30u64
+    assert l.frame(30u64, 806.0f32, 606.0f32).hit(800.0f32, 500.0f32) == 60u64
+    assert l.close(30u64) == 60u64
+    assert l.close(60u64) == 10u64
+    assert l.frame(10u64, 806.0f32, 606.0f32).hit(800.0f32, 500.0f32) == 50u64
+    assert l.close(10u64) == 50u64
+    assert l.close(50u64) == 20u64
+    assert l.tab(20u64) == 0u64
+    assert l.close(20u64) == 0u64
+    assert l.count() == 0u64
+}

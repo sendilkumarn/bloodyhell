@@ -1,0 +1,60 @@
+namespace ichor.search
+
+test "search edits preserve UTF-8 boundaries and move by scalar" {
+    let s = Search {}
+    s.insert("中é")
+    assert !s.edit(.Left, ui.Mods {})
+    s.insert("xy")
+    assert s.query == "中xyé"
+    assert s.edit(.Delete, ui.Mods {})
+    assert s.edit(.Backspace, ui.Mods {})
+    assert s.query == "中x"
+    assert !s.edit(.Home, ui.Mods {})
+    assert s.edit(.Delete, ui.Mods {})
+    assert s.query == "x"
+    assert !s.edit(.End, ui.Mods {})
+    assert s.edit(.Backspace, ui.Mods { cmd: true })
+    assert s.query.is_empty()
+}
+
+namespace ichor.heart
+
+test "search captures input, reveals history, navigates veins and toggles regex and case" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m = ichor.marrow.Marrow.default()
+        let veins = Vec.new<ichor.vein.Vein>()
+        let a = ichor.vein.build_terminal(m, 3u64, 32u64)
+        a.feed_str("中Cat123\r\nline\r\nline\r\nline\r\nline")
+        let z = ichor.vein.build_terminal(m, 3u64, 32u64)
+        z.feed_str("cat456")
+        veins.push(ichor.vein.Vein.new(move a, .None))
+        veins.push(ichor.vein.Vein.new(move z, .None))
+        let b = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds = ui.Cmds.new<Signal>()
+        let cmd = ui.Mods { cmd: true }
+        let shift = ui.Mods { cmd: true, shift: true }
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: cmd, repeat: false }, mut cmds)
+        on(mut b, .TextInput("cat"), mut cmds)
+        assert b.search.count == 1u64
+        assert b.veins[0].terminal.viewport_offset() > 0u64
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: shift, repeat: false }, mut cmds)
+        assert b.search.count == 2u64
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.active_vein == 1u64
+        on(mut b, .KeyDown { key: .Enter, mods: shift, repeat: false }, mut cmds)
+        assert b.active_vein == 0u64
+        on(mut b, .KeyDown { key: .Char { ch: 114u32 }, mods: cmd, repeat: false }, mut cmds)
+        on(mut b, .TransfuseText("[0-9]+"), mut cmds)
+        assert b.search.count == 2u64
+        assert b.search.groups[0].matches[0].start_col == 2u64
+        assert b.search.groups[0].matches[0].end_col == 8u64
+        on(mut b, .KeyDown { key: .Char { ch: 105u32 }, mods: cmd, repeat: false }, mut cmds)
+        assert b.search.count == 1u64
+        assert b.active_vein == 1u64
+        on(mut b, .TextInput("["), mut cmds)
+        assert b.search.invalid && b.search.count == 0u64
+        on(mut b, .KeyDown { key: .Escape, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert !b.search.open
+        Body.clamp_all(move b)
+    }
+}

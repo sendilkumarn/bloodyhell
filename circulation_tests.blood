@@ -145,3 +145,13 @@ test "snapshot byte limit includes JSON overhead and leaves the last good save i
         assert load(dir).is_none()
     }
 }
+
+test "pre-split session JSON still restores as ordinary tabs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let file = tmp.join("session.json")?
+        std.sys.write_text(file, "{\"version\":1,\"active\":0,\"tabs\":[{\"cwd\":\"/tmp\",\"text\":\"legacy\"}]}")?
+        assert load(tmp.path()).is_some()
+    }
+}

@@ -1,0 +1,46 @@
+namespace ichor.quick
+
+priv const SUMMON_ID: u32 = 1u32
+priv const MAC_SPACE: u32 = 49u32
+
+/// The host sends the registered ID with empty modifiers, even when the
+/// terminal has lost focus and the window is ordered out.
+pub fn key() -> ui.KeyIn {
+    .Hotkey { id: SUMMON_ID }
+}
+
+/// Called once when the quick workspace opens. Keep native resize handles by
+/// raising a standard window. The host releases its hotkeys on window close.
+pub fn install(mut win: ui.Window) needs { ui.WindowHost, std.sys.Stdio } {
+    if !win.register_hotkey(SUMMON_ID, MAC_SPACE, ui.Mods { ctrl: true, opt: true }) {
+        std.sys.Stdio.eprintln("ichor: cannot register Control-Option-Space, leaving Quick Terminal as a regular window")
+        return
+    }
+    if !win.set_window_level(.Floating) {
+        std.sys.Stdio.eprintln("ichor: Quick Terminal shortcut active, floating window level unavailable")
+    }
+}
+
+priv fn draw(_shown: bool, mut v: ui.View<bool>) {
+    v.col("terminal", ui.Box.fill()) { mut v =>
+        v.key(key(), ui.Mods {}, true)
+    }
+}
+
+priv fn toggle(mut shown: bool, move msg: bool, move cmds: ui.Cmds<bool>) -> ui.Cmds<bool> {
+    if msg { shown = !shown }
+    move cmds
+}
+
+test "Quick Terminal responds only to its own global hotkey, twice without rebuilding the scene" {
+    let scene = ui.Scene.open<bool>(16u64, 320.0f32, 180.0f32)
+    let fake = ui.FakeShell {}
+    let visible = true
+    let _ = scene.step_with(visible, mut fake, ui.OutlineText {}, draw)
+    scene.input_with(mut visible, ui.Input.Key { key: .Hotkey { id: 2u32 } }, draw, toggle)
+    assert visible
+    scene.input_with(mut visible, ui.Input.Key { key: .Hotkey { id: SUMMON_ID } }, draw, toggle)
+    assert !visible
+    scene.input_with(mut visible, ui.Input.Key { key: .Hotkey { id: SUMMON_ID } }, draw, toggle)
+    assert visible
+}

@@ -1,0 +1,300 @@
+namespace ichor.search
+
+/// Each pane retains the VT core's display coordinates, ordered by absolute row.
+pub struct Results {
+    pub id: u64,
+    pub generation: u64,
+    pub first: u64,
+    pub matches: Vec<vt.SearchMatch>,
+}
+
+pub struct Search {
+    pub open: bool = false,
+    pub all: bool = false,
+    pub exact: bool = false,
+    pub pattern: bool = false,
+    pub invalid: bool = false,
+    pub query: str = "",
+    pub caret: u64 = 0u64,
+    pub groups: Vec<Results> = Vec.new<Results>(),
+    pub count: u64 = 0u64,
+    pub current: u64 = 0u64,
+    pub pending_paste: bool = false,
+    pub bar_above: bool = false,
+}
+
+pub fn Search.insert(mut s: Search, text: str) {
+    let line: str = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let start: u64 = s.caret
+    let before: str = s.query[0u64..start].clone()
+    let after: str = s.query[start..s.query.len()].clone()
+    s.query = "$before$line$after"
+    s.caret += line.len()
+}
+
+priv fn next_boundary(q: str, i: u64) -> u64 {
+    if i == q.len() { return i }
+    let j: u64 = i + 1u64
+    while j < q.len() && !q.is_char_boundary(j) { j += 1u64 }
+    j
+}
+
+/// Return whether the result set must be rebuilt.
+pub fn Search.edit(mut s: Search, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let i: u64 = s.caret
+    let prev: u64 = if i == 0u64 { 0u64 } else { s.query.floor_char_boundary(i - 1u64) }
+    let next: u64 = next_boundary(s.query, i)
+    match key {
+        .Home => { s.caret = 0u64 },
+        .End => { s.caret = s.query.len() },
+        .Left => { s.caret = if mods.cmd { 0u64 } else { prev } },
+        .Right => { s.caret = if mods.cmd { s.query.len() } else { next } },
+        .Backspace | .Delete => {
+            let from: u64 = if key is .Delete { i } else if mods.cmd { 0u64 } else { prev }
+            let to: u64 = if key is .Delete { next } else { i }
+            let left: str = s.query[0u64..from].clone()
+            let right: str = s.query[to..s.query.len()].clone()
+            s.query = "$left$right"
+            s.caret = from
+            return true
+        },
+        .Char { ch } => {
+            if mods.cmd {
+                if ch == 105u32 { s.exact = !s.exact; return true }
+                if ch == 114u32 { s.pattern = !s.pattern; return true }
+                if ch == 118u32 { s.pending_paste = true }
+            } else if !mods.ctrl && ch >= 32u32 && ch <= 1114111u32 && !(ch >= 55296u32 && ch <= 57343u32) {
+                s.insert(std.text.from_scalar(ch))
+                return true
+            }
+        },
+        .Space => { s.insert(" "); return true },
+        _ => {},
+    }
+    false
+}
+
+pub fn Search.advance(mut s: Search, reverse: bool) {
+    if s.count == 0u64 { return }
+    if reverse {
+        s.current = if s.current == 0u64 { s.count - 1u64 } else { s.current - 1u64 }
+    } else {
+        s.current = (s.current + 1u64) % s.count
+    }
+}
+
+priv fn pattern_rows(m: regex.Matcher, mut t: vt.Terminal) -> Vec<vt.SearchMatch> {
+    let out: Vec<vt.SearchMatch> = Vec.new<vt.SearchMatch>()
+    // row_text addresses the viewport, so temporarily expose the live rows too.
+    let offset: u64 = t.viewport_offset()
+    if offset > 0u64 { t.scroll(.Bottom) }
+    let sb: u64 = t.scrollback_len()
+    let total: u64 = sb + t.size().rows
+    let row: u64 = 0u64
+    while row < total {
+        let line: str = if row < sb { t.scrollback_row_text(row) } else { t.row_text(row - sb) }
+        let spans = regex.find_all(m, line)
+        let col: u64 = 0u64
+        let byte: u64 = 0u64
+        let j: u64 = 0u64
+        while j < spans.len() {
+            let span: regex.Span = std.buf.get<regex.Span>(spans, j)
+            j += 1u64
+            if span.lo == span.hi || !line.is_char_boundary(span.lo) || !line.is_char_boundary(span.hi) { continue }
+            let start: u64 = col + std.text.str_width_range(line, byte, span.lo)
+            col = start + std.text.str_width_range(line, span.lo, span.hi)
+            byte = span.hi
+            if col > start {
+                out.push(vt.SearchMatch { abs_row: row, start_col: start, end_col: col })
+            }
+        }
+        row += 1u64
+    }
+    if offset > 0u64 { t.scroll(.Delta(offset.to_i64())) }
+    out
+}
+
+pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u64>, active: u64) {
+    s.groups.clear()
+    s.count = 0u64
+    s.current = 0u64
+    s.invalid = false
+    if s.query.is_empty() { return }
+    let compiled: Option<regex.Matcher> = .None
+    if s.pattern {
+        let pattern: str = if s.exact { s.query.clone() } else { "(?i)${s.query}" }
+        let matcher: regex.Matcher = try {
+            regex.Matcher.compile(pattern, regex.CompileOptions {})?
+        } catch {
+            _ => { s.invalid = true; return },
+        }
+        compiled = .Some(move matcher)
+    }
+    let i: u64 = 0u64
+    while i < veins.len() {
+        if i == active || s.all {
+            let matches: Vec<vt.SearchMatch> = if compiled is .Some(m) {
+                pattern_rows(m, mut veins[i].terminal)
+            } else if s.exact {
+                veins[i].terminal.find_all(s.query)
+            } else if veins[i].terminal.is_alt_screen() {
+                vt.search_find_all_icase(veins[i].terminal.alt, s.query)
+            } else {
+                vt.search_find_all_icase(veins[i].terminal.primary, s.query)
+            }
+            let first: u64 = s.count
+            s.count += matches.len()
+            if i == active && matches.len() > 0u64 { s.current = s.count - 1u64 }
+            s.groups.push(Results {
+                id: ids[i], generation: veins[i].terminal.generation,
+                first, matches: move matches,
+            })
+        }
+        i += 1u64
+    }
+}
+
+pub fn Search.target(s: Search) -> Option<(u64, u64)> {
+    for g in s.groups {
+        if s.current >= g.first && s.current - g.first < g.matches.len() {
+            return .Some((g.id, g.matches[s.current - g.first].abs_row))
+        }
+    }
+    .None
+}
+
+pub fn reveal(mut t: vt.Terminal, row: u64) -> bool {
+    let top: u64 = ichor.perfuse.viewport_top_abs_row(t)
+    let rows: u64 = t.size().rows
+    if row < top || row >= top + rows {
+        let middle: u64 = rows / 2u64
+        let wanted: u64 = if row > middle { row - middle } else { 0u64 }
+        t.scroll(.Delta(top.to_i64() - wanted.to_i64()))
+    }
+    row + 2u64 >= ichor.perfuse.viewport_top_abs_row(t) + rows
+}
+
+pub fn highlight<S>(mut v: ui.View<S>, s: Search, id: u64, t: vt.Terminal, opts: ichor.perfuse.PerfusionOptions, fg: ui.Color) {
+    if !s.open { return }
+    let top: u64 = ichor.perfuse.viewport_top_abs_row(t)
+    let size: vt.GridSize = t.size()
+    let m: ichor.perfuse.CellMetrics = opts.metrics
+    for g in s.groups {
+        if g.id != id { continue }
+        // Skip history without walking every match on each animation frame.
+        let lo: u64 = 0u64
+        let hi: u64 = g.matches.len()
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2u64
+            if g.matches[mid].abs_row < top { lo = mid + 1u64 } else { hi = mid }
+        }
+        while lo < g.matches.len() {
+            let hit: vt.SearchMatch = g.matches[lo]
+            if hit.abs_row >= top + size.rows { break }
+            let selected: bool = g.first + lo == s.current
+            lo += 1u64
+            if hit.end_col > size.cols { continue }
+            let x: f32 = opts.origin_x + hit.start_col.to_f32() * m.cell_width
+            let y: f32 = opts.origin_y + (hit.abs_row - top).to_f32() * m.cell_height
+            let w: f32 = (hit.end_col - hit.start_col).to_f32() * m.cell_width
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x, y, w, h: m.cell_height },
+                fill: fg.with_alpha(if selected { 0.32f32 } else { 0.15f32 }),
+            })
+            if selected {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x, y: y + m.cell_height - 2.0f32, w, h: 2.0f32 }, fill: fg,
+                })
+            }
+        }
+    }
+}
+
+pub fn bar<S>(mut v: ui.View<S>, s: Search, width: f32, height: f32, m: ichor.perfuse.CellMetrics, faces: ichor.perfuse.FontFaces, bg: ui.Color, fg: ui.Color) {
+    if !s.open { return }
+    let h: f32 = m.cell_height + 10.0f32
+    let y: f32 = if s.bar_above { 0.0f32 } else { height - h }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0f32, y, w: width, h }, fill: fg })
+    let scope: str = if s.all { "All" } else { "Find" }
+    let mode: str = if s.pattern { "regex" } else { "literal" }
+    let case_label: str = if s.exact { "Aa" } else { "aa" }
+    let number: u64 = if s.count == 0u64 { 0u64 } else { s.current + 1u64 }
+    let status: str = if s.invalid { "Invalid regex" } else { "$number/${s.count}" }
+    let prefix: str = "$scope  $status  $case_label $mode  "
+    let available: f32 = (width - 16.0f32) / m.cell_width - std.text.str_width(prefix).to_f32() - 2.0f32
+    let start: u64 = s.caret
+    let cells: f32 = 0.0f32
+    while start > 0u64 {
+        let prev: u64 = s.query.floor_char_boundary(start - 1u64)
+        cells += std.text.str_width_range(s.query, prev, start).to_f32()
+        if cells > available { break }
+        start = prev
+    }
+    let left: str = s.query[start..s.caret].clone()
+    let right: str = s.query[s.caret..s.query.len()].clone()
+    let hint: str = if s.query.is_empty() { "  ⌘I case   ⌘R regex   ↵ next   Esc close" } else { "" }
+    let _ = v.paint_text("$prefix$left│$right$hint", ui.PaintText {
+        at: ui.Rect { x: 8.0f32, y: y + 5.0f32, w: width, h: m.cell_height },
+        color: bg, font: ui.Font.sized(m.font_size, faces.regular),
+    })
+}
+
+namespace ichor.heart
+
+priv fn refresh_search(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySys, std.os.Libc } {
+    b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
+    show_search_result(mut b, mut cmds)
+}
+
+priv fn show_search_result(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySys, std.os.Libc } {
+    b.needs_redraw = true
+    let .Some((id, row)) = b.search.target() else { return }
+    let i = vein_index(b, id)
+    if i >= b.veins.len() { return }
+    focus_id(mut b, id, mut cmds)
+    b.search.bar_above = ichor.search.reveal(mut b.veins[i].terminal, row)
+    sync_active_cache(mut b)
+    // A scroll changes generation without changing the result coordinates.
+    for j in 0u64..b.search.groups.len() {
+        if b.search.groups[j].id == id {
+            b.search.groups[j].generation = b.veins[i].terminal.generation
+        }
+    }
+}
+
+// Recheck on navigation, so continuous PTY output never scans history on every frame.
+priv fn search_changed(b: Body) -> bool {
+    if b.search.all && b.search.groups.len() != b.veins.len() { return true }
+    for g in b.search.groups {
+        let i = vein_index(b, g.id)
+        if i >= b.veins.len() || (!b.search.all && i != b.active_vein) { return true }
+        if b.veins[i].terminal.generation != g.generation { return true }
+    }
+    false
+}
+
+priv fn search_key(mut b: Body, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Signal>) -> bool needs { pty.PtySys, std.os.Libc } {
+    let ch: u32 = if key is .Char { ch } { ch } else { 0u32 }
+    if mods.cmd && !mods.ctrl && !mods.opt && (ch == 102u32 || ch == 70u32) {
+        b.search.open = true
+        b.search.all = mods.shift
+        refresh_search(mut b, mut cmds)
+        return true
+    }
+    if !b.search.open { return false }
+    b.needs_redraw = true
+    if key is .Escape {
+        b.search = ichor.search.Search {}
+    } else if key is .Enter | .Up | .Down || (mods.cmd && (ch == 103u32 || ch == 71u32)) {
+        if search_changed(b) {
+            let old = b.search.current
+            b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
+            if old < b.search.count { b.search.current = old }
+        }
+        b.search.advance(key is .Up || mods.shift)
+        show_search_result(mut b, mut cmds)
+    } else if b.search.edit(key, mods) {
+        refresh_search(mut b, mut cmds)
+    }
+    true
+}

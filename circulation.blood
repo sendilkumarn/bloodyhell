@@ -13,6 +13,8 @@ pub struct Snapshot {
     pub version: u64,
     pub active: u64,
     pub tabs: Vec<Tab>,
+    pub layout: str = "",
+    pub ids: Vec<u64> = Vec.new<u64>(),
 }
 
 pub fn local_directory(raw: str) -> str {
@@ -68,7 +70,7 @@ priv const MAX_BYTES: u64 = 8388608u64
 pub const MAX_TABS: u64 = 64u64
 
 /// Refuse symlinks, shared directories and concurrent writers.
-pub fn acquire(dir: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+pub fn ensure_private(dir: str) needs { std.os.Libc } fails { std.os.Errno } {
     try {
         std.os.mkdir(dir, 448u32)?
     } catch {
@@ -80,6 +82,10 @@ pub fn acquire(dir: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno
     if std.sys.stat_mode(st) & 0xF03Fu16 != 0x4000u16 || std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
         fail std.os.Errno { code: std.os.EACCES }
     }
+}
+
+pub fn acquire(dir: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    ensure_private(dir)?
     std.os.lock_file("$dir/session.lock")?
 }
 

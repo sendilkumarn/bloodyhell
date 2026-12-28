@@ -574,7 +574,7 @@ test "recovery opens fresh shells in tab order and keeps the selected tab and hi
 
 test "snapshot omits alternate screen content and retains the other tab's primary history" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
-        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { save_session: true }
         let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
         let primary: vt.Terminal = ichor.vein.build_terminal(m, 3u64, 40u64)
         primary.feed_str("oldest\r\nsecond\r\nthird\r\nlatest")
@@ -635,5 +635,90 @@ test "tmux recovery orders sparse IDs numerically and only explicit tab close st
         assert survivors.len() == 1u64 && survivors[0] == 10u64
         let other: [str; 3] = ["has-session", "-t", "=vein-02"]
         assert ichor.circulation.query(m, other).is_some()
+    }
+}
+
+test "split panes share a tab, route input locally, drag, zoom and restore in a fresh body" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let ser = ichor.serum.arterial()
+        let b = Body.new(m, ser)?
+        let cmds = ui.Cmds.new<Signal>()
+        let cmd = ui.Mods { cmd: true }
+        let shift = ui.Mods { cmd: true, shift: true }
+        on(mut b, .KeyDown { key: .Char { ch: 100u32 }, mods: cmd, repeat: false }, mut cmds)
+        assert b.layout.count() == 1u64 && b.veins.len() == 2u64
+        assert b.active_vein == 1u64
+        let half = b.veins[1].terminal.size()
+        assert half.cols == b.veins[0].terminal.size().cols
+        let r = active_rect(b)
+        assert r.x > 0.0f32
+        let cell = point_to_abs_cell(b, r.x + m.window_padding, m.window_padding)
+        assert cell == .Some(vt.AbsPoint { abs_row: 0u64, col: 0u64 })
+        on(mut b, .KeyDown { key: .Left, mods: ui.Mods { cmd: true, opt: true }, repeat: false }, mut cmds)
+        assert b.active_vein == 0u64
+        let x = b.window_w / 2.0f32
+        let y = b.window_h / 2.0f32
+        on(mut b, .PointerDown { button: .Left, clicks: 1u32, x, y, mods: ui.Mods {} }, mut cmds)
+        assert b.dragging.is_some()
+        on(mut b, .PointerMove { x: x * 1.3f32, y, mods: ui.Mods {} }, mut cmds)
+        on(mut b, .PointerUp { button: .Left, x: x * 1.3f32, y, mods: ui.Mods {} }, mut cmds)
+        assert b.dragging.is_none()
+        let wider = b.veins[0].terminal.size()
+        assert wider.cols > half.cols && b.veins[1].terminal.size().cols < half.cols
+        on(mut b, .KeyDown { key: .Enter, mods: shift, repeat: false }, mut cmds)
+        assert b.veins[0].terminal.size() == b.grid_size()
+        on(mut b, .Reflex(.ZoomPane), mut cmds)
+        assert b.veins[0].terminal.size() == wider
+        on(mut b, .KeyDown { key: .Char { ch: 68u32 }, mods: shift, repeat: false }, mut cmds)
+        assert b.veins.len() == 3u64 && b.veins[2].terminal.size().rows < wider.rows
+        b.veins[2].terminal.feed_str("unique-token")
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: shift, repeat: false }, mut cmds)
+        on(mut b, .TextInput("unique-token"), mut cmds)
+        assert b.search.count == 1u64
+        let scene = ui.Scene.open<Signal>(512u64, b.window_w, b.window_h)
+        let fake = ui.FakeShell {}
+        let _ = scene.step_with((), mut fake, ui.OutlineText {}) { _, mut view => draw(b, mut view) }
+        assert fake.presented == 1u64 && fake.runs > 0u64
+        let snap = snapshot(b)
+        assert snap.tabs[2].text.is_empty()
+        b.clamp_all()
+        let live = Vec.new<u64>()
+        let fresh = restore(m, ser, snap, live.view_of())?
+        assert fresh.layout.count() == 1u64 && fresh.active_vein == 2u64
+        assert fresh.veins[1].terminal.size().cols < half.cols
+        on(mut fresh, .Reflex(.Clamp), mut cmds)
+        assert fresh.veins.len() == 2u64 && fresh.veins[0].terminal.size() == wider
+        on(mut fresh, .Reflex(.Draw), mut cmds)
+        assert fresh.layout.count() == 2u64
+        on(mut fresh, .Reflex(.VeinAt(0u64)), mut cmds)
+        let id = fresh.active_vein_id()
+        on(mut fresh, .CloseTab(id), mut cmds)
+        assert fresh.veins.len() == 1u64 && !fresh.should_quit
+        fresh.clamp_all()
+    }
+}
+
+test "Quick Terminal hides and returns with the same active shell and contents" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m = ichor.marrow.Marrow { shell: "/bin/cat" }
+        let b = Body.new(m, ichor.serum.arterial())?
+        let cmds = ui.Cmds.new<Signal>()
+        let id = b.active_vein_id()
+        on(mut b, .ToggleQuick, mut cmds)
+        assert b.quick_visible
+        b.quick = true
+        on(mut b, .ToggleQuick, mut cmds)
+        assert !b.quick_visible && !b.should_quit
+        let _ = b.veins[0].write(b"while-hidden\n")
+        let tries = 0u64
+        while tries < 50u64 && !b.veins[0].terminal.row_text(0u64).contains("while-hidden") {
+            let _ = b.veins[0].pump_within(std.time.millis(20i64))
+            tries += 1u64
+        }
+        on(mut b, .ToggleQuick, mut cmds)
+        assert b.quick_visible && b.active_vein_id() == id
+        assert b.veins[0].terminal.row_text(0u64).contains("while-hidden")
+        b.clamp_all()
     }
 }

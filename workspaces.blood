@@ -1,0 +1,115 @@
+namespace ichor.workspace
+
+/// Names are also used as filesystem and tmux socket suffixes.
+pub fn valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 40u64 { return false }
+    for c in name.chars() {
+        if !(c >= 97u32 && c <= 122u32 || c >= 48u32 && c <= 57u32 || c == 45u32 || c == 95u32) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn directory(home: str, name: str) -> str {
+    if name.is_empty() { return "$home/.ichor" }
+    "$home/.ichor/workspace-$name"
+}
+
+pub fn names(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = Vec.new<str>()
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$home/.ichor")
+    if entries is .Some(items) {
+        for entry in items {
+            if entry.kind is .Dir && entry.name.starts_with("workspace-") {
+                let name: str = entry.name[10..entry.name.len()].clone()
+                if valid(name) { found.push(move name) }
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+test "workspace names cannot traverse directories or collide on case-insensitive disks" {
+    assert valid("api_1-dev")
+    assert !valid("Dev") && !valid("a/b") && !valid("..") && !valid("")
+    assert !valid(std.text.repeat("x", 41u64))
+    assert directory("/home", "") == "/home/.ichor"
+    assert directory("/home", "quick") == "/home/.ichor/workspace-quick"
+}
+
+test "workspace listing is sorted and excludes unrelated files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.ichor/workspace-z")?
+        std.sys.Fs.make_dir_all("/home/.ichor/workspace-api")?
+        std.sys.Fs.make_dir_all("/home/.ichor/workspace-..")?
+        std.sys.write_text("/home/.ichor/workspace-file", "ignore")?
+        let list: Vec<str> = names("/home")
+        assert list.len() == 2u64 && list[0] == "api" && list[1] == "z"
+    }
+}
+
+/// Only signal a running owner. The empty marker carries no commands or paths.
+pub fn request_focus(dir: str) -> bool needs { std.os.Libc } {
+    match try ichor.circulation.acquire(dir) {
+        .Ok(unused) => {
+            std.os.close_quiet(move unused)
+            false
+        },
+        .Err(e) => {
+            if e.code != std.os.EAGAIN { return false }
+            match try std.os.replace_file("$dir/activate", b"", .RenameOnly) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+    }
+}
+
+pub fn take_focus(dir: str) -> bool needs { std.os.Libc } {
+    match try std.os.unlink("$dir/activate") {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Cycle through other open projects in the order shown by --list-workspaces.
+pub fn cycle(home: str, current: str, backwards: bool) needs { std.os.Libc, std.sys.Fs } {
+    let list = names(home)
+    let n = list.len()
+    for i in 0u64..n {
+        if list[i] != current { continue }
+        for step in 1u64..n {
+            let at = if backwards { (i + n - step) % n } else { (i + step) % n }
+            if list[at] != "quick" && request_focus(directory(home, list[at])) { return }
+        }
+        return
+    }
+}
+
+test "workspace cycling skips closed projects and quick, notifying only the chosen owner once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        ichor.circulation.ensure_private("$home/.ichor")?
+        let first = directory(home, "a")
+        let closed = directory(home, "b")
+        let last = directory(home, "z")
+        let quick = directory(home, "quick")
+        let lock_a = ichor.circulation.acquire(first)?
+        defer std.os.close_quiet(move lock_a)
+        let lock_z = ichor.circulation.acquire(last)?
+        defer std.os.close_quiet(move lock_z)
+        let lock_q = ichor.circulation.acquire(quick)?
+        defer std.os.close_quiet(move lock_q)
+        assert !request_focus(closed)
+        cycle(home, "a", false)
+        assert take_focus(last)
+        assert !take_focus(last) && !take_focus(first) && !take_focus(quick)
+        cycle(home, "z", true)
+        assert take_focus(first)
+        assert !take_focus(closed)
+    }
+}

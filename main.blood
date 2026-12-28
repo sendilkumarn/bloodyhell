@@ -106,11 +106,38 @@ pub fn resolve_serum(m: ichor.marrow.Marrow) -> ichor.serum.Serum needs { std.sy
 /// Entry point: load marrow, resolve serum, draw the initial terminal vein,
 /// and run the native desktop window.
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let home: str = std.sys.Env.var_non_empty("HOME") ?? ""
+    let name: str = std.sys.Env.var_non_empty("ICHOR_WORKSPACE") ?? ""
+    if std.sys.Env.arg(0u64) is .Some(arg) {
+        if arg == "--list-workspaces" {
+            if home.is_empty() { return 1u8 }
+            for item in ichor.workspace.names(home) {
+                match try std.sys.Stdio.write_out(std.bytes.of_str("$item\n")) {
+                    .Err(_) => { return 1u8 },
+                    .Ok(_) => {},
+                }
+            }
+            return 0u8
+        } else if arg == "--workspace" {
+            name = std.sys.Env.arg(1u64) ?? ""
+            if name.is_empty() {
+                std.sys.Stdio.eprintln("usage: ichor --workspace NAME")
+                return 1u8
+            }
+        } else if arg == "--quick" {
+            name = "quick"
+        }
+    }
+    if !name.is_empty() && (!ichor.workspace.valid(name) || home.is_empty()) {
+        std.sys.Stdio.eprintln("ichor: workspaces require HOME and a name of 1–40 lowercase ASCII letters, digits, - or _")
+        return 1u8
+    }
     let m: ichor.marrow.Marrow = load_marrow()
+    if !name.is_empty() { m.tmux_socket = "ichor-$name" }
     let ser: ichor.serum.Serum = resolve_serum(m)
 
     provide { pty.PtySys, std.os.Libc, ui.WindowHost } {
-        let enabled: bool = m.save_session || !m.tmux_path.is_empty()
+        let enabled: bool = !name.is_empty() || m.save_session || !m.tmux_path.is_empty()
         let interactive: bool = m.shell_args.is_empty() || (m.shell_args.len() == 1u64 && m.shell_args[0] == "-l")
         if enabled && !interactive {
             std.sys.Stdio.eprintln("ichor: session recovery requires empty shell_args or -l")
@@ -121,29 +148,45 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
                 if ichor.circulation.query(m, version).is_none() {
                     std.sys.Stdio.eprintln("ichor: tmux unavailable, opening an independent shell")
                     m.tmux_path = ""
-                    return launch(m, ser, "")
+                    return launch(m, ser, "", name)
                 }
             }
-            if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-                let dir: str = "$home/.ichor"
+            if !home.is_empty() {
+                let dir: str = ichor.workspace.directory(home, name)
+                if !name.is_empty() {
+                    match try ichor.circulation.ensure_private("$home/.ichor") {
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("ichor: cannot secure workspace directory")
+                            return 1u8
+                        },
+                        .Ok(_) => {},
+                    }
+                }
                 match try ichor.circulation.acquire(dir) {
                     .Ok(lock) => {
                         defer std.os.close_quiet(move lock)
-                        return launch(m, ser, dir)
+                        return launch(m, ser, dir, name)
                     },
-                    .Err(_) => { std.sys.Stdio.eprintln("ichor: session busy or unavailable, opening an independent shell") },
+                    .Err(error) => {
+                        if !name.is_empty() {
+                            if error.code == std.os.EAGAIN && ichor.workspace.request_focus(dir) { return 0u8 }
+                            std.sys.Stdio.eprintln("ichor: workspace $name is already open or unavailable")
+                            return 1u8
+                        }
+                        std.sys.Stdio.eprintln("ichor: session busy or unavailable, opening an independent shell")
+                    },
                 }
             }
         }
         m.tmux_path = ""
-        launch(m, ser, "")
+        launch(m, ser, "", name)
     }
 }
 
-priv fn launch(m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str) -> u8
-    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, pty.PtySys, std.os.Libc, ui.WindowHost } {
+priv fn launch(m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, name: str) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, pty.PtySys, std.os.Libc, ui.WindowHost } {
     let live: Vec<u64> = ichor.circulation.live_ids(m)
-    let saved: Option<ichor.circulation.Snapshot> = if m.save_session && !dir.is_empty() {
+    let saved: Option<ichor.circulation.Snapshot> = if !dir.is_empty() {
         ichor.circulation.load(dir)
     } else { .None }
     let body_res: Result<ichor.heart.Body, std.sys.IoError> = try {
@@ -152,17 +195,28 @@ priv fn launch(m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str) -> u8
             for id in live {
                 tabs.push(ichor.circulation.Tab { cwd: "", text: "" })
             }
-            let active: u64 = if saved is .Some(s) && s.active < tabs.len() { s.active } else { 0u64 }
-            let current: ichor.circulation.Snapshot = ichor.circulation.Snapshot { version: 1u64, active, tabs: move tabs }
+            let active: u64 = 0u64
+            let layout: str = ""
+            if saved is .Some(s) && s.ids == live && s.active < tabs.len() {
+                active = s.active
+                layout = s.layout.clone()
+            }
+            let current: ichor.circulation.Snapshot = ichor.circulation.Snapshot { version: 1u64, active, layout: move layout, tabs: move tabs }
             ichor.heart.restore(m, ser, current, live.view_of())?
-        } else if saved is .Some(previous) {
+        } else if (m.save_session || !name.is_empty()) && saved is .Some(previous) {
             ichor.heart.restore(m, ser, previous, live.view_of())?
         } else {
             ichor.heart.Body.new(m, ser)?
         }
     }
     match move body_res {
-        .Ok(body) => ichor.heart.run(move body, dir),
+        .Ok(body) => {
+            body.workspace = name.clone()
+            if !name.is_empty() { body.launch_dir = std.sys.Fs.resolve(".") ?? "" }
+            body.workspace_home = std.sys.Env.var_non_empty("HOME") ?? ""
+            body.quick = name == "quick"
+            ichor.heart.run(move body, dir)
+        },
         .Err(e) => {
             std.sys.Stdio.eprintln("ichor: failed to start shell: $e")
             1u8
