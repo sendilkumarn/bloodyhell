@@ -193,3 +193,19 @@ test "property: marrow parser invariants and atomic rejection on mid-file error"
         assert std.sys.Stdio.Capture.stderr_text()?.contains("line 6")
     }
 }
+
+test "Circulation defaults off and accepts independent disk and live settings" {
+    let defaults: Marrow = Marrow.default()
+    assert !defaults.save_session && defaults.tmux_path.is_empty()
+    let disk: ParseResult = parse("save-session = yes\n")?
+    assert disk.marrow.save_session && disk.marrow.tmux_path.is_empty()
+    let live: ParseResult = parse("tmux_path = '/opt/my tools/tmux'\n")?
+    assert !live.marrow.save_session && live.marrow.tmux_path == "/opt/my tools/tmux"
+    let invalid: [str; 2] = ["tmux_path = bin/tmux", "save_session = maybe"]
+    for input in invalid {
+        match try parse(input) {
+            .Ok(_) => { assert false },
+            .Err(e) => { assert e.line == 1u64 },
+        }
+    }
+}

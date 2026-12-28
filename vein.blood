@@ -1023,7 +1023,7 @@ test "detached vein survives write, pump, resize, drain, and close without trapp
 }
 
 test "spawn /bin/echo pumps output, emits Flatline once, and survives post-exit calls" {
-    provide { pty.PtySys, std.os.Libc } {
+    provide { pty.PtySys, std.os.Libc, std.sys.Clock.Live } {
         let args: Vec<str> = Vec.new<str>()
         args.push("ichor-echo-ok")
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
@@ -1036,6 +1036,8 @@ test "spawn /bin/echo pumps output, emits Flatline once, and survives post-exit 
         let total: u64 = 0u64
         let attempts: u64 = 0u64
         while attempts < 100u64 && (!v.eof || v.exit_status.is_none()) {
+            // After EOF pump no longer blocks. Give waitpid time to see the exit.
+            if v.eof { std.time.sleep(std.time.millis(2i64)) }
             total += v.pump_within(std.time.millis(20i64))
             attempts += 1u64
         }

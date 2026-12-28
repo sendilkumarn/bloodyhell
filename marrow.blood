@@ -70,6 +70,9 @@ pub struct Marrow {
     pub shell: str = DEFAULT_SHELL,
     pub shell_args: Vec<str> = Vec.new<str>(),
     pub option_as_alt: vt.OptionAsAlt = .None,
+    pub tmux_path: str = "",
+    pub tmux_socket: str = "ichor",
+    pub save_session: bool = false,
     pub confirm_on_close: bool = DEFAULT_CONFIRM_ON_CLOSE,
     pub motion: Motion = DEFAULT_MOTION,
 }
@@ -215,6 +218,15 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult fails { ParseErr
         } else if norm_key == "option_as_alt" {
             let v: str = unquote_value(val_raw, line_no, key_raw)?
             m.option_as_alt = parse_option_as_alt(v, line_no, key_raw)?
+        } else if norm_key == "tmux_path" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            if !v.is_empty() && !v.starts_with("/") {
+                fail bad_value(line_no, key_raw, val_raw, "expected absolute tmux path")
+            }
+            m.tmux_path = move v
+        } else if norm_key == "save_session" {
+            let v: str = unquote_value(val_raw, line_no, key_raw)?
+            m.save_session = parse_bool_value(v, line_no, key_raw)?
         } else if norm_key == "confirm_on_close" || norm_key == "confirm_on_clamp" {
             let v: str = unquote_value(val_raw, line_no, key_raw)?
             m.confirm_on_close = parse_bool_value(v, line_no, key_raw)?

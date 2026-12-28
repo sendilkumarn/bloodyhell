@@ -177,6 +177,8 @@ quietly.
 | `shell` | — | `"/bin/sh"` | Non-empty path or program name to spawn |
 | `shell_args` | — | *(empty)* | Whitespace-separated arguments (supports `'...'` and `"..."` with `\"` and `\\` escapes) |
 | `option_as_alt` | — | `none` | `none` (`false`), `left`, `right`, `both` (`true`) |
+| `tmux_path` | — | *(empty)* | Absolute path to a tmux executable for live sessions |
+| `save_session` | — | `false` | Save a local transcript and tab layout on clean window close |
 | `confirm_on_close` | `confirm_on_clamp` | `true` | Boolean: `true`/`yes`/`on`/`1` or `false`/`no`/`off`/`0` *(parsed and stored in `Marrow`; clamping a vein or closing a window currently completes immediately)* |
 
 Example marrow file:
@@ -208,6 +210,43 @@ selection foreground/background, and a light/dark `vt.ColorScheme`:
 
 Serum lookup trims whitespace and is case-insensitive.
 
+## Circulation
+
+Both settings are optional. To use live shells and disk recovery together,
+add these lines to your marrow file. Use the absolute path from `command -v tmux`.
+
+```ini
+tmux_path = /opt/homebrew/bin/tmux
+save_session = true
+```
+
+- **Live sessions** use one tmux session per tab on a separate server
+  (`tmux -L ichor list-sessions`). Close the window to detach. Reopen Ichor
+  to reconnect to the surviving shells in tab order. **Cmd+W and the tab ×
+  terminate that tab's entire tmux session**, including its panes.
+  The server starts with an empty tmux configuration. Standard tmux behavior
+  applies, including `Ctrl+B` then `[` for history and `q` to leave copy mode.
+  Programs see tmux's terminal capabilities. Use an empty `tmux_path` for direct PTYs.
+- **Disk recovery** saves the active tab index, local directories when known,
+  and up to 500 history rows plus the screen per tab on clean window close.
+  Direct shells report directories via OSC 7. Direct alternate screens are skipped.
+  After a reboot, Ichor starts fresh shells and restores the transcript into
+  Ichor's primary screen. A tmux client can cover that screen while attached.
+  Saved text is never sent as shell input. Live sessions take precedence over
+  saved transcripts. A crash can leave the disk copy out of date.
+- **Privacy** matters. The unencrypted snapshot at `~/.ichor/session.json` can
+  include secrets printed by programs. It is created with owner-only permissions.
+  Disable `save_session` and delete the file to forget it. Closing the final tab
+  explicitly clears the snapshot when saving is enabled. Saves exceeding 64 tabs
+  or 8 MiB leave the previous snapshot in place.
+- Use empty `shell_args` or `-l` for recovery. Other arguments disable it to
+  avoid repeating startup commands. A second instance opens independently while
+  the first holds the session lock.
+
+Run the optional live integration tests with
+`ICHOR_TEST_TMUX="$(command -v tmux)" BLOOD_NO_VERDICT_CACHE=1 blood test -k 'tmux '`.
+Each test uses an isolated server.
+
 ## Default Keybindings and Mouse Behavior
 
 Reflex keybindings are checked before key encoding and swallowed on key
@@ -218,8 +257,13 @@ auto-repeat.
 | Shortcut | Reflex | Repeatable | Notes |
 |---|---|---|---|
 | `Cmd+C` | `Aspirate` | No | Copies the active terminal selection to the clipboard |
+| `Cmd+A` | `SelectAll` | No | Selects the full active screen and retained history. Press `Cmd+C` to copy |
+| `Cmd+Shift+C` | `CopyViewport` | No | Copies the rows currently in view and keeps your selection and scroll position |
 | `Cmd+V` | `Transfuse` | No | Pastes clipboard text into the active vein (honours bracketed paste) |
 | `Cmd+T` | `Draw` | No | Draws a new shell vein and activates it |
+| `Cmd+1` through `Cmd+8` | `VeinAt` | No | Switches to the numbered vein, counting from the left. Missing positions do nothing |
+| `Cmd+9` | `LastVein` | No | Switches to the rightmost vein |
+| `Cmd+J` | `RecentVein` | No | Toggles between the current vein and the previously active vein if it is still open |
 | `Cmd+W` | `Clamp` | No | Clamps the active vein; clamping the last vein quits |
 | `Cmd+Shift+]` (or `Cmd+Shift+}`) | `NextVein` | Yes | Switches to the next vein (wraps around) |
 | `Cmd+Shift+[` (or `Cmd+Shift+{`) | `PrevVein` | Yes | Switches to the previous vein (wraps around) |

@@ -486,3 +486,154 @@ test "idle fast path holds under each motion mode (Full, Calm, Still) once trans
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
+
+test "numbered and recent vein shortcuts follow shell identity across closes" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        while veins.len() < 4u64 {
+            veins.push(ichor.vein.Vein.new(ichor.vein.build_terminal(m, 3u64, 12u64), .None))
+        }
+        let body: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut body, Signal.Reflex(.RecentVein), mut cmds)
+        assert body.active_vein == 0u64
+        on(mut body, Signal.KeyDown { key: .Char { ch: 51u32 }, mods: ui.Mods { cmd: true }, repeat: false }, mut cmds)
+        assert body.active_vein == 2u64
+        let third: u64 = body.active_vein_id()
+        on(mut body, Signal.Reflex(.LastVein), mut cmds)
+        assert body.active_vein == 3u64
+        let last: u64 = body.active_vein_id()
+        on(mut body, Signal.Reflex(.VeinAt(7u64)), mut cmds)
+        on(mut body, Signal.ClampVeinAt(0u64), mut cmds)
+        assert body.active_vein_id() == last
+        on(mut body, Signal.Reflex(.RecentVein), mut cmds)
+        assert body.active_vein_id() == third
+        on(mut body, Signal.Reflex(.RecentVein), mut cmds)
+        assert body.active_vein_id() == last
+        on(mut body, Signal.ClampVeinAt(1u64), mut cmds)
+        on(mut body, Signal.Reflex(.RecentVein), mut cmds)
+        assert body.active_vein_id() == last
+        body.clamp_all()
+    }
+}
+
+test "copy viewport respects scroll position and preserves selection while select all includes history" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let term: vt.Terminal = ichor.vein.build_terminal(m, 3u64, 12u64)
+        term.feed_str("one\r\ntwo\r\nthree\r\nfour\r\nfive")
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move term, .None))
+        let body: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut body, Signal.Reflex(.CopyViewport), mut cmds)
+        assert body.clipboard == "three\nfour\nfive"
+        assert body.veins[0].terminal.selection().is_none()
+        on(mut body, Signal.Reflex(.ScrollToTop), mut cmds)
+        on(mut body, Signal.Reflex(.SelectAll), mut cmds)
+        assert body.clipboard == "three\nfour\nfive"
+        on(mut body, Signal.Reflex(.CopyViewport), mut cmds)
+        assert body.clipboard == "one\ntwo\nthree"
+        assert body.veins[0].terminal.viewport_offset() == 2u64
+        on(mut body, Signal.Reflex(.Aspirate), mut cmds)
+        assert body.clipboard == "one\ntwo\nthree\nfour\nfive"
+        body.veins[0].terminal.feed_str("\x1b[?1049h\x1b[Halt")
+        on(mut body, Signal.Reflex(.SelectAll), mut cmds)
+        let alt: str = body.veins[0].terminal.selected_text()
+        assert alt.contains("alt") && !alt.contains("one")
+        body.clamp_all()
+    }
+}
+
+test "recovery opens fresh shells in tab order and keeps the selected tab and history" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let config: ichor.marrow.ParseResult = ichor.marrow.parse("save_session = true\nshell = /bin/cat\n")?
+        let tabs: Vec<ichor.circulation.Tab> = Vec.new<ichor.circulation.Tab>()
+        tabs.push(ichor.circulation.Tab { cwd: "/tmp", text: "previous output" })
+        tabs.push(ichor.circulation.Tab { cwd: "/missing-ichor-path/no-such-directory", text: "other tab" })
+        let saved: ichor.circulation.Snapshot = ichor.circulation.Snapshot {
+            version: 1u64, active: 1u64, tabs: move tabs,
+        }
+        let live: Vec<u64> = Vec.new<u64>()
+        let body: Body = restore(config.marrow, ichor.serum.arterial(), saved, live.view_of())?
+        assert body.marrow.save_session
+        assert body.veins.len() == 2u64 && body.active_vein == 1u64
+        assert body.vein_cwds[0] == "/tmp" && body.vein_cwds[1].is_empty()
+        assert body.veins[0].terminal.row_text(0u64).contains("previous output")
+        assert body.veins[1].terminal.row_text(0u64).contains("other tab")
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut body, Signal.WindowCloseRequested, mut cmds)
+        let next: ichor.circulation.Snapshot = snapshot(body)
+        assert next.tabs.len() == 2u64 && next.active == 1u64
+        assert next.tabs[0].text.contains("previous output")
+        assert body.pending_stops.is_empty()
+        body.clamp_all()
+    }
+}
+
+test "snapshot omits alternate screen content and retains the other tab's primary history" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        let primary: vt.Terminal = ichor.vein.build_terminal(m, 3u64, 40u64)
+        primary.feed_str("oldest\r\nsecond\r\nthird\r\nlatest")
+        let alt: vt.Terminal = ichor.vein.build_terminal(m, 3u64, 40u64)
+        alt.feed_str("\x1b[?1049hprivate editor text")
+        assert alt.is_alt_screen()
+        veins.push(ichor.vein.Vein.new(move primary, .None))
+        veins.push(ichor.vein.Vein.new(move alt, .None))
+        let body: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let saved: ichor.circulation.Snapshot = snapshot(body)
+        assert saved.tabs.len() == 2u64
+        assert saved.tabs[0].text.contains("oldest")
+        assert saved.tabs[0].text.contains("latest")
+        assert saved.tabs[1].text.is_empty()
+        body.clamp_all()
+    }
+}
+
+priv fn stop_test_session(m: ichor.marrow.Marrow, name: str) needs { std.sys.Process } {
+    let stop: [str; 3] = ["kill-session", "-t", "=$name"]
+    let _ = ichor.circulation.query(m, stop)
+}
+
+test "tmux recovery orders sparse IDs numerically and only explicit tab close stops a shell" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let .Some(bin) = std.sys.Env.var_non_empty("ICHOR_TEST_TMUX") else { return }
+        let pid: u32 = std.os.current_pid()
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            tmux_path: move bin, tmux_socket: "ichor-tabs-test-$pid", shell: "/bin/sh",
+        }
+        let names: [str; 3] = ["vein-10", "vein-2", "vein-02"]
+        for name in names {
+            let start: [str; 7] = ["-f", "/dev/null", "new-session", "-d", "-s", name.clone(), "/bin/cat"]
+            assert ichor.circulation.query(m, start).is_some()
+        }
+        defer stop_test_session(m, "vein-10")
+        defer stop_test_session(m, "vein-2")
+        defer stop_test_session(m, "vein-02")
+        let live: Vec<u64> = ichor.circulation.live_ids(m)
+        assert live.len() == 2u64 && live[0] == 2u64 && live[1] == 10u64
+        let tabs: Vec<ichor.circulation.Tab> = Vec.new<ichor.circulation.Tab>()
+        for id in live { tabs.push(ichor.circulation.Tab { cwd: "", text: "" }) }
+        let layout: ichor.circulation.Snapshot = ichor.circulation.Snapshot {
+            version: 1u64, active: 1u64, tabs: move tabs,
+        }
+        let body: Body = restore(m, ichor.serum.arterial(), layout, live.view_of())?
+        assert body.active_vein_id() == 10u64 && body.next_vein_id == 11u64
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut body, Signal.ClampVeinAt(0u64), mut cmds)
+        assert body.active_vein_id() == 10u64
+        assert body.pending_stops.len() == 1u64 && body.pending_stops[0] == 2u64
+        flush_pending_stops(mut body)
+        assert body.pending_stops.is_empty()
+        on(mut body, Signal.WindowCloseRequested, mut cmds)
+        flush_pending_stops(mut body)
+        body.clamp_all()
+        let survivors: Vec<u64> = ichor.circulation.live_ids(m)
+        assert survivors.len() == 1u64 && survivors[0] == 10u64
+        let other: [str; 3] = ["has-session", "-t", "=vein-02"]
+        assert ichor.circulation.query(m, other).is_some()
+    }
+}
