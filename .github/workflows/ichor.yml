@@ -1,0 +1,69 @@
+name: Test Ichor
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ichor-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Check, test and build (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        env:
+          VERSION: 0.0.25
+          SHA256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-macos-arm64.tar.gz"
+          echo "$SHA256  blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood/bin"
+          tar -xzf blood.tar.gz -C "$HOME/.blood/bin"
+
+      - name: Prepare locked dependencies
+        run: |
+          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+          test "$(command -v clang)" = /usr/bin/clang
+          blood version
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood load . --frozen
+
+      - name: Check
+        run: |
+          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+          blood check --frozen
+
+      - name: Run uncached tests with tmux
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+          if ! command -v tmux >/dev/null; then
+            brew install tmux
+          fi
+          tmux -V
+          export ICHOR_TEST_TMUX="$(command -v tmux)"
+          blood test --frozen
+
+      - name: Build native executable
+        run: |
+          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+          blood build --frozen
+          test -x ./ichor
