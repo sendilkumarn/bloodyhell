@@ -7,6 +7,11 @@ pub enum Reflex {
     Transfuse,
     Draw,
     Clamp,
+    VeinAt(u64),
+    LastVein,
+    RecentVein,
+    SelectAll,
+    CopyViewport,
     NextVein,
     PrevVein,
     Dilate,
@@ -26,7 +31,7 @@ pub enum Reflex {
 pub fn Reflex.is_repeatable(r: Reflex) -> bool {
     match r {
         .Dilate | .Constrict | .NextVein | .PrevVein | .ScrollPageUp | .ScrollPageDown | .PrevPrompt | .NextPrompt => true,
-        .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .SelectLastOutput | .Flush => false,
+        .VeinAt(_) | .LastVein | .RecentVein | .SelectAll | .CopyViewport | .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .SelectLastOutput | .Flush => false,
     }
 }
 
@@ -98,9 +103,18 @@ pub fn default_bindings() -> Vec<Binding> {
     let cmd_shift: ui.Mods = ui.Mods { cmd: true, shift: true }
     let shift: ui.Mods = ui.Mods { shift: true }
 
-    let out: Vec<Binding> = Vec.with_capacity(24u64)
+    let out: Vec<Binding> = Vec.with_capacity(36u64)
     out.push(Binding { key: .Char { ch: 99u32 }, mods: cmd, reflex: .Aspirate })       // Cmd+c
     out.push(Binding { key: .Char { ch: 118u32 }, mods: cmd, reflex: .Transfuse })     // Cmd+v
+    out.push(Binding { key: .Char { ch: 97u32 }, mods: cmd, reflex: .SelectAll })
+    out.push(Binding { key: .Char { ch: 99u32 }, mods: cmd_shift, reflex: .CopyViewport })
+    let digit: u32 = 49u32
+    while digit <= 56u32 {
+        out.push(Binding { key: .Char { ch: digit }, mods: cmd, reflex: .VeinAt((digit - 49u32).to_u64()) })
+        digit += 1u32
+    }
+    out.push(Binding { key: .Char { ch: 57u32 }, mods: cmd, reflex: .LastVein })
+    out.push(Binding { key: .Char { ch: 106u32 }, mods: cmd, reflex: .RecentVein })
     out.push(Binding { key: .Char { ch: 116u32 }, mods: cmd, reflex: .Draw })          // Cmd+t
     out.push(Binding { key: .Char { ch: 119u32 }, mods: cmd, reflex: .Clamp })         // Cmd+w
     out.push(Binding { key: .Char { ch: 93u32 }, mods: cmd_shift, reflex: .NextVein }) // Cmd+Shift+]
@@ -774,7 +788,13 @@ test "every reflex binding is matched first and never leaks bytes to the child" 
 
     // Case-insensitive ASCII match under same mods; wrong mods do not match.
     assert handle_key(term, .Char { ch: 67u32 }, cmd, .Press, .Both, bv) == .Reflex(.Aspirate)
-    assert match_binding(bv, .Char { ch: 99u32 }, cmd_shift).is_none()
+    assert handle_key(term, .Char { ch: 99u32 }, cmd_shift, .Press, .Both, bv) == .Reflex(.CopyViewport)
+    assert handle_key(term, .Char { ch: 97u32 }, cmd, .Press, .Both, bv) == .Reflex(.SelectAll)
+    assert handle_key(term, .Char { ch: 49u32 }, cmd, .Press, .Both, bv) == .Reflex(.VeinAt(0u64))
+    assert handle_key(term, .Char { ch: 56u32 }, cmd, .Press, .Both, bv) == .Reflex(.VeinAt(7u64))
+    assert handle_key(term, .Char { ch: 57u32 }, cmd, .Press, .Both, bv) == .Reflex(.LastVein)
+    assert handle_key(term, .Char { ch: 106u32 }, cmd, .Press, .Both, bv) == .Reflex(.RecentVein)
+    assert match_binding(bv, .Char { ch: 106u32 }, cmd_shift).is_none()
 
     // Every binding in the table is intercepted on Press, Repeat (only if repeatable),
     // and swallowed on Release (never reaching the child even under Kitty event-types).

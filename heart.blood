@@ -114,6 +114,8 @@ pub struct Body {
     priv vein_ids: Vec<u64>,
     priv vein_cursor_failed: Vec<bool>,
     priv vein_flatline_start: Vec<Option<u64>>,
+    priv pending_stops: Vec<u64> = Vec.new<u64>(),
+    priv recent_vein_id: u64 = 0u64,
     priv next_vein_id: u64,
     priv pointer: ichor.pulse.PointerState,
     priv host_metrics: Option<ui.FontMetrics>,
@@ -146,10 +148,88 @@ pub fn Body.new(
         marrow.window_padding,
         metrics,
     )
-    let first: ichor.vein.Vein = ichor.vein.Vein.spawn(marrow, grid.rows, grid.cols)?
+    let first: ichor.vein.Vein = ichor.circulation.spawn_tab(marrow, grid, "", 1u64, false)?
     let veins: Vec<ichor.vein.Vein> = Vec.with_capacity(1u64)
     veins.push(move first)
     Body.from_veins(move veins, marrow, serum)
+}
+
+priv fn snapshot(b: Body) -> ichor.circulation.Snapshot needs { std.sys.Process } {
+    let tabs: Vec<ichor.circulation.Tab> = Vec.new<ichor.circulation.Tab>()
+    let i: u64 = 0u64
+    while i < b.veins.len() {
+        let cwd: str = ichor.circulation.local_directory(b.vein_cwds[i])
+        let text: str = if !b.marrow.tmux_path.is_empty() {
+            let id: u64 = b.vein_ids[i]
+            let pane_args: [str; 5] = ["display-message", "-p", "-t", "=vein-$id:", "#{pane_current_path}"]
+            if ichor.circulation.query(b.marrow, pane_args) is .Some(path) {
+                cwd = ichor.circulation.local_directory(path.trim())
+            }
+            let capture: [str; 6] = ["capture-pane", "-p", "-S", "-500", "-t", "=vein-$id:"]
+            ichor.circulation.query(b.marrow, capture) ?? ""
+        } else if b.veins[i].terminal.is_alt_screen() {
+            ""
+        } else {
+            b.veins[i].terminal.format_plain(500u64)
+        }
+        tabs.push(ichor.circulation.Tab { cwd: move cwd, text: move text })
+        i += 1u64
+    }
+    ichor.circulation.Snapshot { version: 1u64, active: b.active_vein, tabs: move tabs }
+}
+
+pub fn restore(
+    m: ichor.marrow.Marrow,
+    ser: ichor.serum.Serum,
+    saved: ichor.circulation.Snapshot,
+    live: [u64],
+) -> Body needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let grid: vt.GridSize = ichor.perfuse.derive_grid_size_with_chrome(
+        DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, m.window_padding,
+        if saved.tabs.len() > 1u64 { VEIN_BAR_HEIGHT } else { 0.0f32 },
+        ichor.perfuse.fallback_cell_metrics(m.font_size),
+    )
+    let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+    let ids: Vec<u64> = Vec.new<u64>()
+    let dirs: Vec<str> = Vec.new<str>()
+    let active: u64 = 0u64
+    let i: u64 = 0u64
+    for tab in saved.tabs {
+        let cwd: str = ichor.circulation.local_directory(tab.cwd)
+        if !cwd.is_empty() {
+            match try std.os.DirFd.open_dir(cwd) {
+                .Ok(dir) => dir.close_quiet(),
+                .Err(_) => { cwd = "" },
+            }
+        }
+        let id: u64 = if i < live.len() { live[i] } else { i + 1u64 }
+        let result: Result<ichor.vein.Vein, std.sys.IoError> = try {
+            ichor.circulation.spawn_tab(m, grid, cwd, id, i < live.len())?
+        }
+        match move result {
+            .Ok(v) => {
+                ichor.circulation.restore_text(mut v.terminal, tab.text)
+                if i == saved.active { active = veins.len() }
+                veins.push(move v)
+                ids.push(id)
+                dirs.push(move cwd)
+            },
+            .Err(e) => { std.sys.Stdio.eprintln("ichor: could not restore tab ($e)") },
+        }
+        i += 1u64
+    }
+    if veins.len() == 0u64 {
+        veins.drain_with() { move v => let _ = v.close() }
+        return Body.new(m, ser)?
+    }
+    let body: Body = Body.from_veins(move veins, m, ser)
+    body.next_vein_id = ids[ids.len() - 1u64] + 1u64
+    body.vein_ids = move ids
+    body.vein_cwds = move dirs
+    body.active_vein = active
+    body.clamp_from_pos = active.to_f32()
+    body.clamp_to_pos = active.to_f32()
+    move body
 }
 
 /// Construct organism state from pre-built veins (useful for headless testing
@@ -521,6 +601,7 @@ pub fn Body.add_vein(
 
     let vid: u64 = b.next_vein_id
     b.next_vein_id += 1u64
+    b.recent_vein_id = b.active_vein_id()
     b.veins.push(move v)
     b.vein_caches.push(move cache)
     b.vein_titles.push(move title)
@@ -601,7 +682,7 @@ pub fn Body.pump_all(
         }
 
         if flatlined {
-            clamp_vein_at(mut b, i, mut cmds)
+            clamp_vein_at(mut b, i, false, mut cmds)
             any_visual = true
             continue
         }
@@ -751,7 +832,6 @@ pub fn on(
             }
         },
         .WindowCloseRequested => {
-            clamp_all_veins_in_place(mut b)
             b.should_quit = true
             cmds.quit()
         },
@@ -765,7 +845,7 @@ pub fn on(
         },
         .ClampVeinAt(idx) => {
             if idx < b.veins.len() {
-                clamp_vein_at(mut b, idx, mut cmds)
+                clamp_vein_at(mut b, idx, true, mut cmds)
             }
         },
         .TransfuseText(text) => {
@@ -849,11 +929,22 @@ pub fn shell(b: Body, mut sh: ui.app.Shell<ui.app.Main, Signal>) {
     }
 }
 
+priv fn flush_pending_stops(mut b: Body) needs { std.sys.Process, std.sys.Stdio } {
+    while !b.pending_stops.is_empty() {
+        let id: u64 = b.pending_stops.pop() ?? 0u64
+        let args: [str; 3] = ["kill-session", "-t", "=vein-$id"]
+        if ichor.circulation.query(b.marrow, args).is_none() {
+            std.sys.Stdio.eprintln("ichor: could not stop tmux vein $id")
+        }
+    }
+}
+
 /// Run the windowed ichor desktop application via `ui.app.Runner`.
 /// Returns `0` on clean exit and `2` if the desktop window failed to open.
 pub fn run(
     move body: Body,
-) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    session_dir: str,
+) -> u8 needs { std.sys.Process, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
     let r: ui.app.Runner<ui.app.Main, Signal> = ui.app.Runner.open<ui.app.Main, Signal>()
     defer r.close()
 
@@ -869,6 +960,8 @@ pub fn run(
 
     while !b.should_quit {
         let keep_going: bool = step_runner_turn(mut r, mut b)
+
+        flush_pending_stops(mut b)
 
         if !opened {
             if r.has_open_error(ui.app.MAIN) {
@@ -907,6 +1000,9 @@ pub fn run(
         }
     }
 
+    if opened && b.marrow.save_session && !session_dir.is_empty() {
+        ichor.circulation.save(session_dir, snapshot(b))
+    }
     b.clamp_all()
     exit_code
 }
@@ -1112,7 +1208,7 @@ priv fn draw_vein_bar(
 
     let slot_xs: Vec<f32> = Vec.with_capacity(b.veins.len())
     let slot_ws: Vec<f32> = Vec.with_capacity(b.veins.len())
-    let cur_x: f32 = VEIN_BAR_PAD_X
+    let cur_x: f32 = WINDOW_BUTTON_INSET_X
     let k: u64 = 0u64
     while k < b.veins.len() {
         let label: str = b.vein_title(k)
@@ -1407,10 +1503,32 @@ priv fn handle_reflex(
         },
         .Clamp => {
             if b.active_vein < b.veins.len() {
-                clamp_vein_at(mut b, b.active_vein, mut cmds)
+                clamp_vein_at(mut b, b.active_vein, true, mut cmds)
             } else {
                 b.should_quit = true
                 cmds.quit()
+            }
+        },
+        .VeinAt(idx) => {
+            if idx < b.veins.len() && idx != b.active_vein {
+                switch_active_vein(mut b, idx, mut cmds)
+            }
+        },
+        .LastVein => {
+            if b.veins.len() > 0u64 && b.active_vein != b.veins.len() - 1u64 {
+                switch_active_vein(mut b, b.veins.len() - 1u64, mut cmds)
+            }
+        },
+        .RecentVein => {
+            let i: u64 = 0u64
+            while i < b.vein_ids.len() {
+                if b.vein_ids[i] == b.recent_vein_id {
+                    if i != b.active_vein {
+                        switch_active_vein(mut b, i, mut cmds)
+                    }
+                    break
+                }
+                i += 1u64
             }
         },
         .NextVein => {
@@ -1478,6 +1596,24 @@ priv fn handle_reflex(
                 }
             }
         },
+        .SelectAll => {
+            if b.active_vein < b.veins.len() {
+                b.selecting = false
+                select_rows(mut b.veins[b.active_vein].terminal, true)
+                b.needs_redraw = true
+            }
+        },
+        .CopyViewport => {
+            if b.active_vein < b.veins.len() {
+                let prior: Option<vt.Selection> = b.veins[b.active_vein].terminal.selection()
+                select_rows(mut b.veins[b.active_vein].terminal, false)
+                aspirate_active(mut b)
+                match prior {
+                    .Some(sel) => b.veins[b.active_vein].terminal.set_selection(sel),
+                    .None => b.veins[b.active_vein].terminal.clear_selection(),
+                }
+            }
+        },
         .SelectLastOutput => {
             if b.active_vein < b.veins.len() {
                 if ichor.vein.select_last_command_output(mut b.veins[b.active_vein].terminal).is_some() {
@@ -1509,7 +1645,7 @@ priv fn draw_new_vein(
         b.metrics,
     )
     let spawned: Result<ichor.vein.Vein, std.sys.IoError> = try {
-        ichor.vein.Vein.spawn(b.marrow, grid.rows, grid.cols)?
+        ichor.circulation.spawn_tab(b.marrow, grid, "", b.next_vein_id, false)?
     }
     match move spawned {
         .Ok(v) => {
@@ -1528,6 +1664,7 @@ priv fn draw_new_vein(
 priv fn clamp_vein_at(
     mut b: Body,
     idx: u64,
+    explicit: bool,
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if idx >= b.veins.len() {
@@ -1567,6 +1704,7 @@ priv fn clamp_vein_at(
     }
     try {
         let vid: u64 = b.vein_ids.remove(idx)?
+        if explicit && !b.marrow.tmux_path.is_empty() { b.pending_stops.push(vid) }
         b.image_cache.evict_vein(vid)
     } catch {
         std.NotFound => {
@@ -1617,29 +1755,6 @@ priv fn clamp_vein_at(
     }
     b.needs_redraw = true
     cmds.focus(terminal_view_id())
-}
-
-priv fn clamp_all_veins_in_place(mut b: Body) needs { pty.PtySys, std.os.Libc } {
-    while b.veins.len() > 0u64 {
-        match try b.veins.pop() {
-            .Ok(v) => {
-                let _ = v.close()
-            },
-            .Err(_) => break,
-        }
-    }
-    b.vein_caches.clear()
-    b.vein_titles.clear()
-    b.vein_cwds.clear()
-    let vi: u64 = 0u64
-    while vi < b.vein_ids.len() {
-        b.image_cache.evict_vein(b.vein_ids[vi])
-        vi += 1u64
-    }
-    b.vein_ids.clear()
-    b.vein_cursor_failed.clear()
-    b.vein_flatline_start.clear()
-    b.active_vein = 0u64
 }
 
 priv fn set_font_size(mut b: Body, target: f32) needs { pty.PtySys } {
@@ -1693,6 +1808,9 @@ priv fn switch_active_vein(
 ) {
     let from_pos: f32 = b.clamp_position()
     let prev_active: u64 = b.active_vein
+    if next_idx != prev_active {
+        b.recent_vein_id = b.active_vein_id()
+    }
     b.active_vein = next_idx
     if b.marrow.motion.allows_effects() && b.veins.len() > 1u64 && next_idx != prev_active {
         b.clamp_from_pos = from_pos
@@ -1761,6 +1879,22 @@ priv fn transfuse_text_into_active(mut b: Body, text: str) needs { pty.PtySys, s
         let _ = b.veins[b.active_vein].write(encoded.view_of())
         b.needs_redraw = true
     }
+}
+
+/// VT uses inclusive absolute coordinates, including retained primary screen rows.
+priv fn select_rows(mut term: vt.Terminal, include_history: bool) {
+    let grid: vt.GridSize = term.size()
+    if grid.rows == 0u64 || grid.cols == 0u64 { return }
+    let history: u64 = term.scrollback_len()
+    let top: u64 = history - term.viewport_offset()
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: if include_history { 0u64 } else { top }, col: 0u64 },
+        focus: vt.AbsPoint {
+            abs_row: (if include_history { history } else { top }) + grid.rows - 1u64,
+            col: grid.cols - 1u64,
+        },
+        kind: .Char,
+    })
 }
 
 priv fn aspirate_active(mut b: Body) {

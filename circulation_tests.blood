@@ -1,0 +1,147 @@
+namespace ichor.circulation
+
+priv fn example_snapshot() -> Snapshot {
+    let tabs: Vec<Tab> = Vec.new<Tab>()
+    tabs.push(Tab { cwd: "/tmp/λ", text: "saved output" })
+    Snapshot { version: 1u64, active: 0u64, tabs: move tabs }
+}
+
+test "snapshot loader rejects partial JSON, unsupported versions and impossible active tabs" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir: str = tmp.path()
+        let file: str = tmp.join("session.json")?
+        std.sys.write_text(file, "{")?
+        assert load(dir).is_none()
+        let snap: Snapshot = example_snapshot()
+        snap.version = 2u64
+        std.sys.write_text(file, std.json.encode(snap))?
+        assert load(dir).is_none()
+        snap.version = 1u64
+        snap.active = snap.tabs.len()
+        std.sys.write_text(file, std.json.encode(snap))?
+        assert load(dir).is_none()
+        snap.active = 0u64
+        snap.tabs.clear()
+        std.sys.write_text(file, std.json.encode(snap))?
+        assert load(dir).is_none()
+    }
+}
+
+test "snapshot tab limit accepts 64 tabs and a rejected save preserves the previous file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir: str = tmp.path()
+        let snap: Snapshot = example_snapshot()
+        while snap.tabs.len() < 64u64 {
+            let i: u64 = snap.tabs.len()
+            snap.tabs.push(Tab { cwd: "/tmp/$i", text: "tab $i" })
+        }
+        snap.active = 63u64
+        save(dir, snap)
+        assert load(dir) == .Some(snap.clone())
+        let before: str = std.sys.Fs.read_text("$dir/session.json")?
+        snap.tabs.push(Tab { cwd: "", text: "too many tabs" })
+        save(dir, snap)
+        assert std.sys.Fs.read_text("$dir/session.json")? == before
+        std.sys.write_text("$dir/session.json", std.json.encode(snap))?
+        assert load(dir).is_none()
+    }
+}
+
+test "session lock excludes another owner and can be reacquired after release" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir: str = tmp.join("workspace")?
+        let first: std.os.Fd = acquire(dir)?
+        let busy: bool = match try acquire(dir) {
+            .Ok(other) => {
+                std.os.close_quiet(move other)
+                false
+            },
+            .Err(e) => e.code == std.os.EAGAIN,
+        }
+        std.os.close_quiet(move first)
+        assert busy
+        let again: std.os.Fd = acquire(dir)?
+        std.os.close_quiet(move again)
+    }
+}
+
+test "session directory and snapshot reads reject symbolic links" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir: str = tmp.join("workspace")?
+        let lock: std.os.Fd = acquire(dir)?
+        defer std.os.close_quiet(move lock)
+        let alias: str = tmp.join("alias")?
+        std.os.symlink(dir, alias)?
+        match try acquire(alias) {
+            .Ok(unexpected) => {
+                std.os.close_quiet(move unexpected)
+                assert false
+            },
+            .Err(e) => { assert e.code == std.os.EACCES },
+        }
+        let target: str = tmp.join("unrelated.json")?
+        std.sys.write_text(target, std.json.encode(example_snapshot()))?
+        std.os.symlink(target, "$dir/session.json")?
+        assert load(dir).is_none()
+    }
+}
+
+test "working directory recovery distinguishes literal paths from encoded local URLs" {
+    assert local_directory("/tmp/a%20b") == "/tmp/a%20b"
+    assert local_directory("file:///tmp/%CE%BB%20dir") == "/tmp/λ dir"
+    assert local_directory("file://localhost/") == "/"
+    assert local_directory("file://localhost.example/tmp").is_empty()
+    assert local_directory("file:///tmp/%zz").is_empty()
+    assert local_directory("/tmp/bad\x00tail").is_empty()
+    assert local_directory("../relative").is_empty()
+    assert local_directory("ssh://example/tmp").is_empty()
+}
+
+test "restored output cannot clear the screen, switch buffers or move the cursor backwards" {
+    let term: vt.Terminal = vt.Terminal.new(10u64, 80u64)
+    term.feed_str("anchor")
+    let before: str = term.format_plain(0u64)
+    restore_text(mut term, "")
+    assert term.format_plain(0u64) == before
+    restore_text(mut term, "\x1b[2J\x1b[?1049h\x1b[H\nwide 界\rA\x08B\x07C")
+    assert !term.is_alt_screen()
+    assert term.row_text(0u64).starts_with("anchor")
+    assert term.row_text(1u64).contains("wide 界ABC")
+    assert term.row_text(2u64).contains("--- Restored history ---")
+}
+
+test "snapshot byte limit includes JSON overhead and leaves the last good save intact" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir: str = tmp.path()
+        let snap: Snapshot = example_snapshot()
+        snap.tabs[0].text = ""
+        let overhead: u64 = std.json.encode(snap).len()
+        let capacity: u64 = 8388608u64 - overhead
+        snap.tabs[0].text = std.text.repeat("x", capacity)
+        save(dir, snap)
+        let .Some(exact) = load(dir) else {
+            assert false
+            return
+        }
+        assert exact.tabs[0].text.len() == capacity
+        snap.tabs[0].text.push("x")
+        save(dir, snap)
+        let .Some(previous) = load(dir) else {
+            assert false
+            return
+        }
+        assert previous == exact
+        std.sys.write_text("$dir/session.json", std.json.encode(snap))?
+        assert load(dir).is_none()
+    }
+}

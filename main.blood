@@ -105,21 +105,68 @@ pub fn resolve_serum(m: ichor.marrow.Marrow) -> ichor.serum.Serum needs { std.sy
 
 /// Entry point: load marrow, resolve serum, draw the initial terminal vein,
 /// and run the native desktop window.
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let m: ichor.marrow.Marrow = load_marrow()
     let ser: ichor.serum.Serum = resolve_serum(m)
 
     provide { pty.PtySys, std.os.Libc, ui.WindowHost } {
-        let body_res: Result<ichor.heart.Body, std.sys.IoError> = try {
+        let enabled: bool = m.save_session || !m.tmux_path.is_empty()
+        let interactive: bool = m.shell_args.is_empty() || (m.shell_args.len() == 1u64 && m.shell_args[0] == "-l")
+        if enabled && !interactive {
+            std.sys.Stdio.eprintln("ichor: session recovery requires empty shell_args or -l")
+        }
+        if enabled && interactive {
+            if !m.tmux_path.is_empty() {
+                let version: [str; 1] = ["-V"]
+                if ichor.circulation.query(m, version).is_none() {
+                    std.sys.Stdio.eprintln("ichor: tmux unavailable, opening an independent shell")
+                    m.tmux_path = ""
+                    return launch(m, ser, "")
+                }
+            }
+            if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+                let dir: str = "$home/.ichor"
+                match try ichor.circulation.acquire(dir) {
+                    .Ok(lock) => {
+                        defer std.os.close_quiet(move lock)
+                        return launch(m, ser, dir)
+                    },
+                    .Err(_) => { std.sys.Stdio.eprintln("ichor: session busy or unavailable, opening an independent shell") },
+                }
+            }
+        }
+        m.tmux_path = ""
+        launch(m, ser, "")
+    }
+}
+
+priv fn launch(m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, pty.PtySys, std.os.Libc, ui.WindowHost } {
+    let live: Vec<u64> = ichor.circulation.live_ids(m)
+    let saved: Option<ichor.circulation.Snapshot> = if m.save_session && !dir.is_empty() {
+        ichor.circulation.load(dir)
+    } else { .None }
+    let body_res: Result<ichor.heart.Body, std.sys.IoError> = try {
+        if !live.is_empty() {
+            let tabs: Vec<ichor.circulation.Tab> = Vec.new<ichor.circulation.Tab>()
+            for id in live {
+                tabs.push(ichor.circulation.Tab { cwd: "", text: "" })
+            }
+            let active: u64 = if saved is .Some(s) && s.active < tabs.len() { s.active } else { 0u64 }
+            let current: ichor.circulation.Snapshot = ichor.circulation.Snapshot { version: 1u64, active, tabs: move tabs }
+            ichor.heart.restore(m, ser, current, live.view_of())?
+        } else if saved is .Some(previous) {
+            ichor.heart.restore(m, ser, previous, live.view_of())?
+        } else {
             ichor.heart.Body.new(m, ser)?
         }
-        match move body_res {
-            .Ok(body) => ichor.heart.run(move body),
-            .Err(e) => {
-                std.sys.Stdio.eprintln("ichor: failed to start shell: $e")
-                1u8
-            },
-        }
+    }
+    match move body_res {
+        .Ok(body) => ichor.heart.run(move body, dir),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("ichor: failed to start shell: $e")
+            1u8
+        },
     }
 }
 

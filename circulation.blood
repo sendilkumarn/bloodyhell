@@ -1,0 +1,240 @@
+namespace ichor.circulation
+
+/// Saved transcripts contain display text only. Never persist PTY input or
+/// interpret a saved escape sequence on the next launch.
+@derive(std.Json, Eq, Show)
+pub struct Tab {
+    pub cwd: str,
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Snapshot {
+    pub version: u64,
+    pub active: u64,
+    pub tabs: Vec<Tab>,
+}
+
+pub fn local_directory(raw: str) -> str {
+    if raw.starts_with("/") && !raw.contains("\x00") { return raw.clone() }
+    let path: str = if raw.starts_with("file://localhost/") {
+        raw[16..raw.len()].clone()
+    } else if raw.starts_with("file:///") {
+        raw[7..raw.len()].clone()
+    } else {
+        return ""
+    }
+    let decoded: str = ""
+    try {
+        std.url.decode_component(path, mut decoded)?
+    } catch {
+        std.Malformed { .. } => { return "" },
+    }
+    if decoded.starts_with("/") && !decoded.contains("\x00") { decoded } else { "" }
+}
+
+pub fn restore_text(mut term: vt.Terminal, text: str) {
+    if text.is_empty() { return }
+    let out: std.text.Builder = std.text.Builder.new()
+    for c in text.chars() {
+        if c == 10u32 {
+            out.push_str("\r\n")
+        } else if c >= 32u32 && (c < 127u32 || c > 159u32) {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.push_str("\r\n--- Restored history ---\r\n")
+    term.feed_str(out.finish())
+}
+
+test "snapshot round trip preserves Unicode and restores inert text" {
+    let tabs: Vec<Tab> = Vec.new<Tab>()
+    tabs.push(Tab { cwd: "/tmp", text: "hello\nλ\x1b]2;bad\x07" })
+    let original: Snapshot = Snapshot { version: 1u64, active: 0u64, tabs: move tabs }
+    let saved: str = std.json.encode(original)
+    let restored: Snapshot = std.json.decode<Snapshot>(saved)?
+    assert restored == original
+    let term: vt.Terminal = vt.Terminal.new(8u64, 40u64)
+    restore_text(mut term, restored.tabs[0].text)
+    assert term.title().is_empty()
+    assert term.row_text(1u64).contains("λ")
+    assert local_directory("file://localhost/tmp/some%20dir") == "/tmp/some dir"
+    assert local_directory("file:///tmp") == "/tmp"
+    assert local_directory("file://remote/tmp").is_empty()
+    assert local_directory("file:///tmp%00bad").is_empty()
+}
+
+priv const MAX_BYTES: u64 = 8388608u64
+pub const MAX_TABS: u64 = 64u64
+
+/// Refuse symlinks, shared directories and concurrent writers.
+pub fn acquire(dir: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    try {
+        std.os.mkdir(dir, 448u32)?
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EEXIST { fail std.os.Errno { code } }
+        },
+    }
+    let st: std.sys.CStat = std.os.lstat(dir)?
+    if std.sys.stat_mode(st) & 0xF03Fu16 != 0x4000u16 || std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    std.os.lock_file("$dir/session.lock")?
+}
+
+pub fn load(dir: str) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/session.json", MAX_BYTES)?
+        let snap: Snapshot = std.json.decode_bytes<Snapshot>(data.view_of())?
+        if snap.version == 1u64 && snap.tabs.len() <= MAX_TABS && snap.active < snap.tabs.len() {
+            return .Some(move snap)
+        }
+        std.sys.Stdio.eprintln("ichor: unsupported or invalid session snapshot")
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { std.sys.Stdio.eprintln("ichor: cannot read session ($kind)") }
+        },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("ichor: invalid session JSON") },
+    }
+    .None
+}
+
+pub fn save(dir: str, snap: Snapshot) needs { std.os.Libc, std.sys.Stdio } {
+    let path: str = "$dir/session.json"
+    if snap.tabs.is_empty() {
+        std.os.unlink_quiet(path)
+        return
+    }
+    let data: str = std.json.encode(snap)
+    if snap.tabs.len() > MAX_TABS || data.len() > MAX_BYTES {
+        std.sys.Stdio.eprintln("ichor: session exceeds snapshot limits, keeping previous save")
+        return
+    }
+    try {
+        std.os.replace_file_bytes_with_mode(std.bytes.of_str(path), std.bytes.of_str(data), .Synced, 384u32)?
+    } catch {
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("ichor: cannot save session (errno $code)") },
+    }
+}
+
+/// Talk only to the dedicated Ichor server. Never pass terminal output to a shell.
+pub fn query(m: ichor.marrow.Marrow, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(m.tmux_path)
+    std.sys.arg(mut cmd, "-L")
+    std.sys.arg(mut cmd, m.tmux_socket)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 1500000000u64)
+    let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = move output else { return .None }
+    .Some(move out.stdout)
+}
+
+pub fn live_ids(m: ichor.marrow.Marrow) -> Vec<u64> needs { std.sys.Process } {
+    let ids: Vec<u64> = Vec.new<u64>()
+    if m.tmux_path.is_empty() { return ids }
+    let args: [str; 3] = ["list-sessions", "-F", "#{session_name}"]
+    if query(m, args) is .Some(names) {
+        for name in names.lines() {
+            if name.starts_with("vein-") {
+                let id: u64 = std.num.parse_u64(name[5..name.len()]) ?? 0u64
+                if id > 0u64 && id < 1000000000u64 && name == "vein-$id" { ids.push(id) }
+            }
+        }
+    }
+    ids.sort_u64()
+    ids
+}
+
+pub fn spawn_tab(m: ichor.marrow.Marrow, grid: vt.GridSize, cwd: str, id: u64, attach: bool)
+    -> ichor.vein.Vein needs { pty.PtySys } fails { std.sys.IoError } {
+    let opts: pty.SpawnOptions = ichor.vein.default_spawn_options(grid, cwd)
+    if m.tmux_path.is_empty() {
+        return ichor.vein.Vein.spawn_with(m, grid.rows, grid.cols, opts)?
+    }
+    let args: Vec<str> = Vec.new<str>()
+    args.push("-L")
+    args.push(m.tmux_socket.clone())
+    args.push("-f")
+    args.push("/dev/null")
+    if attach {
+        args.push("attach-session")
+        args.push("-t")
+        args.push("=vein-$id")
+    } else {
+        args.push("new-session")
+        args.push("-s")
+        args.push("vein-$id")
+        // Multiple arguments force tmux to exec argv directly.
+        args.push("/usr/bin/env")
+        args.push("--")
+        args.push(m.shell.clone())
+        for arg in m.shell_args { args.push(arg.clone()) }
+    }
+    let client: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        shell: m.tmux_path.clone(), shell_args: move args, ..m.clone()
+    }
+    ichor.vein.Vein.spawn_with(client, grid.rows, grid.cols, opts)?
+}
+
+test "session file is private, atomic and cleared after the last tab closes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir: str = tmp.join("state")?
+        let lock: std.os.Fd = acquire(dir)?
+        defer std.os.close_quiet(move lock)
+        assert load(dir).is_none()
+        let tabs: Vec<Tab> = Vec.new<Tab>()
+        tabs.push(Tab { cwd: "/tmp", text: "test" })
+        let snap: Snapshot = Snapshot { version: 1u64, active: 0u64, tabs: move tabs }
+        save(dir, snap)
+        assert load(dir) == .Some(snap.clone())
+        assert std.sys.stat_mode(std.os.lstat("$dir/session.json")?) & 63u16 == 0u16
+        snap.tabs.clear()
+        save(dir, snap)
+        assert load(dir).is_none()
+    }
+}
+
+test "tmux reattaches to the same shell after its PTY client closes" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let .Some(bin) = std.sys.Env.var_non_empty("ICHOR_TEST_TMUX") else { return }
+        let pid: u32 = std.os.current_pid()
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            tmux_path: move bin, tmux_socket: "ichor-test-$pid", shell: "/bin/sh",
+        }
+        let grid: vt.GridSize = vt.GridSize { rows: 24u64, cols: 80u64 }
+        let first: ichor.vein.Vein = spawn_tab(m, grid, "/tmp", 7u64, false)?
+        let tries: u64 = 0u64
+        while tries < 50u64 && live_ids(m).is_empty() {
+            let _ = first.pump_within(std.time.millis(20i64))
+            tries += 1u64
+        }
+        let _ = first.write(b"v=survived; echo ready\r")
+        tries = 0u64
+        while tries < 50u64 && !first.terminal.format_plain(0u64).contains("ready") {
+            let _ = first.pump_within(std.time.millis(20i64))
+            tries += 1u64
+        }
+        let _ = first.close()
+        assert live_ids(m).contains(7u64)
+        let second: ichor.vein.Vein = spawn_tab(m, grid, "", 7u64, true)?
+        let _ = second.pump_within(std.time.millis(200i64))
+        let _ = second.write(b"echo result-\x24v\r")
+        tries = 0u64
+        while tries < 50u64 && !second.terminal.format_plain(0u64).contains("result-survived") {
+            let _ = second.pump_within(std.time.millis(20i64))
+            tries += 1u64
+        }
+        let ok: bool = second.terminal.format_plain(0u64).contains("result-survived")
+        let capture: [str; 6] = ["capture-pane", "-p", "-S", "-500", "-t", "=vein-7:"]
+        let captured: str = query(m, capture) ?? ""
+        let _ = second.close()
+        let stop: [str; 3] = ["kill-session", "-t", "=vein-7"]
+        assert query(m, stop).is_some()
+        assert live_ids(m).is_empty()
+        assert ok
+        assert captured.contains("result-survived")
+    }
+}
