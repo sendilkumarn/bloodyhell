@@ -1,0 +1,57 @@
+namespace ichor.heart
+
+priv fn vein_index(b: Body, id: u64) -> u64 {
+    for i in 0u64..b.vein_ids.len() {
+        if b.vein_ids[i] == id { return i }
+    }
+    b.vein_ids.len()
+}
+
+priv fn active_tab(b: Body) -> u64 {
+    b.layout.tab(b.active_vein_id())
+}
+
+priv fn pane_frame(b: Body, id: u64) -> ichor.panes.Frame {
+    b.layout.frame(id, b.window_w, b.window_h - b.vein_bar_height())
+}
+
+priv fn active_rect(b: Body) -> ichor.panes.Rect {
+    let id = b.active_vein_id()
+    let frame = pane_frame(b, id)
+    for pane in frame.panes {
+        if pane.id == id { return pane.rect }
+    }
+    ichor.panes.Rect { x: 0.0f32, y: 0.0f32, w: b.window_w, h: b.window_h - b.vein_bar_height() }
+}
+
+priv fn focus_id(mut b: Body, id: u64, mut cmds: ui.Cmds<Signal>) needs { pty.PtySys } {
+    let index = vein_index(b, id)
+    if index < b.veins.len() && index != b.active_vein {
+        switch_active_vein(mut b, index, mut cmds)
+    }
+}
+
+priv fn tab_label(b: Body, tab: u64) -> str {
+    let id = b.layout.selected(tab)
+    let idx = vein_index(b, id)
+    if idx >= b.veins.len() { return "" }
+    let title = b.vein_title(idx)
+    if b.layout.maximized(id) { return "$title [+]" }
+    title
+}
+
+priv fn split_active(mut b: Body, side: bool, mut cmds: ui.Cmds<Signal>)
+    needs { pty.PtySys, std.sys.Stdio } {
+    if b.active_vein >= b.veins.len() { return }
+    let next = b.next_vein_id
+    let grid = b.veins[b.active_vein].terminal.size()
+    let cwd = ichor.circulation.local_directory(b.vein_cwds[b.active_vein])
+    match try ichor.circulation.spawn_tab(b.marrow, grid, cwd, next, false) {
+        .Ok(v) => {
+            append_vein(mut b, move v, .Some(side))
+            b.vein_cwds[b.active_vein] = move cwd
+            cmds.focus(terminal_view_id())
+        },
+        .Err(e) => { std.sys.Stdio.eprintln("ichor: could not split pane ($e)") },
+    }
+}

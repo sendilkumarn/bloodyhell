@@ -6,6 +6,9 @@ pub enum Reflex {
     Aspirate,
     Transfuse,
     Draw,
+    Split(bool),
+    ZoomPane,
+    FocusPane { dx: i64, dy: i64 },
     Clamp,
     VeinAt(u64),
     LastVein,
@@ -31,7 +34,7 @@ pub enum Reflex {
 pub fn Reflex.is_repeatable(r: Reflex) -> bool {
     match r {
         .Dilate | .Constrict | .NextVein | .PrevVein | .ScrollPageUp | .ScrollPageDown | .PrevPrompt | .NextPrompt => true,
-        .VeinAt(_) | .LastVein | .RecentVein | .SelectAll | .CopyViewport | .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .SelectLastOutput | .Flush => false,
+        .Split(_) | .ZoomPane | .FocusPane { .. } | .VeinAt(_) | .LastVein | .RecentVein | .SelectAll | .CopyViewport | .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .SelectLastOutput | .Flush => false,
     }
 }
 
@@ -103,7 +106,7 @@ pub fn default_bindings() -> Vec<Binding> {
     let cmd_shift: ui.Mods = ui.Mods { cmd: true, shift: true }
     let shift: ui.Mods = ui.Mods { shift: true }
 
-    let out: Vec<Binding> = Vec.with_capacity(36u64)
+    let out: Vec<Binding> = Vec.with_capacity(43u64)
     out.push(Binding { key: .Char { ch: 99u32 }, mods: cmd, reflex: .Aspirate })       // Cmd+c
     out.push(Binding { key: .Char { ch: 118u32 }, mods: cmd, reflex: .Transfuse })     // Cmd+v
     out.push(Binding { key: .Char { ch: 97u32 }, mods: cmd, reflex: .SelectAll })
@@ -115,6 +118,14 @@ pub fn default_bindings() -> Vec<Binding> {
     }
     out.push(Binding { key: .Char { ch: 57u32 }, mods: cmd, reflex: .LastVein })
     out.push(Binding { key: .Char { ch: 106u32 }, mods: cmd, reflex: .RecentVein })
+    let cmd_opt = ui.Mods { cmd: true, opt: true }
+    out.push(Binding { key: .Char { ch: 100u32 }, mods: cmd, reflex: .Split(true) })
+    out.push(Binding { key: .Char { ch: 100u32 }, mods: cmd_shift, reflex: .Split(false) })
+    out.push(Binding { key: .Enter, mods: cmd_shift, reflex: .ZoomPane })
+    out.push(Binding { key: .Left, mods: cmd_opt, reflex: .FocusPane { dx: -1i64, dy: 0i64 } })
+    out.push(Binding { key: .Right, mods: cmd_opt, reflex: .FocusPane { dx: 1i64, dy: 0i64 } })
+    out.push(Binding { key: .Up, mods: cmd_opt, reflex: .FocusPane { dx: 0i64, dy: -1i64 } })
+    out.push(Binding { key: .Down, mods: cmd_opt, reflex: .FocusPane { dx: 0i64, dy: 1i64 } })
     out.push(Binding { key: .Char { ch: 116u32 }, mods: cmd, reflex: .Draw })          // Cmd+t
     out.push(Binding { key: .Char { ch: 119u32 }, mods: cmd, reflex: .Clamp })         // Cmd+w
     out.push(Binding { key: .Char { ch: 93u32 }, mods: cmd_shift, reflex: .NextVein }) // Cmd+Shift+]

@@ -1,0 +1,321 @@
+namespace ichor.panes
+
+/// Each tab is a binary tree in preorder. A zero ID marks a branch followed
+/// by its two subtrees. Ratios are thousandths of the usable span.
+@derive(std.Json, Copy)
+priv struct Node {
+    id: u64,
+    side_by_side: bool = false,
+    ratio: u64 = 500u64,
+}
+
+@derive(std.Json)
+priv struct Tab {
+    nodes: Vec<Node>,
+    selected: u64,
+    zoom: bool = false,
+}
+
+@derive(std.Json)
+pub struct Layout {
+    priv tabs: Vec<Tab>,
+}
+
+@derive(Copy)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+@derive(Copy)
+pub struct Pane { pub id: u64, pub rect: Rect }
+
+@derive(Copy)
+pub struct Divider {
+    pub node: u64,
+    pub side_by_side: bool,
+    pub rect: Rect,
+    pub bounds: Rect,
+    priv tab_index: u64,
+}
+
+pub struct Frame {
+    pub panes: Vec<Pane>,
+    pub dividers: Vec<Divider>,
+}
+
+pub fn Layout.new() -> Layout {
+    Layout { tabs: Vec.new<Tab>() }
+}
+
+pub fn Layout.count(l: Layout) -> u64 { l.tabs.len() }
+
+/// Returns count() for an unknown ID.
+pub fn Layout.tab(l: Layout, id: u64) -> u64 {
+    if id != 0u64 {
+        for i in 0u64..l.count() {
+            for n in l.tabs[i].nodes {
+                if n.id == id { return i }
+            }
+        }
+    }
+    l.count()
+}
+
+pub fn Layout.selected(l: Layout, index: u64) -> u64 {
+    if index < l.count() { l.tabs[index].selected } else { 0u64 }
+}
+
+pub fn Layout.add(mut l: Layout, id: u64) {
+    if id == 0u64 || l.tab(id) < l.count() { return }
+    let nodes = Vec.new<Node>()
+    nodes.push(Node { id })
+    l.tabs.push(Tab { nodes: move nodes, selected: id })
+}
+
+pub fn Layout.focus(mut l: Layout, id: u64) {
+    let i = l.tab(id)
+    if i < l.count() { l.tabs[i].selected = id }
+}
+
+pub fn Layout.maximized(l: Layout, id: u64) -> bool {
+    let i = l.tab(id)
+    i < l.count() && l.tabs[i].zoom && l.tabs[i].selected == id
+}
+
+pub fn Layout.toggle(mut l: Layout, id: u64) {
+    let i = l.tab(id)
+    if i < l.count() && l.tabs[i].nodes.len() > 1u64 {
+        let zoom = !l.maximized(id)
+        l.tabs[i].selected = id
+        l.tabs[i].zoom = zoom
+    }
+}
+
+pub fn Layout.split(mut l: Layout, id: u64, new_id: u64, side_by_side: bool) {
+    let i = l.tab(id)
+    if i == l.count() || new_id == 0u64 || l.tab(new_id) < l.count() { return }
+    let nodes = Vec.new<Node>()
+    for n in l.tabs[i].nodes {
+        if n.id == id {
+            nodes.push(Node { id: 0u64, side_by_side })
+            nodes.push(Node { id })
+            nodes.push(Node { id: new_id })
+        } else {
+            nodes.push(n)
+        }
+    }
+    l.tabs[i] = Tab { nodes: move nodes, selected: new_id }
+}
+
+/// Walk backwards over complete left subtrees until reaching the parent.
+priv fn parent(nodes: Vec<Node>, leaf: u64) -> u64 {
+    let i = leaf
+    let completed = 0u64
+    while i > 0u64 {
+        i -= 1u64
+        if nodes[i].id != 0u64 {
+            completed += 1u64
+        } else if completed < 2u64 {
+            return i
+        } else {
+            completed -= 1u64
+        }
+    }
+    0u64
+}
+
+pub fn Layout.close(mut l: Layout, id: u64) -> u64 {
+    let i = l.tab(id)
+    if i == l.count() { return 0u64 }
+    if l.tabs[i].nodes.len() == 1u64 {
+        try {
+            let _ = l.tabs.remove(i)?
+        } catch { std.NotFound => { return 0u64 } }
+        if i > 0u64 && i == l.count() { return l.selected(i - 1u64) }
+        return l.selected(i)
+    }
+    let leaf = 0u64
+    while l.tabs[i].nodes[leaf].id != id { leaf += 1u64 }
+    let branch = parent(l.tabs[i].nodes, leaf)
+    let selected = l.selected(i)
+    if selected == id {
+        let sibling = branch + 1u64
+        if sibling == leaf { sibling += 1u64 }
+        while l.tabs[i].nodes[sibling].id == 0u64 { sibling += 1u64 }
+        selected = l.tabs[i].nodes[sibling].id
+    }
+    let nodes = Vec.new<Node>()
+    for j in 0u64..l.tabs[i].nodes.len() {
+        if j != leaf && j != branch { nodes.push(l.tabs[i].nodes[j]) }
+    }
+    l.tabs[i] = Tab { nodes: move nodes, selected }
+    selected
+}
+
+priv fn Rect.contains(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+pub fn Frame.hit(f: Frame, x: f32, y: f32) -> u64 {
+    for p in f.panes {
+        if p.rect.contains(x, y) { return p.id }
+    }
+    0u64
+}
+
+pub fn Frame.divider(f: Frame, x: f32, y: f32) -> Option<Divider> {
+    for d in f.dividers {
+        if d.rect.contains(x, y) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn layout_frame(l: Layout, id: u64, w: f32, h: f32, allow_zoom: bool) -> Frame {
+    let f = Frame { panes: Vec.new<Pane>(), dividers: Vec.new<Divider>() }
+    let i = l.tab(id)
+    if i == l.count() { return f }
+    let root = Rect { x: 0.0f32, y: 0.0f32, w: std.f32.max(w, 0.0f32), h: std.f32.max(h, 0.0f32) }
+    if allow_zoom && l.tabs[i].zoom {
+        f.panes.push(Pane { id, rect: root })
+        return f
+    }
+    let pending = Vec.new<Rect>()
+    pending.push(root)
+    for j in 0u64..l.tabs[i].nodes.len() {
+        let n = l.tabs[i].nodes[j]
+        let r = pending.pop() ?? root
+        if n.id != 0u64 {
+            f.panes.push(Pane { id: n.id, rect: r })
+            continue
+        }
+        let span = if n.side_by_side { r.w } else { r.h }
+        let gap = std.f32.min(6.0f32, span * 0.2f32)
+        let available = span - gap
+        let first = available * (n.ratio.to_f32() / 1000.0f32)
+        let a = r
+        let b = r
+        let line = r
+        if n.side_by_side {
+            a.w = first
+            line.x += first
+            line.w = gap
+            b.x = line.x + gap
+            b.w = available - first
+        } else {
+            a.h = first
+            line.y += first
+            line.h = gap
+            b.y = line.y + gap
+            b.h = available - first
+        }
+        f.dividers.push(Divider { node: j, tab_index: i, side_by_side: n.side_by_side, bounds: r, rect: line })
+        pending.push(b)
+        pending.push(a)
+    }
+    f
+}
+
+pub fn Layout.frame(l: Layout, id: u64, w: f32, h: f32) -> Frame {
+    layout_frame(l, id, w, h, true)
+}
+
+pub fn Layout.drag(mut l: Layout, d: Divider, x: f32, y: f32) {
+    let i = d.tab_index
+    if i >= l.count() || d.node >= l.tabs[i].nodes.len() { return }
+    let n = l.tabs[i].nodes[d.node]
+    if n.id != 0u64 || n.side_by_side != d.side_by_side { return }
+    let gap = if d.side_by_side { d.rect.w } else { d.rect.h }
+    let span = if d.side_by_side { d.bounds.w } else { d.bounds.h }
+    if span <= gap { return }
+    let offset = if d.side_by_side { x - d.bounds.x } else { y - d.bounds.y }
+    let ratio = (offset - gap * 0.5f32) * 1000.0f32 / (span - gap)
+    l.tabs[i].nodes[d.node].ratio = std.f32.max(100.0f32, std.f32.min(900.0f32, ratio + 0.5f32)).to_u64()
+}
+
+/// Choose the nearest facing edge with perpendicular overlap. Break ties
+/// by distance between centers, then by tree order.
+pub fn Layout.neighbor(l: Layout, id: u64, dx: i64, dy: i64) -> u64 {
+    if (dx == 0i64) == (dy == 0i64) { return id }
+    let f = layout_frame(l, id, 10000.0f32, 10000.0f32, false)
+    let best = id
+    let distance = 20000.0f32
+    let offset = 20000.0f32
+    for p in f.panes {
+        if p.id != id { continue }
+        let a = p.rect
+        for q in f.panes {
+            let b = q.rect
+            let gap = 0.0f32
+            let delta = 0.0f32
+            if dx != 0i64 {
+                if a.y >= b.y + b.h || b.y >= a.y + a.h { continue }
+                gap = if dx > 0i64 { b.x - a.x - a.w } else { a.x - b.x - b.w }
+                delta = std.f32.abs(a.y - b.y + (a.h - b.h) * 0.5f32)
+            } else {
+                if a.x >= b.x + b.w || b.x >= a.x + a.w { continue }
+                gap = if dy > 0i64 { b.y - a.y - a.h } else { a.y - b.y - b.h }
+                delta = std.f32.abs(a.x - b.x + (a.w - b.w) * 0.5f32)
+            }
+            if gap >= 0.0f32 && (gap < distance || (gap == distance && delta < offset)) {
+                best = q.id
+                distance = gap
+                offset = delta
+            }
+        }
+    }
+    best
+}
+
+/// Snapshot references are one-based positions in the saved vein list.
+priv fn position(ids: Vec<u64>, id: u64) -> u64 {
+    for i in 0u64..ids.len() {
+        if ids[i] == id { return i + 1u64 }
+    }
+    0u64
+}
+
+pub fn Layout.save(l: Layout, ids: Vec<u64>) -> str {
+    let saved = l.clone()
+    for t in mut saved.tabs {
+        t.selected = position(ids, t.selected)
+        for n in mut t.nodes {
+            if n.id != 0u64 { n.id = position(ids, n.id) }
+        }
+    }
+    std.json.encode(saved)
+}
+
+/// Require complete trees, a selected leaf per tab and every saved shell
+/// exactly once. Validate before allowing any traversal of the snapshot.
+priv fn rebind(mut l: Layout, ids: Vec<u64>) -> bool {
+    let seen = Vec.filled<bool>(ids.len(), false)
+    let leaves = 0u64
+    for t in mut l.tabs {
+        let slots = 1u64
+        let found = false
+        for n in mut t.nodes {
+            if slots == 0u64 { return false }
+            if n.id == 0u64 {
+                if n.ratio < 100u64 || n.ratio > 900u64 { return false }
+                slots += 1u64
+            } else {
+                if n.id > ids.len() || seen[n.id - 1u64] { return false }
+                seen[n.id - 1u64] = true
+                if n.id == t.selected { found = true }
+                n.id = ids[n.id - 1u64]
+                leaves += 1u64
+                slots -= 1u64
+            }
+        }
+        if slots != 0u64 || !found { return false }
+        t.selected = ids[t.selected - 1u64]
+        if t.nodes.len() == 1u64 { t.zoom = false }
+    }
+    leaves == ids.len()
+}
+
+pub fn restore(data: str, ids: Vec<u64>) -> Layout {
+    let l = std.json.decode<Layout>(data) ?? Layout.new()
+    if rebind(mut l, ids) { return l }
+    let flat = Layout.new()
+    for id in ids { flat.add(id) }
+    flat
+}
