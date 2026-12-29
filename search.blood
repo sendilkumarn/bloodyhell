@@ -17,6 +17,9 @@ pub struct Results {
     /// rows independently, so the same row and column in the other one is
     /// different text entirely.
     pub alt: bool,
+    /// The screen's reflow generation when it was scanned. A reset or a
+    /// rewrap moves every row, and neither changes the width.
+    pub reflow: u64,
     pub matches: Vec<vt.SearchMatch>,
 }
 
@@ -24,6 +27,35 @@ pub struct Results {
 /// eviction changes.
 pub fn Results.lifetime_row(g: Results, i: u64) -> u64 {
     g.evicted.wrapping_add(g.matches[i].abs_row)
+}
+
+/// How many earlier matches sit on exactly the same cell as match `i`.
+///
+/// Searching for one scalar of a grapheme cluster can match it twice in the
+/// same cell — `👨` inside `👨‍👨‍👧‍👧` — and then nothing but the order
+/// distinguishes the two.
+pub fn Results.duplicates_before(g: Results, i: u64) -> u64 {
+    let n: u64 = 0u64
+    let j: u64 = i
+    while j > 0u64 {
+        let k: u64 = j - 1u64
+        if g.matches[k].abs_row != g.matches[i].abs_row
+            || g.matches[k].start_col != g.matches[i].start_col {
+            break
+        }
+        n += 1u64
+        j = k
+    }
+    n
+}
+
+/// How many times the pane's active screen has been reflowed or replaced.
+///
+/// `vt` advances this on a hard reset and on a resize that rewraps rows —
+/// exactly the operations that leave row numbers describing other text while
+/// the width and the eviction count may both look unchanged.
+pub fn reflow_gen(t: vt.Terminal) -> u64 {
+    if t.is_alt_screen() { t.alt.reflow_gen } else { t.primary.reflow_gen }
 }
 
 /// Rows the pane's active screen has dropped off the top.
@@ -61,10 +93,12 @@ pub struct Mark {
     pub cols: u64,
     /// Whether the match was on the alternate screen.
     pub alt: bool,
-    /// Rows the pane had dropped when the mark was taken. Eviction only ever
-    /// grows while a screen lives, so a smaller number means the screen was
-    /// replaced — a hard reset — and the old row numbers mean nothing.
-    pub evicted: u64,
+    /// The screen's reflow generation when the mark was taken.
+    pub reflow: u64,
+    /// Which occurrence this was among matches sharing its row and column.
+    /// A grapheme can hold the same scalar more than once, so two matches
+    /// can land on one cell and only their order tells them apart.
+    pub dup: u64,
 }
 
 pub struct Search {
@@ -158,7 +192,8 @@ pub fn Search.mark(s: Search) -> Option<Mark> {
                 start_col: g.matches[i].start_col,
                 cols: g.cols,
                 alt: g.alt,
-                evicted: g.evicted,
+                reflow: g.reflow,
+                dup: g.duplicates_before(i),
             })
         }
     }
@@ -234,7 +269,7 @@ priv fn Search.locate(s: Search, m: Mark, prior_ids: [u64]) -> Placement {
         // after the screen was replaced, is different text: placed, never
         // matched. Eviction only grows while a screen lives, so a count that
         // has gone backwards is a hard reset.
-        if g.cols != m.cols || g.alt != m.alt || g.evicted < m.evicted {
+        if g.cols != m.cols || g.alt != m.alt || g.reflow != m.reflow {
             return .After(g.first)
         }
         return locate_in(g, m)
@@ -274,10 +309,12 @@ priv fn locate_in(g: Results, m: Mark) -> Placement {
             hi = mid
         }
     }
-    if lo < g.matches.len()
-        && g.lifetime_row(lo) == m.lifetime_row
-        && g.matches[lo].start_col == m.start_col {
-        .Exact(g.first + lo)
+    // Among matches on the same cell, the one the mark counted to.
+    let at: u64 = lo + m.dup
+    if at < g.matches.len()
+        && g.lifetime_row(at) == m.lifetime_row
+        && g.matches[at].start_col == m.start_col {
+        .Exact(g.first + at)
     } else {
         .After(g.first + lo)
     }
@@ -337,6 +374,7 @@ priv fn Results.describes(g: Results, t: vt.Terminal) -> bool {
         && g.cols == t.size().cols
         && g.alt == t.is_alt_screen()
         && g.evicted == evicted_rows(t)
+        && g.reflow == reflow_gen(t)
 }
 
 priv fn Search.scan(
@@ -346,7 +384,9 @@ priv fn Search.scan(
     active: u64,
     reuse: bool,
 ) {
-    let previous: Vec<Results> = move s.groups
+    // A fresh scan keeps nothing, so let the old results go before the new
+    // ones are built rather than holding both at once.
+    let previous: Vec<Results> = if reuse { move s.groups } else { Vec.new<Results>() }
     s.groups = Vec.new<Results>()
     s.count = 0u64
     s.current = 0u64
@@ -393,7 +433,8 @@ priv fn Search.scan(
                 id: ids[i], generation: veins[i].terminal.generation,
                 first, evicted: evicted_rows(veins[i].terminal),
                 cols: veins[i].terminal.size().cols,
-                alt: veins[i].terminal.is_alt_screen(), matches: move matches,
+                alt: veins[i].terminal.is_alt_screen(),
+                reflow: reflow_gen(veins[i].terminal), matches: move matches,
             })
         }
         i += 1u64
@@ -412,10 +453,12 @@ priv fn take_reusable_matches(
     t: vt.Terminal,
 ) -> Option<Vec<vt.SearchMatch>> {
     for i in 0u64..previous.len() {
-        if previous[i].id == id && previous[i].describes(t) {
-            let taken: Results = previous.remove(i) ?? return .None
-            return .Some(move taken.matches)
-        }
+        if previous[i].id != id { continue }
+        // Taken either way: a stale group is dropped here rather than held
+        // alongside the replacement being scanned for it.
+        let keep: bool = previous[i].describes(t)
+        let taken: Results = previous.remove(i) ?? return .None
+        return if keep { .Some(move taken.matches) } else { .None }
     }
     .None
 }

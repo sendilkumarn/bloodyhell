@@ -22,7 +22,7 @@ priv fn one_group(id: u64, generation: u64, evicted: u64, cols: u64, rows: [u64]
     for row in rows {
         matches.push(vt.SearchMatch { abs_row: row, start_col: 0u64, end_col: 3u64 })
     }
-    Results { id, generation, first: 0u64, evicted, cols, alt: false, matches: move matches }
+    Results { id, generation, first: 0u64, evicted, cols, alt: false, reflow: 0u64, matches: move matches }
 }
 
 test "a match that has gone hands the selection to the side you were heading" {
@@ -33,7 +33,7 @@ test "a match that has gone hands the selection to the side you were heading" {
 
     let prior: Vec<u64> = s.group_ids()
     let .Some(m) = s.mark() else { assert false; return }
-    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64, alt: false, evicted: 0u64 }
+    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64, alt: false, reflow: 0u64, dup: 0u64 }
 
     // Still there: an exact restore, and the caller goes on to advance.
     assert s.restore(m, false, prior.view_of())
@@ -92,7 +92,7 @@ test "an evicted clot does not move the match the selection is on" {
     let before = Vec.new<vt.SearchMatch>()
     before.push(vt.SearchMatch { abs_row: 4u64, start_col: 0u64, end_col: 3u64 })
     before.push(vt.SearchMatch { abs_row: 9u64, start_col: 0u64, end_col: 3u64 })
-    s.groups.push(Results { id: 3u64, generation: 1u64, first: 0u64, evicted: 100u64, cols: 80u64, alt: false, matches: move before })
+    s.groups.push(Results { id: 3u64, generation: 1u64, first: 0u64, evicted: 100u64, cols: 80u64, alt: false, reflow: 0u64, matches: move before })
     s.count = 2u64
     s.current = 1u64
 
@@ -106,7 +106,7 @@ test "an evicted clot does not move the match the selection is on" {
     let after = Vec.new<vt.SearchMatch>()
     after.push(vt.SearchMatch { abs_row: 3u64, start_col: 0u64, end_col: 3u64 })
     s.groups.clear()
-    s.groups.push(Results { id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, cols: 80u64, alt: false, matches: move after })
+    s.groups.push(Results { id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, cols: 80u64, alt: false, reflow: 0u64, matches: move after })
     s.count = 1u64
     s.current = 0u64
     assert s.restore(m, false, prior.view_of())
@@ -196,20 +196,23 @@ test "a tab closing takes several panes, and the selection still goes the right 
     assert s.current == 0u64
 }
 
-test "a hard reset makes old row numbers meaningless" {
+test "a reset or a rewrap makes old row numbers meaningless" {
     let s = Search {}
     s.groups.push(one_group(9u64, 1u64, 40u64, 80u64, [2u64]))
     s.count = 1u64
     s.current = 0u64
     let prior: Vec<u64> = s.group_ids()
     let .Some(m) = s.mark() else { assert false; return }
-    assert m.evicted == 40u64
+    assert m.reflow == 0u64
 
-    // `reset` replaces the screen and puts the eviction count back to zero
-    // at the same width. A match that lands on the old coordinates is new
-    // text, and treating it as the same one would skip it.
+    // A hard reset replaces the screen at the same width, and a resize that
+    // rewraps moves every row; vt counts both. A match landing on the old
+    // coordinates afterwards is new text, and calling it the same one would
+    // make navigation skip it.
+    let after = one_group(9u64, 2u64, 0u64, 80u64, [42u64])
+    after.reflow = 1u64
     s.groups.clear()
-    s.groups.push(one_group(9u64, 2u64, 0u64, 80u64, [42u64]))
+    s.groups.push(move after)
     s.count = 1u64
     assert !s.restore(m, false, prior.view_of())
 }
@@ -299,28 +302,42 @@ test "a rescan leaves the panes that have not changed alone" {
     provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
         let m = ichor.marrow.Marrow.default()
         let veins = Vec.new<ichor.vein.Vein>()
-        let a = ichor.vein.build_terminal(m, 4u64, 32u64)
-        a.feed_str("needle one")
-        let z = ichor.vein.build_terminal(m, 4u64, 32u64)
+        // The quiet pane is scrolled back into its clot. A regex scan walks
+        // it by scrolling to the bottom and back, which moves the terminal's
+        // generation — so if this pane were rescanned, it would show.
+        let a = ichor.vein.build_terminal(m, 3u64, 32u64)
+        a.feed_str("needle one\r\nfiller\r\nfiller\r\nfiller\r\nfiller\r\nfiller")
+        a.scroll(.Top)
+        let z = ichor.vein.build_terminal(m, 3u64, 32u64)
         z.feed_str("needle two")
         veins.push(ichor.vein.Vein.new(move a, .None))
         veins.push(ichor.vein.Vein.new(move z, .None))
         let b = Body.from_veins(move veins, m, ichor.serum.arterial())
         let cmds = ui.Cmds.new<Signal>()
+        let cmd = ui.Mods { cmd: true }
         let shift = ui.Mods { cmd: true, shift: true }
         on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: shift, repeat: false }, mut cmds)
-        on(mut b, .TextInput("needle"), mut cmds)
+        on(mut b, .KeyDown { key: .Char { ch: 114u32 }, mods: cmd, repeat: false }, mut cmds)
+        on(mut b, .TransfuseText("needle"), mut cmds)
+        assert b.search.pattern
         assert b.search.count == 2u64
 
-        // Only the second pane prints. The first pane's results are the same
-        // object afterwards — same generation, same matches — so nothing
-        // rescanned its clot on the printing pane's account.
-        let quiet_before = b.search.groups[0].generation
+        let quiet_generation = b.search.groups[0].generation
+        let quiet_offset = b.veins[0].terminal.viewport_offset()
+        assert quiet_offset > 0u64
+
+        // Only the second pane prints.
         b.veins[1].terminal.feed_str("\r\nneedle three")
         b.now_ns += 1_000_000_000u64
         on(mut b, .Pump, mut cmds)
         assert b.search.count == 3u64
-        assert b.search.groups[0].generation == quiet_before
+
+        // The quiet pane was not scanned again: its generation never moved,
+        // and it is still scrolled exactly where it was. A full rescan would
+        // have scrolled it to the bottom and back to walk its rows.
+        assert b.search.groups[0].generation == quiet_generation
+        assert b.veins[0].terminal.generation == quiet_generation
+        assert b.veins[0].terminal.viewport_offset() == quiet_offset
         assert b.search.groups[0].matches.len() == 1u64
         assert b.search.groups[1].matches.len() == 2u64
         Body.clamp_all(move b)
