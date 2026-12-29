@@ -232,8 +232,11 @@ quietly.
 - Values may be unquoted, single-quoted (`'...'`, literal), or double-quoted
   (`"..."`, supporting `\"`, `\\`, `\n`, and `\t`).
 - Unknown keys are logged as warnings to `stderr` without failing.
-- Syntax errors, invalid values, or invalid UTF-8 are logged to `stderr` and
-  `ichor` falls back to defaults.
+- A malformed line or an invalid value costs you that line and nothing else: it
+  is logged to `stderr`, the setting it names keeps the value it already had,
+  and every other line in the file still applies.
+- A marrow file that cannot be read, or that is not valid UTF-8, is logged to
+  `stderr` and `ichor` starts from defaults.
 
 ### Supported Keys
 

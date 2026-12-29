@@ -13,21 +13,20 @@ priv fn assert_valid_marrow(m: Marrow) {
 
 priv fn assert_parse_invariants(input: str, move base: Marrow) {
     let line_count: u64 = std.text.lines(input).len()
-    match try parse_over(move base, input) {
-        .Ok(res) => {
-            assert_valid_marrow(res.marrow)
-            for w in res.warnings {
-                assert w.line >= 1u64
-                assert w.line <= line_count
-                assert !w.key.is_empty()
-                assert !w.message.is_empty()
-            }
-        },
-        .Err(err) => {
-            assert err.line >= 1u64
-            assert err.line <= line_count
-            assert !err.detail.is_empty()
-        },
+    let res: ParseResult = parse_over(move base, input)
+    // Whatever the input, the marrow that comes back is usable: a rejected line
+    // is skipped, never half-applied.
+    assert_valid_marrow(res.marrow)
+    for w in res.warnings {
+        assert w.line >= 1u64
+        assert w.line <= line_count
+        assert !w.key.is_empty()
+        assert !w.message.is_empty()
+    }
+    for e in res.errors {
+        assert e.line >= 1u64
+        assert e.line <= line_count
+        assert !e.detail.is_empty()
     }
 }
 
@@ -145,40 +144,38 @@ test "fuzz: marrow parse survives arbitrary bytes and hostile configs without tr
     assert_parse_invariants(text, move Marrow.default())
 }
 
-test "property: marrow parser invariants and atomic rejection on mid-file error" {
+test "property: marrow parser invariants and per-line recovery on a mid-file error" {
     verify.property(verify.TrialOptions { seed: 0x4D415252u64, trials: 200u64, name: "marrow_parse" }) { mut t =>
         let text: str = build_hostile_config(mut t)
         let lines: Vec<str> = std.text.lines(text)
-        let ok: bool = match try parse(text) {
-            .Ok(res) => {
-                let m: Marrow = res.marrow
-                let valid_m: bool = !m.font_family.is_empty()
-                    && std.f32.is_finite(m.font_size)
-                    && m.font_size >= MIN_FONT_SIZE
-                    && m.font_size <= MAX_FONT_SIZE
-                    && !m.serum.is_empty()
-                    && m.clot_lines <= vt.MAX_SCROLLBACK_LINES
-                    && std.f32.is_finite(m.window_padding)
-                    && m.window_padding >= 0.0f32
-                    && m.window_padding <= MAX_WINDOW_PADDING
-                    && !m.shell.is_empty()
-                let valid_w: bool = true
-                for w in res.warnings {
-                    if w.line < 1u64 || w.line > lines.len() || w.key.is_empty() {
-                        valid_w = false
-                    }
-                }
-                valid_m && valid_w
-            },
-            .Err(err) => {
-                err.line >= 1u64 && err.line <= lines.len() && !err.detail.is_empty()
-            },
+        let res: ParseResult = parse(text)
+        let m: Marrow = res.marrow
+        let valid_m: bool = !m.font_family.is_empty()
+            && std.f32.is_finite(m.font_size)
+            && m.font_size >= MIN_FONT_SIZE
+            && m.font_size <= MAX_FONT_SIZE
+            && !m.serum.is_empty()
+            && m.clot_lines <= vt.MAX_SCROLLBACK_LINES
+            && std.f32.is_finite(m.window_padding)
+            && m.window_padding >= 0.0f32
+            && m.window_padding <= MAX_WINDOW_PADDING
+            && !m.shell.is_empty()
+        let valid_w: bool = true
+        for w in res.warnings {
+            if w.line < 1u64 || w.line > lines.len() || w.key.is_empty() {
+                valid_w = false
+            }
         }
-        ok
+        for e in res.errors {
+            if e.line < 1u64 || e.line > lines.len() || e.detail.is_empty() {
+                valid_w = false
+            }
+        }
+        valid_m && valid_w
     }
 
-    // Atomic rejection: valid lines before a failing line must NOT leak partial mutations
-    // through load_marrow(); it must return clean Marrow.default().
+    // Per-line recovery through load_marrow(): the five good lines apply, the
+    // sixth is reported on stderr, and only that one setting keeps its default.
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
         let partial_bad: str = "font_family = CustomMono\n"
             .concat("font_size = 24\n")
@@ -189,7 +186,13 @@ test "property: marrow parser invariants and atomic rejection on mid-file error"
         std.sys.write_text("/partial.marrow", partial_bad)?
         std.sys.Env.Test.set("ICHOR_MARROW", "/partial.marrow")
         let loaded: Marrow = ichor.load_marrow()
-        assert loaded == Marrow.default()
+        assert loaded != Marrow.default()
+        assert loaded.font_family == "CustomMono"
+        assert loaded.font_size == 24.0f32
+        assert loaded.serum == "plasma"
+        assert loaded.clot_lines == 42u64
+        assert loaded.motion == .Still
+        assert loaded.window_padding == DEFAULT_WINDOW_PADDING
         assert std.sys.Stdio.Capture.stderr_text()?.contains("line 6")
     }
 }
@@ -197,15 +200,15 @@ test "property: marrow parser invariants and atomic rejection on mid-file error"
 test "Circulation defaults off and accepts independent disk and live settings" {
     let defaults: Marrow = Marrow.default()
     assert !defaults.save_session && defaults.tmux_path.is_empty()
-    let disk: ParseResult = parse("save-session = yes\n")?
+    let disk: ParseResult = parse("save-session = yes\n")
     assert disk.marrow.save_session && disk.marrow.tmux_path.is_empty()
-    let live: ParseResult = parse("tmux_path = '/opt/my tools/tmux'\n")?
+    let live: ParseResult = parse("tmux_path = '/opt/my tools/tmux'\n")
     assert !live.marrow.save_session && live.marrow.tmux_path == "/opt/my tools/tmux"
     let invalid: [str; 2] = ["tmux_path = bin/tmux", "save_session = maybe"]
     for input in invalid {
-        match try parse(input) {
-            .Ok(_) => { assert false },
-            .Err(e) => { assert e.line == 1u64 },
-        }
+        let r: ParseResult = parse(input)
+        assert r.errors.len() == 1u64
+        assert r.errors[0].line == 1u64
+        assert r.marrow == Marrow.default()
     }
 }

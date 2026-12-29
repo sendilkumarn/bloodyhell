@@ -548,7 +548,7 @@ test "copy viewport respects scroll position and preserves selection while selec
 
 test "recovery opens fresh shells in tab order and keeps the selected tab and history" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
-        let config: ichor.marrow.ParseResult = ichor.marrow.parse("save_session = true\nshell = /bin/cat\n")?
+        let config: ichor.marrow.ParseResult = ichor.marrow.parse("save_session = true\nshell = /bin/cat\n")
         let tabs: Vec<ichor.circulation.Tab> = Vec.new<ichor.circulation.Tab>()
         tabs.push(ichor.circulation.Tab { cwd: "/tmp", text: "previous output" })
         tabs.push(ichor.circulation.Tab { cwd: "/missing-ichor-path/no-such-directory", text: "other tab" })
