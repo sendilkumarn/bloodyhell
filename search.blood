@@ -520,7 +520,7 @@ pub fn reveal(mut t: vt.Terminal, row: u64) -> bool {
     row + 2u64 >= ichor.perfuse.viewport_top_abs_row(t) + rows
 }
 
-pub fn highlight<S>(mut v: ui.View<S>, s: Search, id: u64, t: vt.Terminal, opts: ichor.perfuse.PerfusionOptions, fg: ui.Color) {
+pub fn highlight<S: std.Storable>(mut v: ui.View<S>, s: Search, id: u64, t: vt.Terminal, opts: ichor.perfuse.PerfusionOptions, fg: ui.Color) {
     if !s.open { return }
     let top: u64 = ichor.perfuse.viewport_top_abs_row(t)
     let size: vt.GridSize = t.size()
@@ -559,7 +559,7 @@ pub fn highlight<S>(mut v: ui.View<S>, s: Search, id: u64, t: vt.Terminal, opts:
     }
 }
 
-pub fn bar<S>(mut v: ui.View<S>, s: Search, width: f32, height: f32, m: ichor.perfuse.CellMetrics, faces: ichor.perfuse.FontFaces, bg: ui.Color, fg: ui.Color) {
+pub fn bar<S: std.Storable>(mut v: ui.View<S>, s: Search, width: f32, height: f32, m: ichor.perfuse.CellMetrics, faces: ichor.perfuse.FontFaces, bg: ui.Color, fg: ui.Color) {
     if !s.open { return }
     let h: f32 = m.cell_height + 10.0f32
     let y: f32 = if s.bar_above { 0.0f32 } else { height - h }
