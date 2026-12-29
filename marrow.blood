@@ -385,14 +385,25 @@ priv fn bad_value(line: u64, key: str, value: str, detail: str) -> ParseError {
 }
 
 /// The key a line names, even when the line is too malformed to split on `=`.
+///
+/// Reads the leading identifier and stops at the first byte that cannot be part
+/// of a key, whatever that byte is: `shell: /bin/sh`, `shell /bin/sh` and
+/// `shell/bin/sh` all name `shell`, while `shellfish` names itself.
 priv fn leading_key(line: str) -> str {
     let i: u64 = 0u64
-    while i < line.len() {
-        let b: u8 = line.byte(i)
-        if b == 0x20u8 || b == 0x09u8 || b == 0x3Du8 { break }
+    while i < line.len() && is_key_byte(line.byte(i)) {
         i += 1u64
     }
     normalize_key(line[0..i].clone())
+}
+
+/// True for a byte a marrow key may contain: ASCII letters, digits, `_` and `-`.
+priv fn is_key_byte(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x5Fu8
+        || b == 0x2Du8
 }
 
 /// True for either half of the `shell` / `shell_args` pair.

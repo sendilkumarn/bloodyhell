@@ -361,3 +361,31 @@ test "discarding the shell pair says so, naming the shell that will run" {
     assert over.warnings[0].message.contains("/bin/dash")
     assert over.marrow.shell == "/bin/dash"
 }
+
+test "the shell pair is recognised whatever separator the typo used" {
+    // Whatever stands between the key and its value, the key is still `shell`.
+    let separators: [str; 5] = [
+        "shell: /usr/bin/ssh",
+        "shell\t/usr/bin/ssh",
+        "shell/usr/bin/ssh",
+        "shell  /usr/bin/ssh",
+        "SHELL: /usr/bin/ssh",
+    ]
+    for line in separators {
+        let text: str = line.concat("\nshell_args = prod\n")
+        let r: ParseResult = parse(text)
+        assert r.errors.len() == 1u64
+        assert r.marrow.shell == DEFAULT_SHELL
+        assert r.marrow.shell_args.is_empty()
+    }
+
+    // Keys that merely begin with the same letters keep their own identity.
+    let unrelated: [str; 2] = ["shellfish: nope", "shell_argsy: nope"]
+    for line in unrelated {
+        let text: str = line.concat("\nshell = /bin/zsh\nshell_args = -l\n")
+        let r: ParseResult = parse(text)
+        assert r.errors.len() == 1u64
+        assert r.marrow.shell == "/bin/zsh"
+        assert r.marrow.shell_args.len() == 1u64
+    }
+}
