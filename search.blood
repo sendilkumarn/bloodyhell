@@ -67,6 +67,20 @@ pub fn evicted_rows(t: vt.Terminal) -> u64 {
     if t.is_alt_screen() { t.alt.evicted_rows } else { t.primary.evicted_rows }
 }
 
+/// True when the results held for pane `id` were scanned at the shape the
+/// pane has now: same width, same screen, same reflow generation.
+///
+/// Scrolling does not change any of these, which is the point: a scroll may
+/// be carried across, a rewrap may not.
+pub fn group_matches_shape(s: Search, id: u64, t: vt.Terminal) -> bool {
+    for g in s.groups {
+        if g.id == id {
+            return g.cols == t.size().cols && g.alt == t.is_alt_screen() && g.reflow == reflow_gen(t)
+        }
+    }
+    true
+}
+
 /// True when a group's coordinates still describe what `generation` shows.
 ///
 /// Matches are stored as absolute rows and columns taken at the moment of the
@@ -123,6 +137,11 @@ pub struct Search {
     /// the surviving groups it would no longer contain the pane that closed,
     /// which is the one thing it is needed for.
     pub pending_prior: Vec<u64> = Vec.new<u64>(),
+    /// A selection a rescan made that nobody has been shown yet, because it
+    /// happened on a timer rather than because anyone pressed a key. The
+    /// next navigation shows it instead of stepping over it, so what Enter
+    /// does cannot depend on whether a pump landed first.
+    pub pending_fresh: bool = false,
 }
 
 pub fn Search.insert(mut s: Search, text: str) {
@@ -576,8 +595,15 @@ priv fn refresh_search(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySy
     // a mark left over from the old one names a match nobody is looking for.
     b.search.pending_mark = .None
     b.search.pending_prior = Vec.new<u64>()
+    b.search.pending_fresh = false
     b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
     show_search_result(mut b, mut cmds)
+}
+
+/// Rescan without a direction, for a change nobody navigated into.
+priv fn rebuild_keeping_place_forward(mut b: Body) {
+    let _ = rebuild_keeping_place(mut b, false)
+    b.needs_redraw = true
 }
 
 /// True when the open search's results still describe pane `idx` as it is.
@@ -624,9 +650,17 @@ priv fn show_search_result(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.P
     focus_id(mut b, id, mut cmds)
     b.search.bar_above = ichor.search.reveal(mut b.veins[i].terminal, row)
     sync_active_cache(mut b)
-    // Revealing a match scrolls, which changes the generation without
-    // changing a single result coordinate.
-    restamp_search_group(mut b, i)
+    // Focusing a pane inside a zoomed split resizes it to fill the window,
+    // and that rewraps its rows. Certifying the old coordinates as current
+    // would paint highlights over whatever the rewrap moved into those
+    // cells, so rescan that pane instead of restamping it.
+    if ichor.search.group_matches_shape(b.search, id, b.veins[i].terminal) {
+        // Revealing a match scrolls, which changes the generation without
+        // changing a single result coordinate.
+        restamp_search_group(mut b, i)
+    } else {
+        rebuild_keeping_place_forward(mut b)
+    }
 }
 
 /// How far the results may lag the screen before they are scanned again.
@@ -678,6 +712,7 @@ priv fn rebuild_keeping_place(mut b: Body, reverse: bool) -> bool {
         .None => {
             b.search.pending_mark = .None
             b.search.pending_prior = Vec.new<u64>()
+            b.search.pending_fresh = b.search.count > 0u64
             false
         },
     }
@@ -737,11 +772,14 @@ priv fn search_key(mut b: Body, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<
                     let prior: Vec<u64> = b.search.pending_prior.clone()
                     b.search.restore(m, reverse, prior.view_of())
                 },
-                .None => true,
+                // A selection a rescan chose and nobody has seen is shown,
+                // not stepped over.
+                .None => !b.search.pending_fresh,
             }
         }
         b.search.pending_mark = .None
         b.search.pending_prior = Vec.new<u64>()
+        b.search.pending_fresh = false
         // When the selected match is gone, the selection now sits where it
         // was, in the direction asked for; advancing would step over it.
         if exact { b.search.advance(reverse) }

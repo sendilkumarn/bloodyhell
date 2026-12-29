@@ -148,11 +148,17 @@ moving on screen. A rescan then reads it as "the selected match is gone", places
 the selection after it, and under continuous output Enter can keep landing on it
 instead of moving on.
 
-What it would take: a row identity that survives being copied. `vt` has
-`RowId`, but `Terminal.row_id` addresses the viewport, not an absolute row, so
-there is no way to ask for the identity of a match sitting in the clot. Closing
-this properly means a `vt` API that answers that, after which the mark should
-carry a row id rather than a row number.
+Two ways to close it, neither done:
+
+- `vt.Screen` exposes `scroll_top` and `scroll_bottom`, so a mark below an
+  unchanged scrolling region could keep its live-screen row alongside its
+  lifetime row and be matched on that instead. This needs the region to be
+  read at scan time and compared at restore time, and it only holds while the
+  region itself does not move.
+- Better, but not available today: a row identity that survives being copied.
+  `vt` has `RowId`, but `Terminal.row_id` addresses the viewport, not an
+  absolute row, so there is no way to ask for the identity of a match sitting
+  in the clot.
 
 ## 5. Unverified on screen
 
