@@ -168,12 +168,12 @@ directory has since been deleted, unmounted or made unsearchable still opens a
 tab. A relative `shell` path (`./my-shell`) is resolved against the directory
 `ichor` was started from rather than the pane's.
 
-Only a plain interactive shell is moved this way. If `shell_args` is anything
-but empty or `-l` — `-c "cd src && make"`, `startup.sh` — the configured
-command may mean a different file in a different directory, so panes keep
-inheriting `ichor`'s own working directory and the arguments are passed exactly
-as written. The same applies when there is no launch directory to resolve a
-relative `shell` against. A Dock, Finder or
+Only a command that means the same file from any directory is moved this way:
+a plain interactive shell (`shell_args` empty or `-l`) whose program is an
+absolute path, an anchorable relative path, or a bare name on a `PATH` with no
+relative entries. Anything else — `-c "cd src && make"`, `startup.sh`, `zsh`
+with `PATH=./bin:…` — keeps `ichor`'s own working directory, is passed exactly
+as written, and is never rewritten. A Dock, Finder or
 `launchd` start reports `/` as its working directory; `ichor` discards that and
 uses `$HOME`, so a double-clicked Ichor opens at home rather than at the root of
 the disk.

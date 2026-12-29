@@ -122,18 +122,42 @@ pub fn anchored_path(word: str, launch_dir: str) -> str {
     "$base/$rel"
 }
 
-/// Pin the configured command to where ichor was started, and say whether
-/// panes may be given directories of their own at all.
+/// True when a `PATH` like `./bin:/usr/bin` would resolve a bare program name
+/// differently in a different directory. An empty component means "here" too,
+/// and an unset `PATH` leaves the C library's absolute default.
+pub fn path_depends_on_cwd(path_env: str) -> bool {
+    if path_env.is_empty() { return false }
+    for part in path_env.split(":") {
+        if !part.starts_with("/") { return true }
+    }
+    false
+}
+
+/// True when the configured program names the same file from any directory.
+pub fn program_is_portable(shell: str, launch_dir: str, path_env: str) -> bool {
+    if shell.starts_with("/") { return true }
+    // A relative path is portable once we have somewhere to anchor it.
+    if is_relative_path(shell) { return !launch_dir.is_empty() }
+    // A bare name is a PATH lookup, which is only cwd-independent if PATH is.
+    !path_depends_on_cwd(path_env)
+}
+
+/// Decide whether panes may be given directories of their own, and pin the
+/// program if so.
 ///
-/// The program is anchored when it is a relative path, because argv[0] is
-/// unambiguously one. Arguments are left exactly as written — `-c "exec zsh"`
-/// is a command, not a path, and rewriting it would break the shell. Instead,
-/// anything but a plain interactive shell keeps ichor's working directory, so
-/// an argument like `startup.sh` goes on meaning the same file it always did.
-pub fn anchor_command(mut m: ichor.marrow.Marrow, mut o: Origin) {
-    m.shell = anchored_path(m.shell, o.launch_dir)
-    o.inherit_only = !is_plain_interactive(m.shell_args.view_of())
-        || is_relative_path(m.shell)
+/// Arguments are left exactly as written — `-c "exec zsh"` is a command, not
+/// a path, and rewriting it would break the shell. So anything but a plain
+/// interactive shell keeps ichor's own working directory, and an argument
+/// like `startup.sh` goes on meaning the file it always meant. The program is
+/// anchored only when the command may move at all, so a command that stays
+/// put keeps the `argv[0]` it was configured with.
+pub fn anchor_command(mut m: ichor.marrow.Marrow, mut o: Origin, path_env: str) {
+    let movable: bool = is_plain_interactive(m.shell_args.view_of())
+        && program_is_portable(m.shell, o.launch_dir, path_env)
+    o.inherit_only = !movable
+    if movable {
+        m.shell = anchored_path(m.shell, o.launch_dir)
+    }
 }
 
 pub fn local_directory(raw: str) -> str {

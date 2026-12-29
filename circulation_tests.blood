@@ -219,13 +219,22 @@ test "a relative path in the command is pinned to where ichor was started" {
 }
 
 priv fn command_origin(shell: str, move args: Vec<str>, launch_dir: str) -> (ichor.marrow.Marrow, Origin) {
+    command_origin_with_path(shell, move args, launch_dir, "/usr/bin:/bin")
+}
+
+priv fn command_origin_with_path(
+    shell: str,
+    move args: Vec<str>,
+    launch_dir: str,
+    path_env: str,
+) -> (ichor.marrow.Marrow, Origin) {
     let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
         shell: shell.clone(),
         shell_args: move args,
         ..ichor.marrow.Marrow.default()
     }
     let o: Origin = Origin { launch_dir: launch_dir.clone(), home: "/home/me" }
-    anchor_command(mut m, mut o)
+    anchor_command(mut m, mut o, path_env)
     (move m, move o)
 }
 
@@ -294,4 +303,35 @@ test "a script operand keeps the directory it was written against" {
     assert o.inherit_only
     assert o.openable_start_directory("/usr/share").is_empty()
     }
+}
+
+test "a bare program name only moves when PATH does not depend on where we are" {
+    assert !path_depends_on_cwd("/usr/bin:/bin")
+    assert !path_depends_on_cwd("")
+    assert path_depends_on_cwd("./bin:/usr/bin")
+    assert path_depends_on_cwd("/usr/bin:")
+    assert path_depends_on_cwd(":/usr/bin")
+    assert path_depends_on_cwd("/usr/bin:bin")
+
+    assert program_is_portable("/bin/zsh", "", "./bin")
+    assert program_is_portable("zsh", "", "/usr/bin:/bin")
+    assert !program_is_portable("zsh", "/home/me", "./bin:/usr/bin")
+    assert program_is_portable("./my-shell", "/home/me", "./bin")
+    assert !program_is_portable("./my-shell", "", "/usr/bin")
+
+    // With a relative PATH entry, `zsh` could be the project's own binary, so
+    // the pane stays where ichor is and argv[0] is left alone.
+    let none: [str; 0] = []
+    let (m, o) = command_origin_with_path("zsh", words(none), "/home/me/project", "./bin:/usr/bin")
+    assert m.shell == "zsh"
+    assert o.inherit_only
+}
+
+test "a command that cannot move keeps the argv[0] it was configured with" {
+    // Anchoring a program we are not going to move would change argv[0] for
+    // no reason, and go stale if the launch directory is renamed.
+    let argv: [str; 2] = ["-c", "echo \"$0\""]
+    let (m, o) = command_origin("./sh", words(argv), "/home/me/project")
+    assert m.shell == "./sh"
+    assert o.inherit_only
 }

@@ -159,12 +159,18 @@ pub fn Body.new(
         marrow.window_padding,
         metrics,
     )
-    let first: ichor.vein.Vein =
-        ichor.circulation.spawn_tab(marrow, grid, origin.openable_start_directory(""), 1u64, false)?
+    // Remember where the shell was actually started, not where we hoped: a
+    // snapshot taken before any OSC 7 report would otherwise save a directory
+    // the shell was never in.
+    let start: str = origin.openable_start_directory("")
+    let first: ichor.vein.Vein = ichor.circulation.spawn_tab(marrow, grid, start, 1u64, false)?
     let veins: Vec<ichor.vein.Vein> = Vec.with_capacity(1u64)
     veins.push(move first)
     let body: Body = Body.from_veins(move veins, marrow, serum)
     body.origin = origin.clone()
+    if !start.is_empty() && body.vein_cwds.len() > 0u64 && body.vein_cwds[0].is_empty() {
+        body.vein_cwds[0] = move start
+    }
     move body
 }
 
