@@ -294,14 +294,20 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
         }
     }
 
-    // Arguments apply only when the shell they were written for is certain:
-    // either this document named one, or the document was understood whole.
-    // A line we rejected, or a key we did not recognise, may well have been
-    // the shell line misspelled — `shel = /usr/bin/ssh`, `"shell": "..."`,
-    // `shell: sh # host=prod` — and `/bin/sh prod` would run a local file.
-    let document_understood: bool = errors.is_empty() && warnings.is_empty()
-    let args_orphaned: bool = args_applied && !shell_applied && !document_understood
-    if shell_pair_rejected || args_orphaned {
+    // Arguments apply only to a shell we are sure of. A rejected line may be
+    // the shell line misspelled in a way we cannot recognise — `shell: sh`,
+    // `"shell": "sh"`, `shell: sh # host=prod` — and arguments left over from
+    // such a document would reach a program they were not written for:
+    // `/bin/sh prod` runs a local file named `prod` as a script.
+    //
+    // So if the document touched the pair at all and we did not understand it
+    // whole, the pair goes back to the base. An unrecognised key counts only
+    // when the document set arguments without naming a shell, which keeps a
+    // key from a newer version from costing anyone their shell.
+    let pair_touched: bool = shell_applied || args_applied || shell_pair_rejected
+    let pair_unsafe: bool = !errors.is_empty()
+        || (args_applied && !shell_applied && !warnings.is_empty())
+    if pair_touched && pair_unsafe {
         if shell_pair_line == 0u64 {
             shell_pair_line = if !errors.is_empty() { errors[0].line } else { warnings[0].line }
         }
@@ -315,6 +321,9 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
         })
         m.shell = move base_shell
         m.shell_args = move base_shell_args
+    } else if shell_applied && !args_applied {
+        // A new shell does not inherit the arguments of the one it replaced.
+        m.shell_args = Vec.new<str>()
     }
 
     ParseResult { marrow: move m, warnings: move warnings, errors: move errors }

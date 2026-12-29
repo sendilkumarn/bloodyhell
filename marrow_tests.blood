@@ -313,14 +313,6 @@ test "rejected arguments leave the shell they were written for alone" {
     assert over.marrow.shell_args[0] == "-l"
 }
 
-test "a valid shell pair still applies when another line is rejected" {
-    let r: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\nfont_size = 999\n")
-    assert r.errors.len() == 1u64
-    assert r.marrow.shell == "/bin/zsh"
-    assert r.marrow.shell_args.len() == 1u64
-    assert r.marrow.shell_args[0] == "-l"
-}
-
 test "discarding the shell pair says so, naming the shell that will run" {
     let r: ParseResult = parse("shell = /bin/zsh\nshell_args = -c \"unterminated\n")
     assert r.errors.len() == 1u64
@@ -363,39 +355,59 @@ test "arguments never outlive a line the parser could not read as a shell" {
     }
 }
 
-test "arguments survive when the document did name a shell" {
-    // A rejected line elsewhere does not disturb a pair the document set.
-    let r: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\nfont_size = 999\n")
-    assert r.errors.len() == 1u64
-    assert r.marrow.shell == "/bin/zsh"
-    assert r.marrow.shell_args.len() == 1u64
-    assert r.marrow.shell_args[0] == "-l"
-
-    // And arguments alone, in a document with nothing rejected, are kept.
+test "arguments travel with the shell they were written for" {
+    // Arguments alone, in a document we understood whole, apply to the shell
+    // underneath them.
     let alone: ParseResult = parse("shell_args = -l\nserum = oxide\n")
     assert alone.is_clean()
     assert alone.marrow.shell == DEFAULT_SHELL
     assert alone.marrow.shell_args.len() == 1u64
 
-    // But an unknown key with no shell named is suspicious enough to drop
-    // them: `shel = /bin/zsh` is a misspelling we cannot tell from a key a
-    // later version added.
-    let unknown: ParseResult = parse("shell_args = -l\nshel = /bin/zsh\n")
-    assert unknown.is_clean()
-    assert unknown.marrow.shell_args.is_empty()
-    assert unknown.warnings.len() == 2u64
+    // A new shell does not inherit the arguments of the one it replaces.
+    let base: ParseResult = parse("shell = /usr/bin/ssh\nshell_args = prod\n")
+    assert base.marrow.shell_args.len() == 1u64
+    let replaced: ParseResult = parse_over(move base.marrow, "shell = /bin/sh\n")
+    assert replaced.marrow.shell == "/bin/sh"
+    assert replaced.marrow.shell_args.is_empty()
 
-    // Naming the shell settles it, and the unknown key is just a warning.
-    let named: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\nnot_a_key = 1\n")
-    assert named.marrow.shell == "/bin/zsh"
-    assert named.marrow.shell_args.len() == 1u64
+    // Replacing both together is the ordinary case and keeps both.
+    let both: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\n")
+    assert both.marrow.shell == "/bin/zsh"
+    assert both.marrow.shell_args.len() == 1u64
 
-    // Layered: the base named the shell, so this document's arguments apply.
-    let base: ParseResult = parse("shell = /bin/zsh\n")
-    let over: ParseResult = parse_over(move base.marrow, "shell = /bin/bash\nshell_args = -i\nfont_size = 999\n")
-    assert over.marrow.shell == "/bin/bash"
+    // A key we do not recognise does not cost anyone their shell.
+    let future: ParseResult = parse("shell = /bin/zsh\nnot_a_key = 1\n")
+    assert future.warnings.len() == 1u64
+    assert future.marrow.shell == "/bin/zsh"
+}
+
+test "a rejected line anywhere sends the shell pair back where it came from" {
+    // We cannot tell a misspelled shell line from any other rejected line, so
+    // a document that touched the pair and was not understood whole keeps
+    // neither half. The stderr warning says which shell will run.
+    let unrelated: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\nfont_size = 999\n")
+    assert unrelated.errors.len() == 1u64
+    assert unrelated.marrow.shell == DEFAULT_SHELL
+    assert unrelated.marrow.shell_args.is_empty()
+
+    // Including when a second, malformed shell line follows a good one.
+    let shadowed: ParseResult = parse("shell = /bin/sh\nshell: /usr/bin/ssh\nshell_args = prod\n")
+    assert shadowed.errors.len() == 1u64
+    assert shadowed.marrow.shell == DEFAULT_SHELL
+    assert shadowed.marrow.shell_args.is_empty()
+
+    // Layered, "back where it came from" means the layer underneath.
+    let base: ParseResult = parse("shell = /usr/bin/ssh\nshell_args = prod\n")
+    let over: ParseResult = parse_over(move base.marrow, "shell = /bin/sh\nfont_size = invalid\n")
+    assert over.marrow.shell == "/usr/bin/ssh"
     assert over.marrow.shell_args.len() == 1u64
-    assert over.marrow.shell_args[0] == "-i"
+    assert over.marrow.shell_args[0] == "prod"
+
+    // A document that never touched the pair is left alone by all of this.
+    let untouched: ParseResult = parse_over(move over.marrow, "font_size = 999\nserum = oxide\n")
+    assert untouched.marrow.shell == "/usr/bin/ssh"
+    assert untouched.marrow.shell_args.len() == 1u64
+    assert untouched.marrow.serum == "oxide"
 }
 
 test "a byte order mark does not swallow the first line" {
