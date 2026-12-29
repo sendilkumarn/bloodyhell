@@ -129,6 +129,15 @@ vein) never reach the child. Anything else is encoded by `vt` into the exact
 bytes the terminal's current modes call for — application cursor keys, the Kitty
 keyboard protocol, mouse tracking — and written to the PTY.
 
+A PTY master takes very little at a time - on macOS the line discipline stops
+at 1022 bytes once the child stops reading - so a write is not assumed to land.
+Each vein keeps an outbound queue, bounded at 8 MiB, which `heart` drains on its
+poll cadence and faster while there is a backlog. Once anything is queued, later
+writes go behind it rather than down the descriptor, so order is kept. A write
+that will not fit is refused whole rather than truncated, which keeps a paste's
+bracketed-paste markers with the text they wrap, and ichor says so at the right
+of the vein bar instead of losing the input silently.
+
 **What the child reports back** arrives as `Symptom` values drained from the
 terminal: `Titled` (OSC 0/2), `Palpitation` (the bell), `Transfusion` (OSC 52
 clipboard), `Cwd` (OSC 7), `Prompt` (OSC 133 prompt/command lifecycle and exit

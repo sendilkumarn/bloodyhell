@@ -356,7 +356,7 @@ pub fn live_ids(m: ichor.marrow.Marrow) -> Vec<u64> needs { std.sys.Process } {
 }
 
 pub fn spawn_tab(m: ichor.marrow.Marrow, grid: vt.GridSize, cwd: str, id: u64, attach: bool)
-    -> ichor.vein.Vein needs { pty.PtySys } fails { std.sys.IoError } {
+    -> ichor.vein.Vein needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let opts: pty.SpawnOptions = ichor.vein.default_spawn_options(grid, cwd)
     if m.tmux_path.is_empty() {
         return ichor.vein.Vein.spawn_with(m, grid.rows, grid.cols, opts)?

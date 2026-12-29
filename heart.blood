@@ -21,11 +21,29 @@ priv const VEIN_SLOT_MIN_WIDTH: f32 = 84.0f32
 priv const VEIN_SLOT_MAX_WIDTH: f32 = 180.0f32
 priv const VEIN_UNDERLINE_HEIGHT: f32 = 2.0f32
 
+/// Type size of everything in the vein bar, pills and notices alike.
+priv const VEIN_BAR_FONT_PT: f32 = 12.0f32
+
+/// Where a notice sits in the vein bar: a 16pt line centred in the 44pt strip.
+priv const NOTICE_TEXT_HEIGHT: f32 = 16.0f32
+priv const NOTICE_BASELINE_Y: f32 = (VEIN_BAR_HEIGHT - NOTICE_TEXT_HEIGHT) / 2.0f32
+
 /// Font size increment/decrement step in points for `Dilate` / `Constrict`.
 pub const FONT_SIZE_STEP: f32 = 1.0f32
 
 /// Periodic safety poll interval for PTY output and child exit checks.
 pub const PUMP_INTERVAL_MS: i64 = 16i64
+
+/// Poll interval used while a vein's outbound queue is actually moving.
+///
+/// `ui.app.Shell` only declares read readiness, so queued input has nothing to
+/// wake it, and a PTY master takes about a kilobyte at a time: the only way to
+/// move a large paste is to come back often. One millisecond is fast enough
+/// that the descriptor, not the timer, is what limits a paste.
+pub const DRAIN_INTERVAL_MS: i64 = 1i64
+
+/// How long a notice stays legible in the vein bar.
+pub const NOTICE_HOLD_NS: u64 = 5000000000u64
 
 /// Frame cadence for active cardiac and reactive motions (~60 Hz).
 pub const MOTION_INTERVAL_MS: i64 = 16i64
@@ -84,6 +102,16 @@ pub enum Signal {
     PointerCancel,
     /// Terminal viewport keyboard focus changed.
     FocusChanged(bool),
+}
+
+/// A short, self-clearing message shown at the right of the vein bar.
+///
+/// Input ichor could not deliver has to be said out loud: a paste that vanishes
+/// silently is indistinguishable from a paste the shell chose to ignore, and
+/// the user is the only one who can decide to send it again.
+priv struct Notice {
+    text: str,
+    at_ns: u64,
 }
 
 /// Top-level organism state owning all live terminal veins, marrow settings,
@@ -150,6 +178,8 @@ pub struct Body {
     priv metrics_dirty: bool,
     priv pending_clipboard_write: Option<str>,
     priv pending_transfuse_request: bool,
+    priv notice: Option<Notice> = .None,
+    priv drain_moving: bool = true,
     priv write_denial_reported: bool = false,
     priv read_denial_reported: bool = false,
 }
@@ -703,13 +733,37 @@ pub fn Body.pump_all(
     }
     let i: u64 = 0u64
 
+    // A notice holds for a fixed span, so the frame it expires on needs one
+    // more draw to take it off the bar.
+    if b.notice is .Some(n) {
+        if b.now_ns >= n.at_ns + NOTICE_HOLD_NS {
+            b.notice = .None
+            any_visual = true
+        }
+    }
+
+    let drained: u64 = 0u64
     while i < b.veins.len() {
+        // Queued input before new output: the child is most likely to have room
+        // right after it has read, and this is the cadence the PTY wakes us on.
+        let flushed: Result<u64, ichor.vein.WriteError> = b.veins[i].flush_out()
+        if flushed is .Ok(moved) {
+            drained += moved
+        }
+        report_write(mut b, "input", flushed)
+
         let n: u64 = b.veins[i].pump()
         if n > 0u64 {
             any_bytes = true
         }
 
         let symptoms: Vec<ichor.vein.Symptom> = b.veins[i].drain()
+        // `drain` answers the child's own queries. A refused reply leaves the
+        // program that asked waiting, so say so rather than let it look like a
+        // hang with no cause.
+        if b.veins[i].take_reply_failure() is .Some(e) {
+            report_write(mut b, "terminal reply", .Err(e))
+        }
         let flatlined: bool = false
         for sym in move symptoms {
             match move sym {
@@ -777,10 +831,103 @@ pub fn Body.pump_all(
         i += 1u64
     }
 
+    b.drain_moving = drained > 0u64
+
     if any_bytes || any_visual {
         b.needs_redraw = true
     }
     any_bytes || any_visual
+}
+
+/// Text of the notice currently worth showing, if any.
+pub fn Body.notice_text(b: Body) -> Option<str> {
+    let .Some(n) = b.notice else {
+        return .None
+    }
+    if b.now_ns >= n.at_ns + NOTICE_HOLD_NS {
+        return .None
+    }
+    .Some(n.text.clone())
+}
+
+/// True while any vein still owes its child bytes the PTY would not take.
+pub fn Body.has_pending_out(b: Body) -> bool {
+    for i in 0u64..b.veins.len() {
+        if b.veins[i].pending_out() > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a backlog is worth coming back for at `DRAIN_INTERVAL_MS`.
+///
+/// Only while it is moving. A queue the PTY is refusing outright belongs to a
+/// child that is not reading, and polling that child a thousand times a second
+/// does not make it read: a stalled queue falls back to the ordinary pump
+/// cadence and picks the fast timer up again the moment a flush moves bytes.
+pub fn Body.needs_fast_drain(b: Body) -> bool {
+    b.drain_moving && b.has_pending_out()
+}
+
+/// Render a byte count the way a person reads one, so a refused keystroke does
+/// not report itself as "0 KiB".
+priv fn size_label(n: u64) -> str {
+    if n >= 1024u64 {
+        let kb: u64 = n / 1024u64
+        "$kb KiB"
+    } else {
+        "$n bytes"
+    }
+}
+
+/// Show `text` in the vein bar and log it, replacing any notice already there.
+///
+/// A failure the poll cadence keeps hitting would otherwise repeat sixty times a
+/// second: the same message, while the one on screen is still legible, is
+/// already being said.
+priv fn notify(mut b: Body, move text: str) needs { std.sys.Stdio } {
+    if b.notice is .Some(n) {
+        if n.text == text && b.now_ns < n.at_ns + NOTICE_HOLD_NS {
+            return
+        }
+    }
+    std.sys.Stdio.eprintln("ichor: $text")
+    b.notice = .Some(Notice { text: move text, at_ns: b.now_ns })
+    b.needs_redraw = true
+}
+
+/// Turn a `Vein.write` or `Vein.flush_out` result into something the user can
+/// act on.
+///
+/// `Closed` and `BrokenPipe` are deliberately silent: they mean the child is
+/// gone, which `Symptom.Flatline` already reports by clamping the pane, and
+/// every pane produces one on the way out. What has to be said is input that
+/// ichor took responsibility for and then could not deliver.
+priv fn report_write(
+    mut b: Body,
+    what: str,
+    res: Result<u64, ichor.vein.WriteError>,
+) needs { std.sys.Stdio } {
+    match res {
+        .Ok(_) => {},
+        .Err(.Closed) => {},
+        .Err(.BrokenPipe) => {},
+        .Err(.Backpressure { queued, refused }) => {
+            let dropped: str = size_label(refused)
+            let waiting: str = size_label(queued)
+            notify(mut b, "dropped $what: $dropped would not fit behind $waiting the shell has not read yet")
+        },
+        .Err(.WouldBlock) => {
+            // `Vein.write` queues rather than returning this, and `flush_out`
+            // treats it as the end of a flush, so reaching here means the
+            // contract changed underneath us.
+            notify(mut b, "could not send $what: the shell is not reading")
+        },
+        .Err(.Io(kind)) => {
+            notify(mut b, "could not send $what: $kind")
+        },
+    }
 }
 
 /// Consume `Body` and cleanly clamp every live vein's PTY.
@@ -1100,6 +1247,11 @@ pub fn shell(b: Body, mut sh: ui.app.Shell<ui.app.Main, Signal>) {
     }
 
     sh.every("ichor_pump", std.time.millis(PUMP_INTERVAL_MS), Signal.Pump)
+    // `Shell.fd` wakes on read readiness only, so queued input has nothing to
+    // wake it: come back faster while a backlog is moving, and not otherwise.
+    if b.needs_fast_drain() {
+        sh.every("ichor_drain", std.time.millis(DRAIN_INTERVAL_MS), Signal.Pump)
+    }
     if b.has_active_motion() {
         sh.every("ichor_motion", std.time.millis(MOTION_INTERVAL_MS), Signal.Tick)
     }
@@ -1364,7 +1516,7 @@ priv fn draw_vein_bar(
     let active_bg: ui.Color = bg_ui
     let inactive_bg: ui.Color = bar_bg
     let hover_bg: ui.Color = ui.Color.mix_srgb(bar_bg, venous_ui, 0.45f32)
-    let bar_font: ui.Font = ui.Font.sized(12.0f32, ui.FACE_REGULAR)
+    let bar_font: ui.Font = ui.Font.sized(VEIN_BAR_FONT_PT, ui.FACE_REGULAR)
 
     let bar_style: ui.StyleId = v.style(ui.Style.plain().with_bg(bar_bg))
     let active_style: ui.StyleId = v.style(
@@ -1455,6 +1607,39 @@ priv fn draw_vein_bar(
             v.button_styled("draw_vein", "+", draw_style, Signal.Reflex(.Draw))
         }
 
+        // A notice sits at the right end of the bar, painted over the row rather
+        // than laid out in it so it cannot push the vein pills around while it
+        // comes and goes. It needs its own group: `View.paint_text` reaches the
+        // open group only before that group's first child, and the vein pills
+        // are already in this stack — painting straight into the stack here
+        // silently draws nothing, which is how a notice about lost input would
+        // itself get lost.
+        if b.notice_text() is .Some(text) {
+            // A measurement of zero means the host has not resolved this face
+            // yet, and `paint_text` drops a zero-width mark, so fall back to an
+            // estimate rather than let the notice go missing on the frame it is
+            // raised. The pill widths guard the same way, through
+            // `clamp_vein_slot_width`.
+            let measured: f32 = v.measure_text(text, bar_font)
+            let text_w: f32 = if measured > 1.0f32 {
+                measured
+            } else {
+                text.len().to_f32() * VEIN_BAR_FONT_PT * 0.6f32
+            }
+            v.col("ichor_veinbar_notice", ui.Box.fill()) { mut v =>
+                let _ = v.paint_text(text, ui.PaintText {
+                    at: ui.Rect {
+                        x: std.f32.max(WINDOW_BUTTON_INSET_X, b.window_w - VEIN_BAR_PAD_X - text_w),
+                        y: NOTICE_BASELINE_Y,
+                        w: text_w,
+                        h: NOTICE_TEXT_HEIGHT,
+                    },
+                    color: fg_ui,
+                    font: bar_font,
+                })
+            }
+        }
+
         // Vein bar bottom border (venous chrome) and sliding active vein underline (Clamp).
         v.col("ichor_veinbar_underline", ui.Box.fill()) { mut v =>
             let _ = v.paint_rect(ui.PaintRect {
@@ -1537,7 +1722,8 @@ priv fn dispatch_pulse(
                 b.systole_phase_bias_ns = ichor.perfuse.SYSTOLE_UPSTROKE_NS
                 b.last_cursor_alpha = ichor.perfuse.SYSTOLE_PEAK_ALPHA
             }
-            let _ = b.veins[b.active_vein].write(bytes.view_of())
+            let sent: Result<u64, ichor.vein.WriteError> = b.veins[b.active_vein].write(bytes.view_of())
+            report_write(mut b, "keystroke", sent)
             b.needs_redraw = true
         },
         .None => {},
@@ -1667,7 +1853,8 @@ priv fn dispatch_wheel(
     match move imp {
         .Reflex(reflex) => handle_reflex(mut b, reflex, mut cmds),
         .Bytes(bytes) => {
-            let _ = b.veins[b.active_vein].write(bytes.view_of())
+            let sent: Result<u64, ichor.vein.WriteError> = b.veins[b.active_vein].write(bytes.view_of())
+            report_write(mut b, "mouse report", sent)
             b.needs_redraw = true
         },
         .None => {
@@ -2044,7 +2231,7 @@ priv fn sync_active_cache(mut b: Body) {
     }
 }
 
-priv fn handle_focus_change(mut b: Body, focused: bool) needs { pty.PtySys, std.os.Libc } {
+priv fn handle_focus_change(mut b: Body, focused: bool) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if focused == b.focused {
         return
     }
@@ -2066,13 +2253,19 @@ priv fn handle_focus_change(mut b: Body, focused: bool) needs { pty.PtySys, std.
     if b.active_vein < b.veins.len() {
         let report: std.bytes.Bytes = b.veins[b.active_vein].terminal.encode_focus(focused)
         if report.len() > 0u64 {
-            let _ = b.veins[b.active_vein].write(report.view_of())
+            let sent: Result<u64, ichor.vein.WriteError> = b.veins[b.active_vein].write(report.view_of())
+            report_write(mut b, "focus report", sent)
         }
     }
     b.needs_redraw = true
 }
 
-priv fn transfuse_text_into_active(mut b: Body, text: str) needs { pty.PtySys, std.os.Libc } {
+/// Paste `text` into the active vein.
+///
+/// `encode_paste` returns the whole paste, bracketed-paste markers and all, and
+/// it is written in a single call on purpose: `Vein.write` accepts or refuses a
+/// call whole, so the markers can never be separated from what they wrap.
+priv fn transfuse_text_into_active(mut b: Body, text: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if text.is_empty() || b.active_vein >= b.veins.len() {
         return
     }
@@ -2081,7 +2274,8 @@ priv fn transfuse_text_into_active(mut b: Body, text: str) needs { pty.PtySys, s
         if b.veins[b.active_vein].terminal.viewport_offset() > 0u64 {
             scroll_active(mut b, .Bottom)
         }
-        let _ = b.veins[b.active_vein].write(encoded.view_of())
+        let sent: Result<u64, ichor.vein.WriteError> = b.veins[b.active_vein].write(encoded.view_of())
+        report_write(mut b, "paste", sent)
         b.needs_redraw = true
     }
 }
@@ -2282,7 +2476,7 @@ priv fn sync_host_font_metrics(
 priv fn flush_host_clipboard(
     mut r: ui.app.Runner<ui.app.Main, Signal>,
     mut b: Body,
-) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if !r.is_open(ui.app.MAIN) {
         return
     }

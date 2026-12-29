@@ -1058,3 +1058,194 @@ test "a pane promoted by its neighbour dying does not get the write it queued wh
         body.clamp_all()
     }
 }
+
+/// Up to `want` bytes of newline-terminated text, in whole 64-byte lines.
+priv fn paste_text(want: u64) -> str {
+    let unit: str = "ichor-paste-filler-line-0123456789abcdefghijklmnopqrstuvwxyz-01\n"
+    let out: str = ""
+    while out.len() + unit.len() <= want {
+        out.push(unit)
+    }
+    move out
+}
+
+test "input ichor could not deliver is reported to the user, held, and then cleared" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { motion: .Still }
+        let term: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move term, .None))
+        let b: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        b.now_ns = 1000u64
+        assert b.notice_text().is_none()
+
+        // A child that has gone is not news: `Symptom.Flatline` already clamps
+        // the pane, and every pane reports one on the way out.
+        report_write(mut b, "paste", .Err(ichor.vein.WriteError.BrokenPipe))
+        report_write(mut b, "paste", .Err(ichor.vein.WriteError.Closed))
+        assert b.notice_text().is_none()
+
+        // Input ichor accepted and could not deliver is news, with the numbers.
+        report_write(mut b, "paste", .Err(ichor.vein.WriteError.Backpressure {
+            queued: 4194304u64,
+            refused: 2097152u64,
+        }))
+        let text: str = b.notice_text() ?? ""
+        assert text.contains("dropped paste")
+        assert text.contains("2048 KiB")
+        assert text.contains("4096 KiB")
+        assert b.needs_redraw
+
+        // The same failure on the next poll is already on screen: saying it
+        // again would only bury the user under it.
+        let first_at: u64 = 1000u64
+        b.now_ns = first_at + 1000u64
+        b.needs_redraw = false
+        report_write(mut b, "paste", .Err(ichor.vein.WriteError.Backpressure {
+            queued: 4194304u64,
+            refused: 2097152u64,
+        }))
+        assert !b.needs_redraw
+        if b.notice is .Some(n) {
+            assert n.at_ns == first_at
+        } else {
+            assert false
+        }
+        b.now_ns = first_at
+
+        // And it reaches the glass. `View.paint_text` only reaches a group before
+        // that group's first child, so a notice painted into the vein bar stack
+        // after the vein pills is dropped without a word: this frame carries one
+        // more paint mark than the same frame with no notice, and painting into
+        // the stack instead of its own group takes that mark back away.
+        let bare: ui.Scene<Signal> = ui.Scene.open<Signal>(256u64, b.window_w, b.window_h)
+        let bare_shell: ui.FakeShell = ui.FakeShell {}
+        let held: Option<Notice> = std.mem.replace(mut b.notice, .None)
+        let _ = bare.step_with((), mut bare_shell, ui.OutlineText {}) { _, mut v => draw(b, mut v) }
+        b.notice = move held
+
+        let shown: ui.Scene<Signal> = ui.Scene.open<Signal>(256u64, b.window_w, b.window_h)
+        let shown_shell: ui.FakeShell = ui.FakeShell {}
+        let _ = shown.step_with((), mut shown_shell, ui.OutlineText {}) { _, mut v => draw(b, mut v) }
+        assert bare_shell.presented == 1u64 && shown_shell.presented == 1u64
+        assert shown_shell.quads == bare_shell.quads + 1u64
+
+        // It holds for a fixed span, then stops being drawn, and the next pump
+        // retires it and asks for the frame that takes it off the bar.
+        b.now_ns = 1000u64 + NOTICE_HOLD_NS - 1u64
+        assert b.notice_text().is_some()
+        b.now_ns = 1000u64 + NOTICE_HOLD_NS
+        assert b.notice_text().is_none()
+        b.needs_redraw = false
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut b, Signal.Pump, mut cmds)
+        assert b.notice.is_none()
+        assert b.needs_redraw
+
+        b.clamp_all()
+    }
+}
+
+test "a paste larger than the queue is refused whole and the user is told, while a backlog drains" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        // A shell that is alive and reads nothing, so everything written to it
+        // past the line discipline's kilobyte stays queued.
+        let args: Vec<str> = Vec.new<str>()
+        args.push("-c")
+        args.push("sleep 30")
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/sh",
+            shell_args: move args,
+            motion: .Still,
+            ..ichor.marrow.Marrow.default()
+        }
+        let v: ichor.vein.Vein = ichor.vein.Vein.spawn(m, 24u64, 80u64)?
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(move v)
+        let b: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        b.now_ns = 1000u64
+        assert !b.has_pending_out()
+
+        // Bracketed paste mode, so the paste carries its markers.
+        b.veins[0].terminal.feed_str("\x1b[?2004h")
+        let chunk: str = paste_text(6291456u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // The first paste is accepted whole and waits for a shell that is not
+        // reading, which is what gives `shell` its drain timer.
+        on(mut b, Signal.TransfuseText(chunk.clone()), mut cmds)
+        assert b.notice_text().is_none()
+        assert b.has_pending_out()
+        // The floor comes from ichor's own cap, not from how much a PTY happens
+        // to take: one write hands over at most `ichor.vein.MAX_FLUSH_BYTES`.
+        assert b.veins[0].pending_out() >= 6291456u64 - ichor.vein.MAX_FLUSH_BYTES
+        assert b.needs_fast_drain()
+
+        // The shell reads nothing, so the queue runs out of room to move into.
+        // How many pumps that takes is the kernel's business; what matters is
+        // that a stalled queue stops asking for a one-millisecond timer against
+        // a child that will never take it.
+        let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
+        while b.needs_fast_drain() && std.perf.now_ns() < deadline {
+            on(mut b, Signal.Pump, mut cmds)
+        }
+        assert b.has_pending_out()
+        assert !b.needs_fast_drain()
+
+        // The second does not fit behind it. It is refused entire — the queue is
+        // exactly as it was, so no lone `ESC [ 200 ~` went to the shell — and the
+        // user is told rather than left wondering.
+        let queued: u64 = b.veins[0].pending_out()
+        on(mut b, Signal.TransfuseText(move chunk), mut cmds)
+        assert b.veins[0].pending_out() == queued
+        let text: str = b.notice_text() ?? ""
+        assert text.contains("dropped paste")
+
+        b.clamp_all()
+    }
+}
+
+test "a backlog that is moving keeps the fast drain cadence" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/cat",
+            shell_args: Vec.new<str>(),
+            motion: .Still,
+            ..ichor.marrow.Marrow.default()
+        }
+        let v: ichor.vein.Vein = ichor.vein.Vein.spawn(m, 24u64, 80u64)?
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(move v)
+        let b: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // More than the line discipline takes at once, so some of it queues.
+        b.veins[0].terminal.feed_str("\x1b[?2004h")
+        on(mut b, Signal.TransfuseText(paste_text(262144u64)), mut cmds)
+        assert b.has_pending_out()
+
+        // `cat` is reading, so pumping moves bytes and the fast cadence engages
+        // until there is nothing left to send. Not on every single pump: the
+        // echoed output fills the other direction too, so one pump can find no
+        // room at all and the next finds plenty.
+        let emptied: bool = false
+        let saw_fast: bool = false
+        let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
+        while !emptied && std.perf.now_ns() < deadline {
+            on(mut b, Signal.Pump, mut cmds)
+            if b.has_pending_out() {
+                if b.needs_fast_drain() {
+                    saw_fast = true
+                }
+            } else {
+                emptied = true
+            }
+        }
+        assert emptied
+        assert saw_fast
+        // Nothing owed, so no timer, however the last flush went.
+        assert !b.needs_fast_drain()
+
+        b.clamp_all()
+    }
+}

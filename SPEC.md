@@ -38,7 +38,8 @@ PTY on one side of it and a window on the other.
 3. `vein.blood` — `ichor.vein`
    `Vein` = one `pty.Pty` + one `vt.Terminal`. Spawn the configured shell at
    a grid size, `pump()` reads available PTY bytes and feeds the terminal,
-   `write(bytes)` goes to the child, `resize_with_pixels(rows, cols, px)` resizes
+   `write(bytes)` queues bytes for the child in order and `flush_out()` hands
+   them over as the PTY takes them, `resize_with_pixels(rows, cols, px)` resizes
    both, `drain()` turns `vt.Event`s into body-level `Symptom`s (`Titled`,
    `Palpitation`, `Transfusion`, `Cwd`, `Flatline`). Must survive EOF and a dead
    child without trapping.

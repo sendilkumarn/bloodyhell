@@ -13,6 +13,26 @@ pub const DEFAULT_PUMP_TIMEOUT_MS: i64 = 0i64
 /// child cannot starve the caller's event loop.
 pub const MAX_PUMP_BYTES: u64 = 262144u64
 
+/// Upper bound on bytes one vein will hold for a child that is not reading them.
+///
+/// A PTY master takes almost nothing when the child has stopped reading — on
+/// Darwin the line discipline stops at `TTYHOG - 2`, which is 1022 bytes — so
+/// anything larger than a keystroke has to wait somewhere. Eight mebibytes is
+/// chosen to be larger than any paste a person makes on purpose (a megabyte of
+/// text is about a quarter of a million words) and small enough that a hung
+/// child cannot cost more than a few frames of memory per pane.
+pub const MAX_OUTBOX_BYTES: u64 = 8388608u64
+
+/// Upper bound on bytes handed to the PTY in a single `flush_out` call, so one
+/// pane draining a large paste cannot starve the caller's event loop. Mirrors
+/// `MAX_PUMP_BYTES` on the read side.
+pub const MAX_FLUSH_BYTES: u64 = 262144u64
+
+/// Size the delivered prefix of the outbound queue must reach before it is
+/// reclaimed. Reclaiming moves the undelivered tail to the front, so doing it
+/// on every small write would make draining a large paste quadratic.
+priv const OUTBOX_COMPACT_BYTES: u64 = 65536u64
+
 /// How many interrupted reads in a row `pump_within` retries before it leaves
 /// the rest of the output to the next pump. A signal arriving mid-read is
 /// ordinary and the retry is nearly free, but the bound is what keeps a signal
@@ -70,10 +90,30 @@ pub enum WriteError {
     Closed,
     /// The child has exited, reached EOF, or the PTY pipe is broken.
     BrokenPipe,
-    /// The PTY could not accept data right now without blocking.
+    /// The PTY could not accept data right now without blocking. Reported by
+    /// `Vein.flush_out`'s inner write attempt only; `Vein.write` queues instead.
     WouldBlock,
+    /// The outbound queue is full. `refused` bytes were rejected whole and
+    /// `queued` bytes are still owed to the child: nothing already accepted is
+    /// disturbed, and no prefix of the refused write was sent.
+    Backpressure { queued: u64, refused: u64 },
     /// Another OS-level I/O error occurred.
     Io(std.sys.IoKind),
+}
+
+/// Bytes owed to the child that the PTY would not take yet, in the order they
+/// were written.
+///
+/// A flat buffer with a read cursor, not a ring and not a queue of chunks. The
+/// line discipline hands back room in very small pieces, so the front of this
+/// buffer is consumed in many steps, and `std.bytes.Bytes.consume` moves the
+/// whole undelivered tail every time it is called. Advancing `head` instead is
+/// free, and the delivered prefix is reclaimed only once it has grown past
+/// `OUTBOX_COMPACT_BYTES` and outweighs what is left — which makes the total
+/// bytes moved while draining a paste linear in the size of the paste.
+priv struct Outbox {
+    buf: std.bytes.Bytes,
+    head: u64,
 }
 
 /// Why a vein stopped carrying output, recorded so a pane that goes quiet can
@@ -99,6 +139,8 @@ pub struct Vein {
     priv pty: Option<pty.Pty>,
     priv winsize: pty.WinSize,
     priv read_buf: std.bytes.Bytes,
+    priv outbox: Outbox,
+    priv reply_failure: Option<WriteError>,
     priv exit_status: Option<pty.ExitStatus>,
     priv exit_emitted: bool,
     priv eof: bool,
@@ -416,7 +458,7 @@ pub fn Vein.spawn(
     marrow: ichor.marrow.Marrow,
     rows: u64,
     cols: u64,
-) -> Vein needs { pty.PtySys } fails { std.sys.IoError } {
+) -> Vein needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let size: vt.GridSize = clamp_grid_size(rows, cols)
     let opts: pty.SpawnOptions = default_spawn_options(size, "")
     Vein.spawn_with(marrow, size.rows, size.cols, opts)?
@@ -429,7 +471,7 @@ pub fn Vein.spawn_with(
     rows: u64,
     cols: u64,
     options: pty.SpawnOptions,
-) -> Vein needs { pty.PtySys } fails { std.sys.IoError } {
+) -> Vein needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let size: vt.GridSize = clamp_grid_size(rows, cols)
     let ws: pty.WinSize = pty.WinSize {
         rows: size.rows.to_u16(),
@@ -457,22 +499,32 @@ pub fn Vein.spawn_with(
 
 /// Construct a `Vein` from a `vt.Terminal` and an optional attached `pty.Pty`.
 /// Pass `.None` to build a detached vein for windowless testing without spawning a child.
-pub fn Vein.new(move terminal: vt.Terminal, move child: Option<pty.Pty>) -> Vein {
+///
+/// An attached PTY master is switched to non-blocking mode here, because every
+/// other promise `Vein` makes about writing depends on it — see
+/// `set_nonblocking`.
+pub fn Vein.new(move terminal: vt.Terminal, move child: Option<pty.Pty>) -> Vein needs { std.os.Libc } {
     let size: vt.GridSize = terminal.size()
     let px: Option<vt.PixelSize> = terminal.pixel_size()
     let ws: pty.WinSize = grid_to_winsize_with_pixels(size, px)
     let has_pty: bool = child.is_some()
-    Vein {
+    let v: Vein = Vein {
         terminal: move terminal,
         pty: move child,
         winsize: ws,
         read_buf: if has_pty { std.bytes.Bytes.with_capacity(8192u64) } else { std.bytes.Bytes.new() },
+        outbox: Outbox.new(),
+        reply_failure: .None,
         exit_status: .None,
         exit_emitted: false,
         eof: !has_pty,
         read_failures: 0u64,
         occluded_by: if has_pty { .None } else { .Some(.Detached) },
     }
+    if v.pty is .Some(p) {
+        set_nonblocking(p)
+    }
+    move v
 }
 
 /// Why this vein stopped carrying output, or `.None` while it still flows.
@@ -664,54 +716,124 @@ pub fn Vein.pump_within(
     total
 }
 
-/// Write raw input bytes to the child PTY.
+/// Bytes accepted from a caller that the child has not taken yet.
+pub fn Vein.pending_out(v: Vein) -> u64 {
+    v.outbox.pending()
+}
+
+/// Write raw input bytes to the child PTY, queueing whatever the PTY will not
+/// take yet and returning the number of bytes accepted.
+///
+/// Accepted means *owed to the child*, not *already in the kernel*: the PTY
+/// master holds about a kilobyte once the child stops reading, so anything
+/// larger than a keystroke is normally part queued. `Vein.flush_out` hands the
+/// rest over as room appears.
+///
+/// Order is the point of the queue. Once anything is queued, later writes go
+/// behind it rather than overtaking it down the descriptor, so a keystroke
+/// typed during a large paste still lands after the paste.
+///
+/// One call is the atomic unit: it is accepted whole or refused whole, never
+/// split. `vt.Terminal.encode_paste` wraps a paste in the bracketed-paste
+/// markers `ESC [ 200 ~` and `ESC [ 201 ~`, and a start marker that reached the
+/// shell without its end marker leaves the shell swallowing everything typed
+/// after it. So a write that does not fit under `MAX_OUTBOX_BYTES` is refused
+/// with `.Backpressure` and nothing of it is sent — a refusal the caller can
+/// tell the user about, which a silently truncated paste is not.
+///
+/// Any other failure comes from the flush this call performs rather than from
+/// queueing: those bytes are either still owed and go out on a later flush, or
+/// discarded along with the rest of the queue because the child is gone.
+///
 /// Never traps on EOF, a dead child, or a closed PTY; returns `.Err(WriteError)`.
 pub fn Vein.write(
     mut v: Vein,
     bytes: [u8],
 ) -> Result<u64, WriteError> needs { pty.PtySys, std.os.Libc } {
-    let opt_pty: Option<pty.Pty> = move v.pty
-    let .Some(p) = opt_pty else {
-        v.pty = .None
-        return .Err(.Closed)
-    }
-
-    if v.exit_status.is_some() {
-        v.pty = .Some(move p)
-        return .Err(.BrokenPipe)
-    }
-    if p.try_wait() is .Some(status) {
-        v.exit_status = .Some(status)
-        v.pty = .Some(move p)
-        return .Err(.BrokenPipe)
-    }
-    if v.eof || p.is_eof() {
-        v.eof = true
-        v.occluded_by = first_occlusion(v.occluded_by, .Hangup)
-        v.pty = .Some(move p)
-        return .Err(.BrokenPipe)
+    if v.write_barrier() is .Some(err) {
+        return .Err(err)
     }
     if bytes.len() == 0u64 {
-        v.pty = .Some(move p)
         return .Ok(0u64)
     }
 
-    let res: Result<u64, WriteError> = try {
-        p.write_all(bytes)?
-        .Ok(bytes.len())
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if v.exit_status.is_none() {
-                if p.try_wait() is .Some(status) {
-                    v.exit_status = .Some(status)
+    let queued: u64 = v.outbox.pending()
+    if bytes.len() > MAX_OUTBOX_BYTES - queued {
+        return .Err(.Backpressure { queued, refused: bytes.len() })
+    }
+
+    // Everything goes through the queue, including the common case of an empty
+    // one. Writing straight to the descriptor first would save a copy of a few
+    // keystrokes and cost a second, subtly different path through the ordering
+    // rules; one memcpy per paste is the cheaper trade.
+    v.outbox.push(bytes)
+    match v.flush_out() {
+        .Ok(_) => .Ok(bytes.len()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Hand as much of the outbound queue to the PTY as it will take right now,
+/// returning the number of bytes it took.
+///
+/// A PTY that cannot take any more is not a failure — it is the expected end of
+/// a flush, and what is left stays queued in order for the next one. Only a
+/// closed PTY, a dead child, or an OS error is reported as `.Err`, and a dead
+/// child discards the queue, since those bytes can no longer reach anyone.
+///
+/// Call this on the event loop's poll cadence, or whenever the PTY signals it
+/// is ready; `Vein.pending_out` says whether there is anything to do.
+pub fn Vein.flush_out(mut v: Vein) -> Result<u64, WriteError> needs { pty.PtySys, std.os.Libc } {
+    if v.outbox.pending() == 0u64 {
+        return .Ok(0u64)
+    }
+
+    let opt_pty: Option<pty.Pty> = move v.pty
+    let .Some(p) = opt_pty else {
+        v.pty = .None
+        v.outbox.clear()
+        return .Err(.Closed)
+    }
+
+    let sent: u64 = 0u64
+    let failure: Option<WriteError> = .None
+    while sent < MAX_FLUSH_BYTES && v.outbox.pending() > 0u64 {
+        let step: Result<u64, WriteError> = try {
+            .Ok(p.write_some(v.outbox.front_upto(MAX_FLUSH_BYTES - sent))?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(map_io_write_error(kind)),
+        }
+        match step {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
                 }
-            }
-            .Err(map_io_write_error(kind))
-        },
+                v.outbox.advance(n)
+                sent += n
+            },
+            .Err(.WouldBlock) => break,
+            .Err(e) => {
+                failure = .Some(e)
+                break
+            },
+        }
+    }
+
+    if failure.is_some() && v.exit_status.is_none() {
+        if p.try_wait() is .Some(status) {
+            v.exit_status = .Some(status)
+        }
+    }
+    if failure is .Some(.BrokenPipe) {
+        v.eof = true
+        v.outbox.clear()
     }
 
     v.pty = .Some(move p)
-    res
+    match failure {
+        .Some(e) => .Err(e),
+        .None => .Ok(sent),
+    }
 }
 
 /// Resize both the `vt.Terminal` and the PTY window size with optional pixel dimensions.
@@ -752,7 +874,17 @@ pub fn Vein.drain(mut v: Vein) -> Vec<Symptom> needs { pty.PtySys, std.os.Libc }
     drain_terminal_events(mut v.terminal, mut symptoms, mut replies)
 
     for reply in replies {
-        let _ = v.write(reply.view_of())
+        // A reply is the terminal answering a query the child made, so it goes
+        // through the same ordered queue as typed input. A `Vein` has no user to
+        // tell when one is refused, and nothing else would notice: a refused
+        // reply never enters the queue, so no later flush can report it, and the
+        // program that asked waits for an answer that is not coming. Keep the
+        // first failure for the caller to collect.
+        if v.write(reply.view_of()) is .Err(e) {
+            if v.reply_failure.is_none() {
+                v.reply_failure = .Some(e)
+            }
+        }
     }
 
     if v.exit_status.is_none() {
@@ -776,6 +908,17 @@ pub fn Vein.drain(mut v: Vein) -> Vec<Symptom> needs { pty.PtySys, std.os.Libc }
     }
 
     symptoms
+}
+
+/// Take the first failure to deliver a terminal reply since this was last
+/// called, clearing it.
+///
+/// `Vein.drain` answers the child's own queries - a cursor-position report, a
+/// device attributes reply - without the caller asking. Those writes can be
+/// refused like any other, and the program that asked is then left waiting, so
+/// the failure is kept here rather than dropped on the floor.
+pub fn Vein.take_reply_failure(mut v: Vein) -> Option<WriteError> {
+    std.mem.replace(mut v.reply_failure, .None)
 }
 
 /// Gracefully tear down the child process, close the PTY, and consume the `Vein`,
@@ -805,6 +948,111 @@ priv fn first_occlusion(current: Option<Occlusion>, reason: Occlusion) -> Option
     } else {
         .Some(reason)
     }
+}
+
+priv fn Outbox.new() -> Outbox {
+    Outbox { buf: std.bytes.Bytes.new(), head: 0u64 }
+}
+
+/// Bytes still owed to the child.
+priv fn Outbox.pending(o: Outbox) -> u64 {
+    o.buf.len() - o.head
+}
+
+/// The undelivered bytes, at most `max` of them, from the front.
+priv fn Outbox.front_upto(o: Outbox, max: u64) -> [u8] {
+    let end: u64 = if o.buf.len() - o.head <= max { o.buf.len() } else { o.head + max }
+    o.buf.view_range(o.head, end)
+}
+
+/// Append `bytes` behind everything already owed.
+priv fn Outbox.push(mut o: Outbox, bytes: [u8]) {
+    o.compact()
+    o.buf.push_bytes(bytes)
+}
+
+/// Record that the first `n` undelivered bytes reached the child.
+priv fn Outbox.advance(mut o: Outbox, n: u64) {
+    o.head += n
+    if o.head >= o.buf.len() {
+        o.clear()
+        return
+    }
+    o.compact()
+}
+
+priv fn Outbox.clear(mut o: Outbox) {
+    o.buf.clear()
+    o.head = 0u64
+}
+
+/// Reclaim the delivered prefix, but only when it has grown large *and* now
+/// outweighs what is left: each reclaim then moves fewer bytes than it frees,
+/// which keeps the total work of draining a queue linear in its size.
+priv fn Outbox.compact(mut o: Outbox) {
+    if o.head < OUTBOX_COMPACT_BYTES || o.head <= o.buf.len() - o.head {
+        return
+    }
+    o.buf.consume(o.head)
+    o.head = 0u64
+}
+
+/// Put the PTY master into non-blocking mode.
+///
+/// A PTY master is blocking when it is opened, and the line discipline on the
+/// far side holds very little: on Darwin it stops at `TTYHOG - 2`, 1022 bytes,
+/// once the child stops reading. A blocking `write` of a multi-megabyte paste
+/// therefore parks the whole UI thread inside one syscall until the child
+/// catches up — measured here as an indefinite hang against a child that sleeps,
+/// not as a short write. Non-blocking turns that into a short write plus
+/// `EAGAIN`, which is exactly what `Vein.flush_out` is built to carry.
+///
+/// Reads are unaffected: `pty.Pty.read_within` waits for readiness before it
+/// reads, and `Vein.pump_within` already treats `WouldBlock` as "nothing to read
+/// yet". If the flag will not take, writes stay blocking and correct, so there
+/// is nothing here for a caller to handle.
+priv fn set_nonblocking(p: pty.Pty) needs { std.os.Libc } {
+    if p.wait_handle() is .PosixFd(fd) {
+        let _: bool = try {
+            std.os.fcntl_nonblocking(fd, true)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+}
+
+/// Report what stops this vein accepting input, refreshing the observed exit
+/// status on the way. Anything already queued for a child that is gone is
+/// discarded: it can never be delivered, and holding megabytes for a dead PTY
+/// helps nobody.
+priv fn Vein.write_barrier(mut v: Vein) -> Option<WriteError> needs { pty.PtySys } {
+    let opt_pty: Option<pty.Pty> = move v.pty
+    let .Some(p) = opt_pty else {
+        v.pty = .None
+        v.outbox.clear()
+        v.occluded_by = first_occlusion(v.occluded_by, .Detached)
+        return .Some(.Closed)
+    }
+
+    let err: Option<WriteError> = if v.exit_status.is_some() {
+        .Some(.BrokenPipe)
+    } else if p.try_wait() is .Some(status) {
+        v.exit_status = .Some(status)
+        .Some(.BrokenPipe)
+    } else if v.eof || p.is_eof() {
+        v.eof = true
+        v.occluded_by = first_occlusion(v.occluded_by, .Hangup)
+        .Some(.BrokenPipe)
+    } else {
+        .None
+    }
+
+    if err.is_some() {
+        v.outbox.clear()
+    }
+    v.pty = .Some(move p)
+    err
 }
 
 @derive(Copy)
@@ -1289,6 +1537,9 @@ test "detached vein survives write, pump, resize, drain, and close without trapp
 
         assert v.pump() == 0u64
         assert v.write(b"hello") == .Err(.Closed)
+        assert v.pending_out() == 0u64
+        // Nothing is queued, so there is nothing to fail at.
+        assert v.flush_out() == .Ok(0u64)
 
         v.resize_with_pixels(35u64, 110u64, .None)
         assert v.terminal.size() == vt.GridSize { rows: 35u64, cols: 110u64 }
@@ -1403,6 +1654,289 @@ test "spawn /bin/cat round-trips write, pump, resize, and close" {
 
         let final_status: pty.ExitStatus = v.close()
         assert !final_status.is_success()
+    }
+}
+
+/// Copy a borrowed view so it can be compared against an expected byte string.
+priv fn bytes_of(view: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(view.len())
+    for i in 0u64..view.len() {
+        out.push(view[i])
+    }
+    out
+}
+
+/// Build `total` bytes of carriage-return-terminated lines.
+///
+/// The carriage returns are the point. A PTY in canonical mode keeps taking
+/// bytes while no line is complete and only pushes back once a finished line is
+/// waiting for a child that is not reading, so a payload of one long unbroken
+/// run is not the payload a paste is and never exercises the queue.
+priv fn filled_lines(total: u64) -> std.bytes.Bytes {
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    line.resize(63u64, 65u8)
+    line.push_byte(13u8)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    while out.len() + 64u64 <= total {
+        out.push_bytes(line.view_of())
+    }
+    out
+}
+
+/// Up to `total` bytes of newline-terminated text, in whole 64-byte lines.
+priv fn line_text(total: u64) -> str {
+    let unit: str = "ichor-paste-filler-line-0123456789abcdefghijklmnopqrstuvwxyz-01\n"
+    let out: str = ""
+    while out.len() + unit.len() <= total {
+        out.push(unit)
+    }
+    move out
+}
+
+/// A child that is alive and will not read a byte: the shape that used to park
+/// the caller's thread inside a single `write` syscall until it gave up.
+priv fn sleeping_child_marrow() -> ichor.marrow.Marrow {
+    let args: Vec<str> = Vec.new<str>()
+    args.push("-c")
+    args.push("sleep 30")
+    ichor.marrow.Marrow {
+        shell: "/bin/sh",
+        shell_args: move args,
+        ..ichor.marrow.Marrow.default()
+    }
+}
+
+test "outbox preserves order and reclaims its delivered prefix only once it pays off" {
+    let o: Outbox = Outbox.new()
+    assert o.pending() == 0u64
+    assert o.front_upto(16u64).len() == 0u64
+
+    o.push(b"abc")
+    o.push(b"def")
+    assert o.pending() == 6u64
+    assert bytes_of(o.front_upto(2u64)) == std.bytes.of_str("ab")
+    assert bytes_of(o.front_upto(99u64)) == std.bytes.of_str("abcdef")
+
+    o.advance(2u64)
+    assert o.pending() == 4u64
+    assert bytes_of(o.front_upto(99u64)) == std.bytes.of_str("cdef")
+
+    // A write arriving while a tail is still owed goes behind it, never in front.
+    o.push(b"ghi")
+    assert bytes_of(o.front_upto(99u64)) == std.bytes.of_str("cdefghi")
+
+    o.advance(7u64)
+    assert o.pending() == 0u64
+    assert o.head == 0u64
+
+    // Reclaiming waits until the delivered prefix is both large and the larger
+    // part of the buffer, so draining a big queue moves each byte about once.
+    let big: Outbox = Outbox.new()
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.resize(OUTBOX_COMPACT_BYTES + 16u64, 65u8)
+    big.push(payload.view_of())
+    big.advance(OUTBOX_COMPACT_BYTES - 1u64)
+    assert big.head == OUTBOX_COMPACT_BYTES - 1u64
+    assert big.pending() == 17u64
+    big.advance(2u64)
+    assert big.head == 0u64
+    assert big.pending() == 15u64
+}
+
+test "a large write to a child that never reads is queued whole instead of dropped or blocking" {
+    provide { pty.PtySys, std.os.Libc } {
+        let v: Vein = Vein.spawn(sleeping_child_marrow(), 24u64, 80u64)?
+        let payload: std.bytes.Bytes = filled_lines(1048576u64)
+        let total: u64 = payload.len()
+        assert total == 1048576u64
+
+        let start: u64 = std.perf.now_ns()
+        let accepted: Result<u64, WriteError> = v.write(payload.view_of())
+        let elapsed: u64 = std.perf.now_ns() - start
+
+        // Every byte is accounted for: `Ok` means owed to the child, and what the
+        // PTY would not take is waiting rather than gone. How much the line
+        // discipline takes is the kernel's business and differs between Darwin
+        // and Linux, so the floor here comes from ichor's own cap: one write
+        // hands over at most `MAX_FLUSH_BYTES`, whatever the kernel would allow.
+        assert accepted == .Ok(total)
+        assert v.pending_out() >= total - MAX_FLUSH_BYTES
+        assert v.pending_out() <= total
+
+        // The child will not read for thirty seconds. On a blocking descriptor
+        // the write above parks here for all of them; this is the assertion that
+        // `set_nonblocking` did its job.
+        assert elapsed < CHILD_DEADLINE_NS
+
+        // Every flush moves exactly what it reports, and against a child that
+        // reads nothing the queue stops moving well before it empties: what a
+        // PTY holds without a reader is a few tens of kilobytes, far less than
+        // the megabyte queued above.
+        let stalled: bool = false
+        let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
+        while !stalled && std.perf.now_ns() < deadline {
+            let before: u64 = v.pending_out()
+            let moved: u64 = match v.flush_out() {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            assert v.pending_out() == before - moved
+            if moved == 0u64 {
+                stalled = true
+            }
+        }
+        assert stalled
+        assert v.pending_out() > 0u64
+
+        let _ = v.close()
+    }
+}
+
+test "the outbound queue is bounded, and an oversized write is refused whole and reported" {
+    provide { pty.PtySys, std.os.Libc } {
+        let v: Vein = Vein.spawn(sleeping_child_marrow(), 24u64, 80u64)?
+
+        // Fill the queue to 4 KiB short of its bound. The child reads nothing,
+        // and one write hands the kernel at most `MAX_FLUSH_BYTES` however much
+        // the line discipline would take, so the room left is between 4 KiB and
+        // 4 KiB + `MAX_FLUSH_BYTES` on any platform.
+        let payload: std.bytes.Bytes = filled_lines(MAX_OUTBOX_BYTES - 4096u64)
+        assert v.write(payload.view_of()) == .Ok(payload.len())
+        let queued: u64 = v.pending_out()
+        assert queued >= MAX_OUTBOX_BYTES - 4096u64 - MAX_FLUSH_BYTES
+        assert queued <= MAX_OUTBOX_BYTES - 4096u64
+
+        // A write the size of the whole bound cannot fit behind anything at all,
+        // and is refused whole: the queue is untouched, so no prefix of it
+        // reached the child, and the caller is told exactly how much was dropped
+        // and how much is still waiting.
+        let more: std.bytes.Bytes = filled_lines(MAX_OUTBOX_BYTES)
+        let refused: Result<u64, WriteError> = v.write(more.view_of())
+        assert refused == .Err(.Backpressure { queued, refused: more.len() })
+        assert v.pending_out() == queued
+
+        // A write that does fit in the room left is still accepted.
+        assert v.write(b"x") == .Ok(1u64)
+        assert v.pending_out() == queued + 1u64
+
+        let _ = v.close()
+    }
+}
+
+test "a bracketed paste is queued with both markers or not at all" {
+    provide { pty.PtySys, std.os.Libc } {
+        let v: Vein = Vein.spawn(sleeping_child_marrow(), 24u64, 80u64)?
+        // Bracketed paste mode (DECSET 2004) is what makes `encode_paste` wrap.
+        v.terminal.feed_str("\x1b[?2004h")
+
+        // Twice `MAX_FLUSH_BYTES`, so ichor's own cap guarantees the tail is
+        // still queued no matter how much the line discipline would take. A
+        // payload sized against the kernel instead would pass here and fail on a
+        // platform whose PTY is more generous.
+        let body: str = line_text(2u64 * MAX_FLUSH_BYTES)
+        let encoded: std.bytes.Bytes = v.terminal.encode_paste(body)
+        assert encoded.len() > body.len()
+        assert v.write(encoded.view_of()) == .Ok(encoded.len())
+
+        // The end marker has to be in the queue with the rest: a start marker
+        // that reached the shell without its `ESC [ 201 ~` leaves the shell
+        // swallowing everything typed afterwards.
+        let pending: u64 = v.pending_out()
+        assert pending >= encoded.len() - MAX_FLUSH_BYTES
+        let tail: u64 = v.outbox.buf.len()
+        assert bytes_of(v.outbox.buf.view_range(tail - 6u64, tail)) == std.bytes.of_str("\x1b[201~")
+
+        // A paste too large for the room left is refused entire, so the start
+        // marker is never sent on its own.
+        let filler: std.bytes.Bytes = filled_lines(MAX_OUTBOX_BYTES - pending - 4096u64)
+        assert v.write(filler.view_of()) == .Ok(filler.len())
+        let before: u64 = v.pending_out()
+        let huge: std.bytes.Bytes = v.terminal.encode_paste(line_text(MAX_OUTBOX_BYTES))
+        assert v.write(huge.view_of()) is .Err(.Backpressure { .. })
+        assert v.pending_out() == before
+
+        let _ = v.close()
+    }
+}
+
+test "a terminal reply the queue refuses is kept for the caller, not dropped" {
+    provide { pty.PtySys, std.os.Libc } {
+        let v: Vein = Vein.spawn(sleeping_child_marrow(), 24u64, 80u64)?
+
+        // Fill the queue byte-exactly to its bound, so not even a six-byte reply
+        // has room behind it. Each write flushes, which can free a little room
+        // again, so fill what is left until none is: a carriage return is a
+        // complete line, which is what the line discipline pushes back on.
+        let fill_deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
+        while v.pending_out() < MAX_OUTBOX_BYTES && std.perf.now_ns() < fill_deadline {
+            let room: u64 = MAX_OUTBOX_BYTES - v.pending_out()
+            let block: std.bytes.Bytes = std.bytes.Bytes.new()
+            block.resize(room, 13u8)
+            if v.write(block.view_of()) is .Err(_) {
+                break
+            }
+        }
+        assert v.pending_out() == MAX_OUTBOX_BYTES
+        assert v.take_reply_failure().is_none()
+
+        // `CSI 6 n` asks for a cursor position report, which `drain` answers on
+        // the caller's behalf. The answer cannot be queued, and the program that
+        // asked is now waiting for it, so the refusal is kept rather than lost.
+        v.terminal.feed_str("\x1b[6n")
+        let symptoms: Vec<Symptom> = v.drain()
+        assert symptoms.len() == 0u64
+        let failure: Option<WriteError> = v.take_reply_failure()
+        assert failure is .Some(.Backpressure { .. })
+
+        // Taking it clears it: the same failure is not reported twice.
+        assert v.take_reply_failure().is_none()
+
+        let _ = v.close()
+    }
+}
+
+test "writes queued behind a backlog reach the child in the order they were made" {
+    provide { pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/cat",
+            shell_args: Vec.new<str>(),
+            clot_lines: 4000u64,
+            ..ichor.marrow.Marrow.default()
+        }
+        let v: Vein = Vein.spawn(m, 24u64, 80u64)?
+
+        // More numbered lines than the line discipline accepts in one go, so the
+        // tail of this write is still queued when the next one arrives.
+        let bulk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 300u64 {
+            bulk.push_str("mark-$i\r")
+            i += 1u64
+        }
+        assert v.write(bulk.view_of()) == .Ok(bulk.len())
+        assert v.write(b"mark-last\r") == .Ok(10u64)
+
+        // Drive flush and pump together, the way the event loop does.
+        let seen: bool = false
+        let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
+        while !seen && std.perf.now_ns() < deadline {
+            let _ = v.flush_out()
+            let _ = v.pump_within(std.time.millis(20i64))
+            if v.terminal.format_plain(4000u64).contains("mark-last") {
+                seen = true
+            }
+        }
+        assert seen
+        assert v.pending_out() == 0u64
+
+        let text: str = v.terminal.format_plain(4000u64)
+        let _ = v.close()
+
+        let first: u64 = text.find("mark-0")?
+        let middle: u64 = text.find("mark-299")?
+        let last: u64 = text.find("mark-last")?
+        assert first < middle
+        assert middle < last
     }
 }
 
