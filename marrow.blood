@@ -169,7 +169,10 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
 
     while idx < raw_lines.len() {
         let line_no: u64 = idx + 1u64
-        let trimmed: str = raw_lines[idx].trim()
+        // Strip the comment before looking for the `=`, or a `#` comment that
+        // contains one decides where the line splits: `shell: sh # host=prod`
+        // would read as the key `shell: sh # host` with the value `prod`.
+        let trimmed: str = strip_inline_comment(raw_lines[idx]).trim()
         idx += 1u64
 
         if trimmed.is_empty() || trimmed.starts_with("#") {
@@ -204,7 +207,7 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
             continue
         }
 
-        let val_raw: str = strip_inline_comment(pair.after)
+        let val_raw: str = pair.after.trim()
         let norm_key: str = normalize_key(key_raw)
 
         if norm_key == "font_family" {

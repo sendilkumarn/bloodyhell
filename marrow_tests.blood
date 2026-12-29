@@ -418,3 +418,31 @@ test "a byte order mark does not swallow the first line" {
     assert clean.marrow.serum == "oxide"
     assert clean.marrow.font_size == 15.0f32
 }
+
+test "a comment cannot decide where a line splits" {
+    // The `=` inside the comment is not the assignment: the line has none,
+    // and saying so is better than inventing the key `shell: sh # host`.
+    let r: ParseResult = parse("shell: /usr/bin/ssh # host=prod\n")
+    assert r.errors.len() == 1u64
+    assert r.errors[0].kind == .MissingEquals
+    assert r.warnings.len() == 0u64
+
+    // The same for any key, which is the point: this is not a shell rule.
+    let any: ParseResult = parse("font_size 15 # was = 14\n")
+    assert any.errors.len() == 1u64
+    assert any.errors[0].kind == .MissingEquals
+
+    // A valid shell followed by that malformed override keeps neither half.
+    let shadowed: ParseResult = parse(
+        "shell = /bin/sh\nshell: /usr/bin/ssh # host=prod\nshell_args = prod\n"
+    )
+    assert shadowed.errors.len() == 1u64
+    assert shadowed.marrow.shell == DEFAULT_SHELL
+    assert shadowed.marrow.shell_args.is_empty()
+
+    // A `#` inside quotes is part of the value, not a comment.
+    let quoted: ParseResult = parse("font_family = \"Me # nlo\"\nshell = /bin/zsh # login\n")
+    assert quoted.is_clean()
+    assert quoted.marrow.font_family == "Me # nlo"
+    assert quoted.marrow.shell == "/bin/zsh"
+}
