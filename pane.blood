@@ -1,0 +1,38 @@
+namespace ichor.heart
+
+/// One pane: the shell running in it, and everything ichor keeps alongside.
+///
+/// This was seven `Vec`s held side by side and indexed in lockstep — the
+/// vein, its render cache, its title, its working directory, its id, whether
+/// its cursor had failed to resolve, and when it flatlined. Every function
+/// that touched a pane had to index all seven with the same number, every
+/// function that added or removed one had to push or remove from all seven in
+/// the same order, and a great deal of code guarded itself with
+/// `i < b.panes.len()` against the one time somebody forgot. A test
+/// existed purely to assert the seven stayed the same length.
+///
+/// One struct makes that class of bug unrepresentable: there is one list, one
+/// index, and a pane carries its own parts.
+pub struct Pane {
+    /// Stable identity, unchanged by panes before it closing. The layout and
+    /// the session snapshot both refer to panes by this, never by position.
+    pub id: u64,
+    pub vein: ichor.vein.Vein,
+    pub cache: ichor.perfuse.PerfusionCache,
+    /// What the child last called itself (OSC 0/2), for the vein bar.
+    pub title: str,
+    /// Where the child last said it was (OSC 7), for new panes and snapshots.
+    pub cwd: str,
+    /// Set when the cursor's geometry could not be resolved, so the next frame
+    /// does not try again with the same metrics.
+    pub cursor_failed: bool = false,
+    /// When this pane's last command failed, while the flatline cue runs.
+    pub flatline_start: Option<u64> = .None,
+}
+
+/// Build the pane for a freshly spawned vein.
+pub fn Pane.new(move vein: ichor.vein.Vein, id: u64, move cache: ichor.perfuse.PerfusionCache) -> Pane {
+    let title: str = vein.terminal.title()
+    let cwd: str = vein.terminal.cwd()
+    Pane { id, vein: move vein, cache: move cache, title: move title, cwd: move cwd }
+}

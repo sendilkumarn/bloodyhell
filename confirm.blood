@@ -178,7 +178,7 @@ namespace ichor.heart
 priv fn close_scope_ids(b: Body, intent: ichor.confirm.Intent) -> Vec<u64> {
     let out: Vec<u64> = Vec.new<u64>()
     for idx in close_scope(b, intent) {
-        if idx < b.vein_ids.len() { out.push(b.vein_ids[idx]) }
+        if idx < b.panes.len() { out.push(b.panes[idx].id) }
     }
     out
 }
@@ -191,11 +191,11 @@ priv fn resolve_intent(
     was: Vec<u64>,
 ) -> ichor.confirm.Intent {
     let .Tab(id) = intent else { return intent }
-    if vein_index(b, id) < b.veins.len() { return intent }
+    if vein_index(b, id) < b.panes.len() { return intent }
     // The pane the `×` belonged to has gone; the rest of its tab has not, and
     // `layout.tab` can no longer tell us which tab that was.
     for vid in was {
-        if vein_index(b, vid) < b.veins.len() { return .Tab(vid) }
+        if vein_index(b, vid) < b.panes.len() { return .Tab(vid) }
     }
     intent
 }
@@ -206,19 +206,20 @@ priv fn close_scope(b: Body, intent: ichor.confirm.Intent) -> Vec<u64> {
     match intent {
         .Pane(id) => {
             let idx: u64 = vein_index(b, id)
-            if idx < b.veins.len() { out.push(idx) }
+            if idx < b.panes.len() { out.push(idx) }
         },
         .Tab(id) => {
             let tab: u64 = b.layout.tab(id)
-            for vid in b.vein_ids {
+            for pane in b.panes {
+        let vid: u64 = pane.id
                 if b.layout.tab(vid) == tab {
                     let idx: u64 = vein_index(b, vid)
-                    if idx < b.veins.len() { out.push(idx) }
+                    if idx < b.panes.len() { out.push(idx) }
                 }
             }
         },
         .Window => {
-            for i in 0u64..b.veins.len() { out.push(i) }
+            for i in 0u64..b.panes.len() { out.push(i) }
         },
     }
     out
@@ -226,8 +227,8 @@ priv fn close_scope(b: Body, intent: ichor.confirm.Intent) -> Vec<u64> {
 
 /// Whether vein `idx` is running something a close would stop.
 pub fn Body.vein_has_work(b: Body, idx: u64) -> bool {
-    if idx >= b.veins.len() { return false }
-    ichor.confirm.work_to_lose(b.veins[idx].terminal)
+    if idx >= b.panes.len() { return false }
+    ichor.confirm.work_to_lose(b.panes[idx].vein.terminal)
 }
 
 /// How many panes a close of `intent` would interrupt.
@@ -342,7 +343,7 @@ priv fn apply_close(
     match intent {
         .Pane(id) => {
             let idx: u64 = vein_index(b, id)
-            if idx < b.veins.len() {
+            if idx < b.panes.len() {
                 clamp_vein_at(mut b, idx, true, mut cmds)
             }
         },
@@ -365,8 +366,8 @@ priv fn apply_close(
 /// of the tab stayed open. Point the question at a surviving pane of the same
 /// tab instead, and take it down when the last thing it named is gone.
 priv fn retarget_confirm_before_close(mut b: Body, idx: u64) {
-    if !b.confirm.open || idx >= b.vein_ids.len() { return }
-    let gone: u64 = b.vein_ids[idx]
+    if !b.confirm.open || idx >= b.panes.len() { return }
+    let gone: u64 = b.panes[idx].id
     match b.confirm.intent {
         .Pane(id) => {
             if id == gone {
@@ -377,7 +378,8 @@ priv fn retarget_confirm_before_close(mut b: Body, idx: u64) {
         .Tab(id) => {
             if id != gone { return }
             let tab: u64 = b.layout.tab(gone)
-            for vid in b.vein_ids {
+            for pane in b.panes {
+        let vid: u64 = pane.id
                 if vid != gone && b.layout.tab(vid) == tab {
                     b.confirm.intent = .Tab(vid)
                     b.needs_redraw = true
@@ -399,12 +401,13 @@ priv fn close_tab(
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
     let tab: u64 = b.layout.tab(id)
     let members: Vec<u64> = Vec.new<u64>()
-    for vid in b.vein_ids {
+    for pane in b.panes {
+        let vid: u64 = pane.id
         if b.layout.tab(vid) == tab { members.push(vid) }
     }
     for vid in members {
         let idx: u64 = vein_index(b, vid)
-        if idx < b.veins.len() { clamp_vein_at(mut b, idx, true, mut cmds) }
+        if idx < b.panes.len() { clamp_vein_at(mut b, idx, true, mut cmds) }
     }
 }
 

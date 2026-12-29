@@ -1,15 +1,10 @@
 namespace ichor.heart
 
-priv fn assert_body_parallel_arrays_aligned(b: Body) {
-    let n: u64 = b.veins.len()
-    assert b.vein_caches.len() == n
-    assert b.vein_titles.len() == n
-    assert b.vein_cwds.len() == n
-    assert b.vein_ids.len() == n
-    assert b.vein_cursor_failed.len() == n
-    assert b.vein_flatline_start.len() == n
-    if n > 0u64 {
-        assert b.active_vein < n
+/// One list of panes cannot fall out of step with itself, so all that is
+/// left to check is that the active index names one of them.
+priv fn assert_body_panes_consistent(b: Body) {
+    if b.panes.len() > 0u64 {
+        assert b.active_vein < b.panes.len()
     } else {
         assert b.active_vein == 0u64
     }
@@ -26,20 +21,20 @@ priv fn expected_body_pixel_size(b: Body, grid: vt.GridSize) -> Option<vt.PixelS
 }
 
 priv fn assert_all_veins_and_caches_consistent(b: Body) {
-    assert_body_parallel_arrays_aligned(b)
+    assert_body_panes_consistent(b)
     let grid: vt.GridSize = b.grid_size()
     let px: Option<vt.PixelSize> = expected_body_pixel_size(b, grid)
     let ws: pty.WinSize = ichor.vein.grid_to_winsize_with_pixels(grid, px)
     let i: u64 = 0u64
-    while i < b.veins.len() {
-        assert b.veins[i].terminal.size() == grid
-        assert b.veins[i].terminal.pixel_size() == px
-        assert b.veins[i].winsize == ws
-        let cur: vt.Cursor = b.veins[i].terminal.cursor()
+    while i < b.panes.len() {
+        assert b.panes[i].vein.terminal.size() == grid
+        assert b.panes[i].vein.terminal.pixel_size() == px
+        assert b.panes[i].vein.winsize == ws
+        let cur: vt.Cursor = b.panes[i].vein.terminal.cursor()
         assert cur.row < grid.rows && cur.col < grid.cols
-        assert b.vein_caches[i].rows == grid.rows
-        assert b.vein_caches[i].cols == grid.cols
-        assert b.vein_caches[i].row_runs.len() == grid.rows
+        assert b.panes[i].cache.rows == grid.rows
+        assert b.panes[i].cache.cols == grid.cols
+        assert b.panes[i].cache.row_runs.len() == grid.rows
         i += 1u64
     }
 }
@@ -95,7 +90,7 @@ test "resize storm leaves grid, PTY winsize, pixel size, and perfusion caches co
             }
 
             if step % 15u64 == 0u64 {
-                body.veins[1].terminal.feed_str("post-resize-$step\r\n")
+                body.panes[1].vein.terminal.feed_str("post-resize-$step\r\n")
                 on(mut body, Signal.Pump, mut cmds)
                 assert_all_veins_and_caches_consistent(body)
             }
@@ -118,14 +113,14 @@ test "resize storm leaves grid, PTY winsize, pixel size, and perfusion caches co
         assert_all_veins_and_caches_consistent(body)
 
         // Live /bin/cat child still round-trips I/O cleanly after 60 rapid PTY resizes.
-        assert body.veins[0].write(b"storm-ok\n") == .Ok(9u64)
+        assert body.panes[0].vein.write(b"storm-ok\n") == .Ok(9u64)
         let echoed: bool = false
         let tries: u64 = 0u64
         while tries < 100u64 && !echoed {
-            let _ = body.veins[0].pump_within(std.time.millis(20i64))
+            let _ = body.panes[0].vein.pump_within(std.time.millis(20i64))
             let r: u64 = 0u64
-            while r < body.veins[0].terminal.rows() {
-                if body.veins[0].terminal.row_text(r).contains("storm-ok") {
+            while r < body.panes[0].vein.terminal.rows() {
+                if body.panes[0].vein.terminal.row_text(r).contains("storm-ok") {
                     echoed = true
                 }
                 r += 1u64
@@ -174,7 +169,7 @@ test "vein churn isolates titles, caches, failed-cursor state, and GPU images wi
         on(mut body, Signal.Pump, mut cmds)
         sync_body_images_fake(mut body, mut sink)
         assert sink.uploads == 1u64
-        let anchor_vid: u64 = body.vein_ids[0]
+        let anchor_vid: u64 = body.panes[0].id
         let anchor_ui_img: ui.ImageId = body.image_cache.lookup(anchor_vid, 1u32)
         assert !anchor_ui_img.is_none()
 
@@ -201,23 +196,23 @@ test "vein churn isolates titles, caches, failed-cursor state, and GPU images wi
 
             on(mut body, Signal.Pump, mut cmds)
             sync_body_images_fake(mut body, mut sink)
-            assert_body_parallel_arrays_aligned(body)
-            assert body.image_cache.live_count() == body.veins.len()
+            assert_body_panes_consistent(body)
+            assert body.image_cache.live_count() == body.panes.len()
 
             // Switch around and verify every vein's title, cwd, cache text, and cursor_failed stay isolated.
             let check_i: u64 = 0u64
-            while check_i < body.veins.len() {
+            while check_i < body.panes.len() {
                 on(mut body, Signal.SwitchVein(check_i), mut cmds)
                 if check_i == 0u64 {
                     assert body.window_title() == "anchor-vein"
-                    assert body.vein_cwds[0] == "/anchor"
+                    assert body.panes[0].cwd == "/anchor"
                     assert !body.cursor_failed()
-                    assert body.vein_caches[0].row_runs[0].runs[0].text.contains("anchor-content")
-                    assert body.image_cache.lookup(body.vein_ids[0], 1u32) == anchor_ui_img
+                    assert body.panes[0].cache.row_runs[0].runs[0].text.contains("anchor-content")
+                    assert body.image_cache.lookup(body.panes[0].id, 1u32) == anchor_ui_img
                 } else {
                     assert body.window_title().starts_with("churn-")
-                    assert body.vein_cwds[check_i].starts_with("/dir/")
-                    let img_id: ui.ImageId = body.image_cache.lookup(body.vein_ids[check_i], 1u32)
+                    assert body.panes[check_i].cwd.starts_with("/dir/")
+                    let img_id: ui.ImageId = body.image_cache.lookup(body.panes[check_i].id, 1u32)
                     assert !img_id.is_none() && img_id != anchor_ui_img
                 }
                 check_i += 1u64
@@ -230,11 +225,11 @@ test "vein churn isolates titles, caches, failed-cursor state, and GPU images wi
             on(mut body, Signal.ClampVeinAt(1u64), mut cmds) // clamp remaining ephemeral
             sync_body_images_fake(mut body, mut sink)
 
-            assert body.veins.len() == 1u64
+            assert body.panes.len() == 1u64
             assert body.active_vein == 0u64
-            assert_body_parallel_arrays_aligned(body)
+            assert_body_panes_consistent(body)
             assert body.window_title() == "anchor-vein"
-            assert body.vein_cwds[0] == "/anchor"
+            assert body.panes[0].cwd == "/anchor"
             assert !body.cursor_failed()
             assert !body.flatline_active()
             assert body.image_cache.live_count() == 1u64
@@ -254,9 +249,9 @@ test "vein churn isolates titles, caches, failed-cursor state, and GPU images wi
         assert body.active_vein == 1u64
         assert body.window_title() == DEFAULT_TITLE
         assert body.vein_title(1u64) == "Vein 2"
-        assert body.vein_cwds[1] == ""
+        assert body.panes[1].cwd == ""
         assert !body.cursor_failed()
-        assert body.image_cache.lookup(body.vein_ids[1], 1u32).is_none()
+        assert body.image_cache.lookup(body.panes[1].id, 1u32).is_none()
 
         // Clamping the remaining veins releases anchor's texture and leaves live_count == 0.
         on(mut body, Signal.ClampVeinAt(1u64), mut cmds)
@@ -406,7 +401,7 @@ test "idle fast path holds under each motion mode (Full, Calm, Still) once trans
 
             // Trigger every transient motion source: text output (Bleed), bell (Flush),
             // OSC 133 non-zero exit (Flatline), and vein switch (Clamp).
-            body.veins[0].terminal.feed_str("\x07hello-idle\x1b]133;A\x07$ \x1b]133;B\x07bad\r\n\x1b]133;C\x07\x1b]133;D;1\x07")
+            body.panes[0].vein.terminal.feed_str("\x07hello-idle\x1b]133;A\x07$ \x1b]133;B\x07bad\r\n\x1b]133;C\x07\x1b]133;D;1\x07")
             on(mut body, Signal.Pump, mut cmds)
             on(mut body, Signal.SwitchVein(1u64), mut cmds)
             on(mut body, Signal.SwitchVein(0u64), mut cmds)
@@ -430,22 +425,22 @@ test "idle fast path holds under each motion mode (Full, Calm, Still) once trans
             body.needs_redraw = false
             on(mut body, Signal.Pump, mut cmds)
             assert !body.needs_redraw
-            assert body.vein_caches[0].last_rebuilt_rows == 0u64
-            assert !body.image_cache.vein_needs_sync(body.active_vein_id(), body.veins[0].terminal)
+            assert body.panes[0].cache.last_rebuilt_rows == 0u64
+            assert !body.image_cache.vein_needs_sync(body.active_vein_id(), body.panes[0].vein.terminal)
 
             // 2. Advancing across the diastolic plateau (or any time under Still) triggers ZERO redraws
             //    and produces identical frame_stamps (col_rev memoization fast path holds!).
             let stamp_a: u64 = ichor.perfuse.frame_stamp(
-                body.vein_caches[0],
-                body.veins[0].terminal,
+                body.panes[0].cache,
+                body.panes[0].vein.terminal,
                 make_idle_opts(body, ser),
             )
             assert body.advance_motion(settle_ns + 50_000_000u64) == false
             assert body.advance_motion(settle_ns + 120_000_000u64) == false
             assert !body.needs_redraw
             let stamp_b: u64 = ichor.perfuse.frame_stamp(
-                body.vein_caches[0],
-                body.veins[0].terminal,
+                body.panes[0].cache,
+                body.panes[0].vein.terminal,
                 make_idle_opts(body, ser),
             )
             assert stamp_a == stamp_b
@@ -456,23 +451,23 @@ test "idle fast path holds under each motion mode (Full, Calm, Still) once trans
             body.needs_redraw = false
             assert !body.has_active_motion()
             let stamp_blur0: u64 = ichor.perfuse.frame_stamp(
-                body.vein_caches[0],
-                body.veins[0].terminal,
+                body.panes[0].cache,
+                body.panes[0].vein.terminal,
                 make_idle_opts(body, ser),
             )
             assert body.advance_motion(settle_ns + 500_000_000u64) == false
             assert body.advance_motion(settle_ns + 1_000_000_000u64) == false
             assert !body.needs_redraw
             let stamp_blur1: u64 = ichor.perfuse.frame_stamp(
-                body.vein_caches[0],
-                body.veins[0].terminal,
+                body.panes[0].cache,
+                body.panes[0].vein.terminal,
                 make_idle_opts(body, ser),
             )
             assert stamp_blur0 == stamp_blur1
 
             // Refocus and hide cursor (CSI ? 25 l): still zero active motion and zero idle work.
             on(mut body, Signal.FocusChanged(true), mut cmds)
-            body.veins[0].terminal.feed_str("\x1b[?25l")
+            body.panes[0].vein.terminal.feed_str("\x1b[?25l")
             on(mut body, Signal.Pump, mut cmds)
             body.needs_redraw = false
             assert !body.has_active_motion()
@@ -529,18 +524,18 @@ test "copy viewport respects scroll position and preserves selection while selec
         let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
         on(mut body, Signal.Reflex(.CopyViewport), mut cmds)
         assert body.clipboard == "three\nfour\nfive"
-        assert body.veins[0].terminal.selection().is_none()
+        assert body.panes[0].vein.terminal.selection().is_none()
         on(mut body, Signal.Reflex(.ScrollToTop), mut cmds)
         on(mut body, Signal.Reflex(.SelectAll), mut cmds)
         assert body.clipboard == "three\nfour\nfive"
         on(mut body, Signal.Reflex(.CopyViewport), mut cmds)
         assert body.clipboard == "one\ntwo\nthree"
-        assert body.veins[0].terminal.viewport_offset() == 2u64
+        assert body.panes[0].vein.terminal.viewport_offset() == 2u64
         on(mut body, Signal.Reflex(.Aspirate), mut cmds)
         assert body.clipboard == "one\ntwo\nthree\nfour\nfive"
-        body.veins[0].terminal.feed_str("\x1b[?1049h\x1b[Halt")
+        body.panes[0].vein.terminal.feed_str("\x1b[?1049h\x1b[Halt")
         on(mut body, Signal.Reflex(.SelectAll), mut cmds)
-        let alt: str = body.veins[0].terminal.selected_text()
+        let alt: str = body.panes[0].vein.terminal.selected_text()
         assert alt.contains("alt") && !alt.contains("one")
         body.clamp_all()
     }
@@ -559,12 +554,12 @@ test "recovery opens fresh shells in tab order and keeps the selected tab and hi
         let origin: ichor.circulation.Origin = ichor.circulation.Origin { home: "/usr/share" }
         let body: Body = restore(config.marrow, ichor.serum.arterial(), saved, live.view_of(), origin)?
         assert body.marrow.save_session
-        assert body.veins.len() == 2u64 && body.active_vein == 1u64
+        assert body.panes.len() == 2u64 && body.active_vein == 1u64
         // The saved directory that still exists is used; the one that has gone
         // falls back to where a fresh shell would open, not to nowhere.
-        assert body.vein_cwds[0] == "/tmp" && body.vein_cwds[1] == "/usr/share"
-        assert body.veins[0].terminal.row_text(0u64).contains("previous output")
-        assert body.veins[1].terminal.row_text(0u64).contains("other tab")
+        assert body.panes[0].cwd == "/tmp" && body.panes[1].cwd == "/usr/share"
+        assert body.panes[0].vein.terminal.row_text(0u64).contains("previous output")
+        assert body.panes[1].vein.terminal.row_text(0u64).contains("other tab")
         let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
         on(mut body, Signal.WindowCloseRequested, mut cmds)
         let next: ichor.circulation.Snapshot = snapshot(body)
@@ -701,10 +696,10 @@ test "split panes share a tab, route input locally, drag, zoom and restore in a 
         let cmd = ui.Mods { cmd: true }
         let shift = ui.Mods { cmd: true, shift: true }
         on(mut b, .KeyDown { key: .Char { ch: 100u32 }, mods: cmd, repeat: false }, mut cmds)
-        assert b.layout.count() == 1u64 && b.veins.len() == 2u64
+        assert b.layout.count() == 1u64 && b.panes.len() == 2u64
         assert b.active_vein == 1u64
-        let half = b.veins[1].terminal.size()
-        assert half.cols == b.veins[0].terminal.size().cols
+        let half = b.panes[1].vein.terminal.size()
+        assert half.cols == b.panes[0].vein.terminal.size().cols
         let r = active_rect(b)
         assert r.x > 0.0f32
         let cell = point_to_abs_cell(b, r.x + m.window_padding, m.window_padding)
@@ -718,15 +713,15 @@ test "split panes share a tab, route input locally, drag, zoom and restore in a 
         on(mut b, .PointerMove { x: x * 1.3f32, y, mods: ui.Mods {} }, mut cmds)
         on(mut b, .PointerUp { button: .Left, x: x * 1.3f32, y, mods: ui.Mods {} }, mut cmds)
         assert b.dragging.is_none()
-        let wider = b.veins[0].terminal.size()
-        assert wider.cols > half.cols && b.veins[1].terminal.size().cols < half.cols
+        let wider = b.panes[0].vein.terminal.size()
+        assert wider.cols > half.cols && b.panes[1].vein.terminal.size().cols < half.cols
         on(mut b, .KeyDown { key: .Enter, mods: shift, repeat: false }, mut cmds)
-        assert b.veins[0].terminal.size() == b.grid_size()
+        assert b.panes[0].vein.terminal.size() == b.grid_size()
         on(mut b, .Reflex(.ZoomPane), mut cmds)
-        assert b.veins[0].terminal.size() == wider
+        assert b.panes[0].vein.terminal.size() == wider
         on(mut b, .KeyDown { key: .Char { ch: 68u32 }, mods: shift, repeat: false }, mut cmds)
-        assert b.veins.len() == 3u64 && b.veins[2].terminal.size().rows < wider.rows
-        b.veins[2].terminal.feed_str("unique-token")
+        assert b.panes.len() == 3u64 && b.panes[2].vein.terminal.size().rows < wider.rows
+        b.panes[2].vein.terminal.feed_str("unique-token")
         on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: shift, repeat: false }, mut cmds)
         on(mut b, .TextInput("unique-token"), mut cmds)
         assert b.search.count == 1u64
@@ -740,15 +735,15 @@ test "split panes share a tab, route input locally, drag, zoom and restore in a 
         let live = Vec.new<u64>()
         let fresh = restore(m, ser, snap, live.view_of(), ichor.circulation.Origin {})?
         assert fresh.layout.count() == 1u64 && fresh.active_vein == 2u64
-        assert fresh.veins[1].terminal.size().cols < half.cols
+        assert fresh.panes[1].vein.terminal.size().cols < half.cols
         on(mut fresh, .Reflex(.Clamp), mut cmds)
-        assert fresh.veins.len() == 2u64 && fresh.veins[0].terminal.size() == wider
+        assert fresh.panes.len() == 2u64 && fresh.panes[0].vein.terminal.size() == wider
         on(mut fresh, .Reflex(.Draw), mut cmds)
         assert fresh.layout.count() == 2u64
         on(mut fresh, .Reflex(.VeinAt(0u64)), mut cmds)
         let id = fresh.active_vein_id()
         on(mut fresh, .CloseTab(id), mut cmds)
-        assert fresh.veins.len() == 1u64 && !fresh.should_quit
+        assert fresh.panes.len() == 1u64 && !fresh.should_quit
         fresh.clamp_all()
     }
 }
@@ -764,15 +759,15 @@ test "Quick Terminal hides and returns with the same active shell and contents" 
         b.quick = true
         on(mut b, .ToggleQuick, mut cmds)
         assert !b.quick_visible && !b.should_quit
-        let _ = b.veins[0].write(b"while-hidden\n")
+        let _ = b.panes[0].vein.write(b"while-hidden\n")
         let tries = 0u64
-        while tries < 50u64 && !b.veins[0].terminal.row_text(0u64).contains("while-hidden") {
-            let _ = b.veins[0].pump_within(std.time.millis(20i64))
+        while tries < 50u64 && !b.panes[0].vein.terminal.row_text(0u64).contains("while-hidden") {
+            let _ = b.panes[0].vein.pump_within(std.time.millis(20i64))
             tries += 1u64
         }
         on(mut b, .ToggleQuick, mut cmds)
         assert b.quick_visible && b.active_vein_id() == id
-        assert b.veins[0].terminal.row_text(0u64).contains("while-hidden")
+        assert b.panes[0].vein.terminal.row_text(0u64).contains("while-hidden")
         b.clamp_all()
     }
 }
@@ -782,9 +777,9 @@ priv const START_DEADLINE_NS: u64 = 10u64 * 1000u64 * 1000u64 * 1000u64
 /// Run the child until it prints something, or the deadline passes.
 priv fn pump_until_output(mut b: Body, idx: u64) needs { pty.PtySys, std.os.Libc } {
     let deadline: u64 = std.perf.now_ns() + START_DEADLINE_NS
-    while b.veins[idx].terminal.row_text(0u64).trim().is_empty()
+    while b.panes[idx].vein.terminal.row_text(0u64).trim().is_empty()
         && std.perf.now_ns() < deadline {
-        let _ = b.veins[idx].pump_within(std.time.millis(20i64))
+        let _ = b.panes[idx].vein.pump_within(std.time.millis(20i64))
     }
 }
 
@@ -795,7 +790,7 @@ test "the first shell opens in $HOME when ichor was started from nowhere useful"
         let m = ichor.marrow.Marrow { shell: "/bin/pwd", motion: .Still }
         let b = Body.new(m, ichor.serum.arterial(), origin)?
         pump_until_output(mut b, 0u64)
-        assert b.veins[0].terminal.row_text(0u64).contains("/usr/share")
+        assert b.panes[0].vein.terminal.row_text(0u64).contains("/usr/share")
         b.clamp_all()
     }
 }
@@ -806,7 +801,7 @@ test "the first shell prefers the directory ichor was started in" {
         let m = ichor.marrow.Marrow { shell: "/bin/pwd", motion: .Still }
         let b = Body.new(m, ichor.serum.arterial(), origin)?
         pump_until_output(mut b, 0u64)
-        let shown: str = b.veins[0].terminal.row_text(0u64)
+        let shown: str = b.panes[0].vein.terminal.row_text(0u64)
         assert shown.contains("/usr/lib")
         assert !shown.contains("/usr/share")
         b.clamp_all()
@@ -821,17 +816,17 @@ test "a new tab opens where the pane it was drawn from is, with no workspace set
         assert b.workspace.is_empty()
 
         // The shell in the first pane has reported where it is (OSC 7).
-        b.vein_cwds[0] = "/usr/lib"
+        b.panes[0].cwd = "/usr/lib"
         let cmds = ui.Cmds.new<Signal>()
         on(mut b, Signal.Reflex(.Draw), mut cmds)
-        assert b.veins.len() == 2u64
+        assert b.panes.len() == 2u64
         // Inherited, not reset to $HOME, and without needing a named workspace.
-        assert b.vein_cwds[b.active_vein] == "/usr/lib"
+        assert b.panes[b.active_vein].cwd == "/usr/lib"
 
         // A split already did this; a tab now agrees with it.
         on(mut b, Signal.Reflex(.Split(true)), mut cmds)
-        assert b.veins.len() == 3u64
-        assert b.vein_cwds[b.active_vein] == "/usr/lib"
+        assert b.panes.len() == 3u64
+        assert b.panes[b.active_vein].cwd == "/usr/lib"
         b.clamp_all()
     }
 }
@@ -856,7 +851,7 @@ test "a background pane cannot write the clipboard, and clipboard_write decides 
         body.pending_clipboard_write = .None
 
         // A build in a tab nobody is looking at tries to replace it.
-        body.veins[1].terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
+        body.panes[1].vein.terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
         on(mut body, Signal.Pump, mut cmds)
         assert body.clipboard == "user-copied"
         assert body.pending_clipboard_write.is_none()
@@ -864,7 +859,7 @@ test "a background pane cannot write the clipboard, and clipboard_write decides 
 
         // Clearing from the background is refused too: wiping the clipboard
         // costs the user their paste just as surely as replacing it.
-        body.veins[1].terminal.feed_str("\x1b]52;c;\x07")
+        body.panes[1].vein.terminal.feed_str("\x1b]52;c;\x07")
         on(mut body, Signal.Pump, mut cmds)
         assert body.clipboard == "user-copied"
         assert body.pending_clipboard_write.is_none()
@@ -872,7 +867,7 @@ test "a background pane cannot write the clipboard, and clipboard_write decides 
 
         // The pane in front of the user is the honest case — a remote tmux
         // copying while they watch — and it goes through.
-        body.veins[0].terminal.feed_str("\x1b]52;c;b3duZWQ=\x07")
+        body.panes[0].vein.terminal.feed_str("\x1b]52;c;b3duZWQ=\x07")
         on(mut body, Signal.Pump, mut cmds)
         assert body.clipboard == "owned"
         assert body.pending_clipboard_write == .Some("owned")
@@ -881,7 +876,7 @@ test "a background pane cannot write the clipboard, and clipboard_write decides 
         // A window the user has switched away from has no focused pane at all.
         body.pending_clipboard_write = .None
         body.focused = false
-        body.veins[0].terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
+        body.panes[0].vein.terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
         on(mut body, Signal.Pump, mut cmds)
         assert body.clipboard == "owned"
         assert body.pending_clipboard_write.is_none()
@@ -890,7 +885,7 @@ test "a background pane cannot write the clipboard, and clipboard_write decides 
 
         // `deny` refuses the focused pane as well.
         body.marrow.clipboard_write = .Deny
-        body.veins[0].terminal.feed_str("\x1b]52;c;ZGVuaWVk\x07")
+        body.panes[0].vein.terminal.feed_str("\x1b]52;c;ZGVuaWVk\x07")
         on(mut body, Signal.Pump, mut cmds)
         assert body.clipboard == "owned"
         assert body.pending_clipboard_write.is_none()
@@ -899,7 +894,7 @@ test "a background pane cannot write the clipboard, and clipboard_write decides 
         // `allow` is the escape hatch, and it really does let a background pane
         // write — that is what the user asked for by setting it.
         body.marrow.clipboard_write = .Allow
-        body.veins[1].terminal.feed_str("\x1b]52;c;YmFja2dyb3VuZA==\x07")
+        body.panes[1].vein.terminal.feed_str("\x1b]52;c;YmFja2dyb3VuZA==\x07")
         on(mut body, Signal.Pump, mut cmds)
         assert body.clipboard == "background"
         assert body.pending_clipboard_write == .Some("background")
@@ -939,8 +934,8 @@ test "an OSC 52 clipboard read is refused under every policy and nothing goes ba
             body.marrow.clipboard_write = policies[i]
             // Both terminators, and the primary selection as well as the
             // clipboard: there is no spelling of the question we answer.
-            body.veins[0].terminal.feed_str("\x1b]52;c;?\x07")
-            body.veins[0].terminal.feed_str("\x1b]52;p;?\x1b\\")
+            body.panes[0].vein.terminal.feed_str("\x1b]52;c;?\x07")
+            body.panes[0].vein.terminal.feed_str("\x1b]52;p;?\x1b\\")
             on(mut body, Signal.Pump, mut cmds)
             i += 1u64
         }
@@ -956,14 +951,14 @@ test "an OSC 52 clipboard read is refused under every policy and nothing goes ba
         // Had ichor answered a query, the reply would have arrived here ahead
         // of the sentinel, and our own `vt` would have read it as the `OSC 52`
         // write that it is — landing on the counters below.
-        assert body.veins[0].write(b"ichor-no-reply-sentinel\n").is_ok()
+        assert body.panes[0].vein.write(b"ichor-no-reply-sentinel\n").is_ok()
         let seen_sentinel: bool = false
         let deadline: u64 = std.perf.now_ns() + START_DEADLINE_NS
         while !seen_sentinel && std.perf.now_ns() < deadline {
-            let _ = body.veins[0].pump_within(std.time.millis(20i64))
+            let _ = body.panes[0].vein.pump_within(std.time.millis(20i64))
             let row: u64 = 0u64
-            while row < body.veins[0].terminal.rows() {
-                if body.veins[0].terminal.row_text(row).contains("ichor-no-reply-sentinel") {
+            while row < body.panes[0].vein.terminal.rows() {
+                if body.panes[0].vein.terminal.row_text(row).contains("ichor-no-reply-sentinel") {
                     seen_sentinel = true
                 }
                 row += 1u64
@@ -983,8 +978,8 @@ test "an OSC 52 clipboard read is refused under every policy and nothing goes ba
         // echo or by the child, printable or escaped.
         let seen: str = ""
         let r: u64 = 0u64
-        while r < body.veins[0].terminal.rows() {
-            seen = seen.concat(body.veins[0].terminal.row_text(r))
+        while r < body.panes[0].vein.terminal.rows() {
+            seen = seen.concat(body.panes[0].vein.terminal.row_text(r))
             r += 1u64
         }
         // `YS1wYXNzd29yZA==` is "a-password" in base64 — the shape a reply takes.
@@ -1033,16 +1028,16 @@ test "a pane promoted by its neighbour dying does not get the write it queued wh
         let gone: bool = false
         let deadline: u64 = std.perf.now_ns() + START_DEADLINE_NS
         while !gone && std.perf.now_ns() < deadline {
-            let _ = body.veins[0].pump_within(std.time.millis(20i64))
-            if body.veins[0].write(b"probe") == .Err(.BrokenPipe) { gone = true }
+            let _ = body.panes[0].vein.pump_within(std.time.millis(20i64))
+            if body.panes[0].vein.write(b"probe") == .Err(.BrokenPipe) { gone = true }
         }
         assert gone
 
         // Queued while still hidden, drained after the promotion.
-        body.veins[1].terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
+        body.panes[1].vein.terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
         on(mut body, Signal.Pump, mut cmds)
 
-        assert body.veins.len() == 1u64
+        assert body.panes.len() == 1u64
         assert body.active_vein == 0u64
         assert body.clipboard == "user-copied"
         assert body.pending_clipboard_write.is_none()
@@ -1050,7 +1045,7 @@ test "a pane promoted by its neighbour dying does not get the write it queued wh
 
         // The promotion is not permanent punishment: the next pump judges the
         // pane by where it is now, and the user can see it now.
-        body.veins[0].terminal.feed_str("\x1b]52;c;b3duZWQ=\x07")
+        body.panes[0].vein.terminal.feed_str("\x1b]52;c;b3duZWQ=\x07")
         on(mut body, Signal.Pump, mut cmds)
         assert body.clipboard == "owned"
         assert body.clipboard_writes_denied == 1u64
@@ -1167,7 +1162,7 @@ test "a paste larger than the queue is refused whole and the user is told, while
         assert !b.has_pending_out()
 
         // Bracketed paste mode, so the paste carries its markers.
-        b.veins[0].terminal.feed_str("\x1b[?2004h")
+        b.panes[0].vein.terminal.feed_str("\x1b[?2004h")
         let chunk: str = paste_text(6291456u64)
         let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
 
@@ -1178,7 +1173,7 @@ test "a paste larger than the queue is refused whole and the user is told, while
         assert b.has_pending_out()
         // The floor comes from ichor's own cap, not from how much a PTY happens
         // to take: one write hands over at most `ichor.vein.MAX_FLUSH_BYTES`.
-        assert b.veins[0].pending_out() >= 6291456u64 - ichor.vein.MAX_FLUSH_BYTES
+        assert b.panes[0].vein.pending_out() >= 6291456u64 - ichor.vein.MAX_FLUSH_BYTES
         assert b.needs_fast_drain()
 
         // The shell reads nothing, so the queue runs out of room to move into.
@@ -1195,9 +1190,9 @@ test "a paste larger than the queue is refused whole and the user is told, while
         // The second does not fit behind it. It is refused entire — the queue is
         // exactly as it was, so no lone `ESC [ 200 ~` went to the shell — and the
         // user is told rather than left wondering.
-        let queued: u64 = b.veins[0].pending_out()
+        let queued: u64 = b.panes[0].vein.pending_out()
         on(mut b, Signal.TransfuseText(move chunk), mut cmds)
-        assert b.veins[0].pending_out() == queued
+        assert b.panes[0].vein.pending_out() == queued
         let text: str = b.notice_text() ?? ""
         assert text.contains("dropped paste")
 
@@ -1220,7 +1215,7 @@ test "a backlog that is moving keeps the fast drain cadence" {
         let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
 
         // More than the line discipline takes at once, so some of it queues.
-        b.veins[0].terminal.feed_str("\x1b[?2004h")
+        b.panes[0].vein.terminal.feed_str("\x1b[?2004h")
         on(mut b, Signal.TransfuseText(paste_text(262144u64)), mut cmds)
         assert b.has_pending_out()
 

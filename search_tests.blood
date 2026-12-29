@@ -311,7 +311,7 @@ test "search captures input, reveals history, navigates veins and toggles regex 
         on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: cmd, repeat: false }, mut cmds)
         on(mut b, .TextInput("cat"), mut cmds)
         assert b.search.count == 1u64
-        assert b.veins[0].terminal.viewport_offset() > 0u64
+        assert b.panes[0].vein.terminal.viewport_offset() > 0u64
         on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: shift, repeat: false }, mut cmds)
         assert b.search.count == 2u64
         on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
@@ -356,14 +356,14 @@ test "Find All keeps its place when an earlier pane prints another match" {
         // Step onto pane B's first match and remember exactly which one it is.
         on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
         let .Some(before) = b.search.mark() else { assert false; return }
-        assert before.id == b.vein_ids[1]
+        assert before.id == b.panes[1].id
         assert before.lifetime_row == 0u64
 
         // Pane A prints another match, inserting one ahead of ours. Keeping
         // the numeric index would now point at pane A's new match, and Enter
         // would land back on pane B's first — the same result twice, with no
         // way forward while pane A keeps printing.
-        b.veins[0].terminal.feed_str("\r\nneedle again")
+        b.panes[0].vein.terminal.feed_str("\r\nneedle again")
         on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
         assert b.search.count == 4u64
         let .Some(after) = b.search.mark() else { assert false; return }
@@ -398,11 +398,11 @@ test "a rescan leaves the panes that have not changed alone" {
         assert b.search.count == 2u64
 
         let quiet_generation = b.search.groups[0].generation
-        let quiet_offset = b.veins[0].terminal.viewport_offset()
+        let quiet_offset = b.panes[0].vein.terminal.viewport_offset()
         assert quiet_offset > 0u64
 
         // Only the second pane prints.
-        b.veins[1].terminal.feed_str("\r\nneedle three")
+        b.panes[1].vein.terminal.feed_str("\r\nneedle three")
         b.now_ns += 1_000_000_000u64
         on(mut b, .Pump, mut cmds)
         assert b.search.count == 3u64
@@ -411,8 +411,8 @@ test "a rescan leaves the panes that have not changed alone" {
         // and it is still scrolled exactly where it was. A full rescan would
         // have scrolled it to the bottom and back to walk its rows.
         assert b.search.groups[0].generation == quiet_generation
-        assert b.veins[0].terminal.generation == quiet_generation
-        assert b.veins[0].terminal.viewport_offset() == quiet_offset
+        assert b.panes[0].vein.terminal.generation == quiet_generation
+        assert b.panes[0].vein.terminal.viewport_offset() == quiet_offset
         assert b.search.groups[0].matches.len() == 1u64
         assert b.search.groups[1].matches.len() == 2u64
         Body.clamp_all(move b)
@@ -438,7 +438,7 @@ test "a selection a rescan chose is shown before it is stepped over" {
 
         // Two matches appear in the other pane, and a rescan picks one up
         // before anybody presses a key.
-        b.veins[1].terminal.feed_str("needle one\r\nneedle two")
+        b.panes[1].vein.terminal.feed_str("needle one\r\nneedle two")
         b.now_ns += 1_000_000_000u64
         on(mut b, .Pump, mut cmds)
         assert b.search.count == 2u64
