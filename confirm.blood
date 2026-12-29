@@ -39,10 +39,12 @@ pub enum Intent {
 /// emulator, so a pane on the primary screen with no shell integration is taken
 /// to be idle: it would rather close quietly than ask on every close.
 pub fn work_to_lose(t: vt.Terminal) -> bool {
+    // A pane on the alternate screen is work whatever its marks say, and the
+    // screen it is not on keeps whatever region it was left in: a `C` emitted
+    // on the alternate screen is still `.Output` there long after its `D`
+    // landed on the primary one, so only the live screen may be believed.
     if t.is_alt_screen() { return true }
-    // Either screen: a command whose `C` landed on the primary screen is still
-    // that pane's command after it has switched screens and back.
-    t.primary.semantic is .Output || t.alt.semantic is .Output
+    t.primary.semantic is .Output
 }
 
 /// A close waiting on the user's answer.
@@ -86,18 +88,38 @@ pub fn Confirm.alpha(c: Confirm, now_ns: u64, motion: ichor.marrow.Motion) -> f3
     ichor.perfuse.ease_out_cubic(elapsed.to_f32() / FADE_DURATION_NS.to_f32())
 }
 
+/// Viewport height below which the panel uses its compact layout.
+pub const COMPACT_HEIGHT: f32 = 220.0f32
+
 /// Longest tab label the headline carries, in display columns. A title is the
 /// child's to set, and an unbounded one would push the buttons off the window.
 pub const MAX_TITLE_WIDTH: u64 = 28u64
 
+/// Bytes of a title worth looking at. Twenty-eight columns never need more, and
+/// a child is free to set a megabyte of combining marks: measuring all of it on
+/// every frame would make the question slow to answer.
+priv const MAX_TITLE_BYTES: u64 = 512u64
+
 /// Shorten `label` to `MAX_TITLE_WIDTH` columns, marking what was dropped.
+///
+/// Linear in the bytes it reads, and it reads at most `MAX_TITLE_BYTES`: the
+/// width of each scalar is added as it goes rather than re-measuring the prefix.
 pub fn elide(label: str) -> str {
-    if std.text.str_width(label) <= MAX_TITLE_WIDTH { return label.clone() }
+    let cut: u64 = if label.len() <= MAX_TITLE_BYTES {
+        label.len()
+    } else {
+        label.floor_char_boundary(MAX_TITLE_BYTES)
+    }
+    if cut == label.len() && std.text.str_width(label) <= MAX_TITLE_WIDTH {
+        return label.clone()
+    }
     let end: u64 = 0u64
-    while end < label.len() {
+    let width: u64 = 0u64
+    while end < cut {
         let next: u64 = end + 1u64
-        while next < label.len() && !label.is_char_boundary(next) { next += 1u64 }
-        if std.text.str_width_range(label, 0u64, next) > MAX_TITLE_WIDTH - 1u64 { break }
+        while next < cut && !label.is_char_boundary(next) { next += 1u64 }
+        width += std.text.str_width_range(label, end, next)
+        if width > MAX_TITLE_WIDTH - 1u64 { break }
         end = next
     }
     let kept: str = label[0u64..end].clone()
@@ -468,16 +490,35 @@ priv fn confirm_key(
     true
 }
 
+/// Whether committed `text` belongs to the question rather than to the child.
+///
+/// Printable presses and their auto-repeats arrive as committed text, not as
+/// keys, so the hold has to be consulted here too: the panel ate the press, and
+/// the repeats that follow it are not the shell's either.
+priv fn confirm_text(mut b: Body, text: str) -> bool {
+    if b.confirm.open {
+        hold_text_key(mut b, text)
+        return true
+    }
+    let .Some(key) = single_key(text) else { return false }
+    held_index(b, key).is_some()
+}
+
+/// The key a committed string stands for, when it stands for exactly one.
+priv fn single_key(text: str) -> Option<ui.KeyIn> {
+    if text.is_empty() { return .None }
+    let scalar: u32 = std.text.scalar_at(text, 0u64)
+    if std.text.from_scalar(scalar) != text { return .None }
+    .Some(.Char { ch: scalar })
+}
+
 /// Hold the key that `text` stands for, when it stands for exactly one.
 ///
 /// A printable press reaches the app as committed text rather than as a key, so
 /// there is no `ui.KeyIn` to hold -- but its release comes back as `.Char`, and a
 /// release with no press is a keyboard state no child can make sense of.
 priv fn hold_text_key(mut b: Body, text: str) {
-    if text.is_empty() { return }
-    let scalar: u32 = std.text.scalar_at(text, 0u64)
-    if std.text.from_scalar(scalar) != text { return }
-    hold_key(mut b, .Char { ch: scalar })
+    if single_key(text) is .Some(key) { hold_key(mut b, key) }
 }
 
 /// Where `key` sits in the list of presses the panel swallowed, if it is there.
@@ -540,6 +581,18 @@ priv fn draw_confirm(b: Body, mut v: ui.View<Signal>) {
     let hover_ui: ui.Color = ui.Color.mix_srgb(venous_ui, fg_ui, 0.18f32)
     let alpha: f32 = b.confirm.alpha(b.now_ns, b.marrow.motion)
 
+    // The window goes down to 240x160, where the roomy panel does not fit and a
+    // question whose buttons are off the bottom is no question at all. Below
+    // that the panel tightens up and drops the hint line, since the buttons say
+    // the same thing and the keys keep working either way.
+    let room: f32 = b.window_h - b.vein_bar_height()
+    let compact: bool = room < ichor.confirm.COMPACT_HEIGHT
+    let pad_x: f32 = if compact { 10.0f32 } else { 20.0f32 }
+    let pad_y: f32 = if compact { 8.0f32 } else { 18.0f32 }
+    let gap: f32 = if compact { 4.0f32 } else { 8.0f32 }
+    let title_pt: f32 = if compact { 12.0f32 } else { 15.0f32 }
+    let body_pt: f32 = if compact { 10.0f32 } else { 12.0f32 }
+
     // One opacity over the whole subtree, composited as a single layer, so the
     // scrim and the panel fade together instead of showing through each other.
     let scrim_style: ui.StyleId = v.style(ui.Style {
@@ -553,17 +606,17 @@ priv fn draw_confirm(b: Body, mut v: ui.View<Signal>) {
         border: .Some(venous_ui),
         border_w: 1.0f32,
         radius: 8.0f32,
-        pad: ui.Insets { left: 20.0f32, top: 18.0f32, right: 20.0f32, bottom: 16.0f32, specified: true },
+        pad: ui.Insets { left: pad_x, top: pad_y, right: pad_x, bottom: pad_y, specified: true },
         shadow_blur: 24.0f32,
         shadow_dy: 6.0f32,
         shadow_alpha: 0.35f32,
         ..ui.Style.plain()
     })
     let title_style: ui.StyleId = v.style(
-        ui.Style.plain().with_color(fg_ui).with_font(ui.Font.sized(15.0f32, ui.FACE_SEMIBOLD)),
+        ui.Style.plain().with_color(fg_ui).with_font(ui.Font.sized(title_pt, ui.FACE_SEMIBOLD)),
     )
     let detail_style: ui.StyleId = v.style(
-        ui.Style.plain().with_color(buffy_ui).with_font(ui.Font.sized(12.0f32, ui.FACE_REGULAR)),
+        ui.Style.plain().with_color(buffy_ui).with_font(ui.Font.sized(body_pt, ui.FACE_REGULAR)),
     )
     let hint_style: ui.StyleId = v.style(
         ui.Style.plain().with_color(buffy_ui.with_alpha(0.75f32)).with_font(ui.Font.sized(11.0f32, ui.FACE_REGULAR)),
@@ -573,23 +626,24 @@ priv fn draw_confirm(b: Body, mut v: ui.View<Signal>) {
             .with_bg(venous_ui)
             .with_hover_bg(hover_ui)
             .with_color(fg_ui)
-            .with_font(ui.Font.sized(12.0f32, ui.FACE_SEMIBOLD))
+            .with_font(ui.Font.sized(body_pt, ui.FACE_SEMIBOLD))
             .with_radius(5.0f32)
-            .with_pad_xy(14.0f32, 5.0f32),
+            .with_pad_xy(if compact { 10.0f32 } else { 14.0f32 }, if compact { 3.0f32 } else { 5.0f32 }),
     )
     let cancel_style: ui.StyleId = v.style(
         ui.Style.plain()
             .with_hover_bg(hover_ui)
             .with_color(buffy_ui)
-            .with_font(ui.Font.sized(12.0f32, ui.FACE_REGULAR))
+            .with_font(ui.Font.sized(body_pt, ui.FACE_REGULAR))
             .with_radius(5.0f32)
-            .with_pad_xy(14.0f32, 5.0f32),
+            .with_pad_xy(if compact { 10.0f32 } else { 14.0f32 }, if compact { 3.0f32 } else { 5.0f32 }),
     )
 
     v.stack("ichor_confirm", ui.Box { style: scrim_style, w: .Fill, h: .Fill }) { mut v =>
         v.col("center", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
             v.col("panel", ui.Box {
-                style: panel_style, w: .Hug, h: .Hug, gap: 8.0f32, max_w: 420.0f32,
+                style: panel_style, w: .Hug, h: .Hug, gap,
+                max_w: std.f32.min(420.0f32, std.f32.max(120.0f32, b.window_w - 16.0f32)),
             }) { mut v =>
                 v.text("title", b.confirm.title(confirm_tab_label(b)), title_style)
                 v.text("detail", b.confirm.detail(), detail_style)
@@ -598,7 +652,7 @@ priv fn draw_confirm(b: Body, mut v: ui.View<Signal>) {
                     v.button_styled("cancel", "Cancel", cancel_style, Signal.CancelClose(seq))
                     v.button_styled("confirm", b.confirm.verb(), confirm_style, Signal.ConfirmClose(seq))
                 }
-                v.text("hint", b.confirm.hint(), hint_style)
+                if !compact { v.text("hint", b.confirm.hint(), hint_style) }
             }
         }
     }

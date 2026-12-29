@@ -40,6 +40,15 @@ test "work to lose follows the OSC 133 lifecycle, or the alternate screen" {
     assert work_to_lose(full)
     full.feed_str("\x1b[?1049l")
     assert !work_to_lose(full)
+
+    // The screen a pane is not on keeps whatever region it was left in, and
+    // later marks only reach the live one: believing both would leave a pane
+    // that ran a full-screen program busy at its prompt for ever.
+    let back: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    back.feed_str("\x1b]133;A\x07\x1b[?1049h\x1b]133;C\x07")
+    assert work_to_lose(back)
+    back.feed_str("\x1b[?1049l\x1b]133;D;0\x07\x1b]133;A\x07")
+    assert !work_to_lose(back)
 }
 
 test "the panel fades in under full motion and is simply there under calm and still" {
@@ -780,6 +789,15 @@ test "a long tab title is elided so the panel keeps its buttons on screen" {
     // A title that fits is left exactly as it is, multi-byte characters included.
     assert ichor.confirm.elide("中文 build") == "中文 build"
     assert ichor.confirm.elide("") == ""
+
+    // A title is the child's to choose, and it may be enormous and carry no
+    // width at all: the work must stay bounded rather than grow with it.
+    let combining: str = ""
+    while combining.len() < 8000u64 { combining = "${combining}\u{0301}" }
+    let hostile: str = "${combining}0123456789012345678901234567890123456789"
+    let cut: str = ichor.confirm.elide(hostile)
+    assert cut.len() <= 600u64
+    assert cut.ends_with("…")
     let c: ichor.confirm.Confirm = ichor.confirm.Confirm {
         open: true, intent: .Tab(1u64), busy: 1u64,
     }
@@ -806,12 +824,27 @@ test "the panel keeps its buttons inside the smallest supported window" {
         let scene: ui.Scene<Signal> = ui.Scene.open<Signal>(512u64, b.window_w, b.window_h)
         let fake: ui.FakeShell = ui.FakeShell {}
         let _ = scene.step_with((), mut fake, ui.OutlineText {}) { _, mut view => draw(b, mut view) }
-        let .Some(confirm_rect) = scene.rect_of(confirm_button_id(b, "confirm")) else {
-            assert false
-            return
+        let panel: ui.Id = terminal_view_id().child("ichor_confirm").child("center").child("panel")
+        // Every part of it: a headline that spills over the bar, or a hint below
+        // the window, is as much a broken question as a button nobody can reach.
+        let parts: [ui.Id; 4] = [
+            panel.child("title"),
+            panel.child("detail"),
+            confirm_button_id(b, "confirm"),
+            confirm_button_id(b, "cancel"),
+        ]
+        for part in parts {
+            let .Some(r) = scene.rect_of(part) else {
+                assert false
+                return
+            }
+            assert r.w > 0.0f32 && r.h > 0.0f32
+            assert r.x >= 0.0f32 && r.x + r.w <= b.window_w
+            assert r.y >= b.vein_bar_height() && r.y + r.h <= b.window_h
         }
-        assert confirm_rect.y + confirm_rect.h <= b.window_h
-        assert confirm_rect.x + confirm_rect.w <= b.window_w
+        // Compact layout drops the hint line rather than push the rest off.
+        assert b.window_h - b.vein_bar_height() < ichor.confirm.COMPACT_HEIGHT
+        assert scene.rect_of(panel.child("hint")).is_none()
         b.clamp_all()
     }
 }
@@ -832,6 +865,19 @@ test "a printable key held under the question is held through its release" {
         assert !b.confirm.open
         assert confirm_key_up(mut b, .Char { ch: 97u32 })
         assert held_index(b, .Char { ch: 97u32 }).is_none()
+
+        // Its repeats arrive as text too, and belong to the question that ate
+        // the press, not to the shell that is live again.
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.confirm.open
+        on(mut b, Signal.TextInput("z"), mut cmds)
+        on(mut b, Signal.KeyDown { key: .Escape, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert !b.confirm.open
+        assert held_index(b, .Char { ch: 122u32 }).is_some()
+        assert confirm_text(mut b, "z")
+        assert !confirm_text(mut b, "q")
+        assert confirm_key_up(mut b, .Char { ch: 122u32 })
+        assert !confirm_text(mut b, "z")
 
         // Text that is not one scalar (an IME commit) has no release to match.
         on(mut b, Signal.Reflex(.Clamp), mut cmds)

@@ -174,3 +174,24 @@ them, but nobody has confirmed what reaches the glass:
 
 Settling either means looking at a window, so neither can be closed from a
 test suite.
+
+## 6. A soft reset hides a running command from the close question
+
+[Closing something that is busy](README.md#closing-something-that-is-busy) reads
+`vt`'s retained OSC 133 semantic region to know whether a command is running. A
+soft reset (`CSI ! p` / `DECSTR`) clears that region along with the rest of the
+pen state, so a command that resets the terminal and then keeps working looks
+idle, and closing its pane asks nothing.
+
+The obvious backstop — reading the prompt marks instead, which outlive the pen —
+does not work. `PromptMarks` records `A`, `B` and `C` as marks but keeps a `D`
+only as the exit code on the preceding `.Prompt` mark, and a bare `OSC 133;D`
+with no code is indistinguishable from no `D` at all. Shell integrations that
+emit a bare `D` are common, so a marks-based rule would report those panes as
+busy for ever: a question on every single close, which is the one failure mode
+the whole design is built to avoid.
+
+Missing a command that soft-resets mid-flight is the rarer and smaller harm, so
+that is the trade this takes. Closing the window or a tab still asks whenever
+any *other* pane in it has evidence, and a full-screen program is still caught by
+the alternate screen regardless of its marks.

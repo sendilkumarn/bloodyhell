@@ -1191,10 +1191,7 @@ pub fn on(
             )
         },
         .TextInput(text) => {
-            if b.confirm.open {
-                hold_text_key(mut b, text)
-                return
-            }
+            if confirm_text(mut b, text) { return }
             if b.search.open {
                 b.search.insert(text)
                 refresh_search(mut b, mut cmds)

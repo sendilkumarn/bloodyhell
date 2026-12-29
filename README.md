@@ -493,7 +493,8 @@ it — not even the release of the key that answered it, and a click on the vein
 bar hands the keyboard straight back to the question; output keeps arriving and
 keeps scrolling behind the panel. The panel is drawn in the active serum's
 colours, and under `motion = full` it fades in over `140 ms`; under `calm` and
-`still` it is simply there.
+`still` it is simply there. In a window too short for the roomy layout it
+tightens up and drops the key hint, so the buttons are always reachable.
 
 Answering `Enter` on the window's question quits exactly as closing the window
 always did, session snapshot included. Cancelling writes nothing at all.
