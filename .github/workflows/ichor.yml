@@ -53,17 +53,9 @@ jobs:
           ./ichor --version
 
   package:
-    name: Package (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
+    name: Package (Linux x86_64)
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            platform: macos-arm64
-          - runner: ubuntu-24.04
-            platform: linux-x86_64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,13 +68,15 @@ jobs:
           blood pkg fetch
           blood load . --frozen
 
-      # The release pipeline is only as good as the last time it ran. Building
-      # the real artifacts on every change is what keeps a tag from being the
-      # first time anyone finds out that packaging broke.
+      # The release pipeline is only as good as the last time it ran, so the
+      # real artifacts get built on every change rather than first at a tag.
+      # Linux only: this workflow runs exclusively on Ubuntu, so the macOS
+      # bundle, signature and disk image are not covered here. Rehearse those
+      # with a workflow_dispatch of "Release Ichor" with publish left off.
       - name: Build the release artifacts
         env:
           ICHOR_BUILD_FLAGS: --frozen
         run: ./scripts/dist.sh
 
       - name: Show what was built
-        run: cat dist/SHA256SUMS-${{ matrix.platform }}.txt
+        run: cat dist/SHA256SUMS-linux-x86_64.txt

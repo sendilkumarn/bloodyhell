@@ -32,6 +32,12 @@ To rehearse the whole build without releasing anything, run `Release Ichor`
 from the Actions tab with `publish` left off. It builds every artifact and
 publishes none of them. Do that before the first real tag.
 
+That rehearsal is the only pre-tag cover for macOS. `Test Ichor` runs
+exclusively on Ubuntu, so it packages the Linux tarball and AppImage on every
+change but never exercises `bundle.sh`, `codesign` or `hdiutil` — the macOS
+bundle, its signature and the disk image are first built at release time
+unless the rehearsal is run.
+
 ## What gets built
 
 | Runner | Platform | Artifacts |
