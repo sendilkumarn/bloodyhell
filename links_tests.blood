@@ -1,0 +1,160 @@
+namespace ichor.links
+
+priv fn urls(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for span in find_urls(line) {
+        out.push(line[span.start..span.end].clone())
+    }
+    out
+}
+
+test "a link is found where a scheme starts, and nowhere else" {
+    let found = urls("see https://example.com/a_b-c?q=1&x=2#frag for details")
+    assert found.len() == 1u64
+    assert found[0] == "https://example.com/a_b-c?q=1&x=2#frag"
+
+    // Several on one row, in order.
+    let two = urls("http://a.test/one and https://b.test/two")
+    assert two.len() == 2u64
+    assert two[0] == "http://a.test/one"
+    assert two[1] == "https://b.test/two"
+
+    // A scheme in the middle of a word is not a link.
+    assert urls("xhttps://a.test/b").len() == 0u64
+    assert urls("path=https://a.test/b").len() == 1u64
+
+    // A bare host is text. Guessing is how a terminal opens a browser at
+    // something the reader only meant to read.
+    assert urls("example.com and www.example.com").len() == 0u64
+
+    // A scheme with nothing after it is not a link either.
+    assert urls("https://").len() == 0u64
+}
+
+test "a link ends where the sentence does, not where the row does" {
+    assert urls("Read https://a.test/page.")[0] == "https://a.test/page"
+    assert urls("Read https://a.test/page, then")[0] == "https://a.test/page"
+    assert urls("Try (https://a.test/page) now")[0] == "https://a.test/page"
+    assert urls("See [https://a.test/page]")[0] == "https://a.test/page"
+    assert urls("why https://a.test/page?")[0] == "https://a.test/page"
+
+    // Brackets the URL opens itself are its own.
+    assert urls("https://a.test/Foo_(bar)")[0] == "https://a.test/Foo_(bar)"
+    assert urls("(https://a.test/Foo_(bar))")[0] == "https://a.test/Foo_(bar)"
+
+    // Quotes and angle brackets surround links, never belong to them.
+    assert urls("\"https://a.test/x\"")[0] == "https://a.test/x"
+    assert urls("<https://a.test/x>")[0] == "https://a.test/x"
+}
+
+test "only schemes we are willing to open count as links" {
+    assert is_openable("https://a.test")
+    assert is_openable("HTTP://A.TEST")
+    assert is_openable("mailto:someone@a.test")
+    assert is_openable("ftp://a.test/pub")
+
+    // A file URL opens anything on disk; data and javascript execute; an
+    // unknown scheme is whatever is registered for it on this machine.
+    assert !is_openable("file:///etc/passwd")
+    assert !is_openable("javascript:alert(1)")
+    assert !is_openable("data:text/html,<script>")
+    assert !is_openable("ssh://host")
+    assert !is_openable("https:")
+
+    assert urls("file:///etc/passwd").len() == 0u64
+    assert urls("javascript:alert(1)").len() == 0u64
+}
+
+test "url_at answers for the cells the link covers and no others" {
+    let line: str = "go https://a.test/x now"
+    assert url_at(line, 0u64).is_none()
+    assert url_at(line, 2u64).is_none()
+    assert url_at(line, 3u64) == .Some("https://a.test/x")
+    assert url_at(line, 18u64) == .Some("https://a.test/x")
+    assert url_at(line, 19u64).is_none()
+}
+
+test "a URL is handed over as an argument, never as a command line" {
+    // Nothing a program prints can become part of a command: there is no
+    // shell in this path, and the URL is one argument.
+    let hostile: str = "https://a.test/x;$(touch /tmp/ichor-pwned)`id`"
+    let .Some((program, arg)) = open_command(hostile) else { assert false; return }
+    assert !program.is_empty()
+    assert arg == hostile
+
+    assert open_command("file:///etc/passwd").is_none()
+    assert open_command("javascript:alert(1)").is_none()
+    assert open_command("not a url").is_none()
+}
+
+test "a column maps to the byte the glyph starts at, wide ones included" {
+    let line: str = "ab中de"
+    assert byte_at_col(line, 0u64) == 0u64
+    assert byte_at_col(line, 1u64) == 1u64
+    // The wide glyph covers columns 2 and 3; either lands on it.
+    assert byte_at_col(line, 2u64) == 2u64
+    assert byte_at_col(line, 3u64) == 2u64
+    assert byte_at_col(line, 4u64) == 5u64
+    assert byte_at_col(line, 5u64) == 6u64
+    // Past the end is the end.
+    assert byte_at_col(line, 99u64) == line.len()
+}
+
+namespace ichor.heart
+
+test "Cmd+click opens the link under the pointer and nothing else" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds = ui.Cmds.new<Signal>()
+        b.veins[0].terminal.feed_str("see https://example.test/page now")
+
+        let pad = m.window_padding
+        let r = active_rect(b)
+        let cmd = ui.Mods { cmd: true }
+        // Column 8 is inside the URL; column 1 is in the word before it.
+        let on_link_x = r.x + pad + b.metrics.cell_width * 8.5f32
+        let off_link_x = r.x + pad + b.metrics.cell_width * 1.5f32
+        let y = r.y + pad + b.metrics.cell_height * 0.5f32
+
+        on(mut b, .PointerDown { button: .Left, clicks: 1u32, x: off_link_x, y, mods: cmd }, mut cmds)
+        assert b.pending_open.is_none()
+
+        on(mut b, .PointerDown { button: .Left, clicks: 1u32, x: on_link_x, y, mods: cmd }, mut cmds)
+        assert b.pending_open == .Some("https://example.test/page")
+
+        // Without Cmd it is an ordinary click, which starts a selection.
+        b.pending_open = .None
+        on(mut b, .PointerDown { button: .Left, clicks: 1u32, x: on_link_x, y, mods: ui.Mods {} }, mut cmds)
+        assert b.pending_open.is_none()
+        b.clamp_all()
+    }
+}
+
+test "a declared OSC 8 link is preferred, and a refused scheme opens nothing" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds = ui.Cmds.new<Signal>()
+        // The text says one address; the program declared another. The
+        // declaration is what the program meant.
+        b.veins[0].terminal.feed_str("\x1b]8;;https://declared.test/x\x1b\\https://shown.test/y\x1b]8;;\x1b\\")
+
+        let pad = m.window_padding
+        let r = active_rect(b)
+        let cmd = ui.Mods { cmd: true }
+        let x = r.x + pad + b.metrics.cell_width * 3.5f32
+        let y = r.y + pad + b.metrics.cell_height * 0.5f32
+        on(mut b, .PointerDown { button: .Left, clicks: 1u32, x, y, mods: cmd }, mut cmds)
+        assert b.pending_open == .Some("https://declared.test/x")
+
+        // A declared link we will not open opens nothing at all: reading the
+        // row underneath it would open something the program did not mean.
+        b.pending_open = .None
+        b.veins[0].terminal.feed_str("\r\n\x1b]8;;file:///etc/passwd\x1b\\https://shown.test/y\x1b]8;;\x1b\\")
+        let y2 = r.y + pad + b.metrics.cell_height * 1.5f32
+        on(mut b, .PointerDown { button: .Left, clicks: 1u32, x, y: y2, mods: cmd }, mut cmds)
+        assert b.pending_open.is_none()
+        b.clamp_all()
+    }
+}

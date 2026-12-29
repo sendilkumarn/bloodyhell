@@ -177,6 +177,10 @@ pub struct Body {
     priv needs_focus: bool,
     priv metrics_dirty: bool,
     priv pending_clipboard_write: Option<str>,
+    /// A link the user clicked, waiting for the loop to hand it to the
+    /// desktop. Opening it means running a program, which the input path
+    /// does not do.
+    priv pending_open: Option<str> = .None,
     priv pending_transfuse_request: bool,
     priv notice: Option<Notice> = .None,
     priv drain_moving: bool = true,
@@ -1336,6 +1340,9 @@ pub fn run(
         // Sync inline image uploads/evictions and flush any closed-vein texture releases.
         sync_host_images(mut r, mut b)
 
+        // Hand any link the user clicked to the desktop.
+        flush_pending_open(mut b)
+
         if b.needs_redraw {
             b.needs_redraw = false
             r.invalidate(ui.app.MAIN)
@@ -1740,6 +1747,12 @@ priv fn dispatch_pointer_down(
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if b.active_vein >= b.veins.len() {
+        return
+    }
+    // Cmd+click opens a link whatever else is going on, including while a
+    // program is tracking the mouse: it is the user talking to ichor, not to
+    // the child, and there is no other way to say it.
+    if button is .Left && mods.cmd && open_link_at(mut b, x, y) {
         return
     }
     let tracking_active: bool = !(b.veins[b.active_vein].terminal.modes().mouse_tracking is .None)
