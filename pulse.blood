@@ -729,7 +729,7 @@ test "alt and macOS option_as_alt modes honour marrow.option_as_alt and key side
         == .Bytes([127u8])
 
     // OptionAsAlt.Both: Option sends ESC prefix for letters, special keys, and Ctrl+Alt.
-    let parsed_both: ichor.marrow.ParseResult = ichor.marrow.parse("option_as_alt = both")?
+    let parsed_both: ichor.marrow.ParseResult = ichor.marrow.parse("option_as_alt = both")
     assert handle_key(term, .Char { ch: 98u32 }, opt, .Press, parsed_both.marrow.option_as_alt, bv)
         == .Bytes(std.bytes.of_str("\x1bb"))
     assert handle_key(term, .Char { ch: 102u32 }, opt, .Press, parsed_both.marrow.option_as_alt, bv)

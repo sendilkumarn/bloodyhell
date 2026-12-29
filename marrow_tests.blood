@@ -13,21 +13,20 @@ priv fn assert_valid_marrow(m: Marrow) {
 
 priv fn assert_parse_invariants(input: str, move base: Marrow) {
     let line_count: u64 = std.text.lines(input).len()
-    match try parse_over(move base, input) {
-        .Ok(res) => {
-            assert_valid_marrow(res.marrow)
-            for w in res.warnings {
-                assert w.line >= 1u64
-                assert w.line <= line_count
-                assert !w.key.is_empty()
-                assert !w.message.is_empty()
-            }
-        },
-        .Err(err) => {
-            assert err.line >= 1u64
-            assert err.line <= line_count
-            assert !err.detail.is_empty()
-        },
+    let res: ParseResult = parse_over(move base, input)
+    // Whatever the input, the marrow that comes back is usable: a rejected line
+    // is skipped, never half-applied.
+    assert_valid_marrow(res.marrow)
+    for w in res.warnings {
+        assert w.line >= 1u64
+        assert w.line <= line_count
+        assert !w.key.is_empty()
+        assert !w.message.is_empty()
+    }
+    for e in res.errors {
+        assert e.line >= 1u64
+        assert e.line <= line_count
+        assert !e.detail.is_empty()
     }
 }
 
@@ -145,40 +144,38 @@ test "fuzz: marrow parse survives arbitrary bytes and hostile configs without tr
     assert_parse_invariants(text, move Marrow.default())
 }
 
-test "property: marrow parser invariants and atomic rejection on mid-file error" {
+test "property: marrow parser invariants and per-line recovery on a mid-file error" {
     verify.property(verify.TrialOptions { seed: 0x4D415252u64, trials: 200u64, name: "marrow_parse" }) { mut t =>
         let text: str = build_hostile_config(mut t)
         let lines: Vec<str> = std.text.lines(text)
-        let ok: bool = match try parse(text) {
-            .Ok(res) => {
-                let m: Marrow = res.marrow
-                let valid_m: bool = !m.font_family.is_empty()
-                    && std.f32.is_finite(m.font_size)
-                    && m.font_size >= MIN_FONT_SIZE
-                    && m.font_size <= MAX_FONT_SIZE
-                    && !m.serum.is_empty()
-                    && m.clot_lines <= vt.MAX_SCROLLBACK_LINES
-                    && std.f32.is_finite(m.window_padding)
-                    && m.window_padding >= 0.0f32
-                    && m.window_padding <= MAX_WINDOW_PADDING
-                    && !m.shell.is_empty()
-                let valid_w: bool = true
-                for w in res.warnings {
-                    if w.line < 1u64 || w.line > lines.len() || w.key.is_empty() {
-                        valid_w = false
-                    }
-                }
-                valid_m && valid_w
-            },
-            .Err(err) => {
-                err.line >= 1u64 && err.line <= lines.len() && !err.detail.is_empty()
-            },
+        let res: ParseResult = parse(text)
+        let m: Marrow = res.marrow
+        let valid_m: bool = !m.font_family.is_empty()
+            && std.f32.is_finite(m.font_size)
+            && m.font_size >= MIN_FONT_SIZE
+            && m.font_size <= MAX_FONT_SIZE
+            && !m.serum.is_empty()
+            && m.clot_lines <= vt.MAX_SCROLLBACK_LINES
+            && std.f32.is_finite(m.window_padding)
+            && m.window_padding >= 0.0f32
+            && m.window_padding <= MAX_WINDOW_PADDING
+            && !m.shell.is_empty()
+        let valid_w: bool = true
+        for w in res.warnings {
+            if w.line < 1u64 || w.line > lines.len() || w.key.is_empty() {
+                valid_w = false
+            }
         }
-        ok
+        for e in res.errors {
+            if e.line < 1u64 || e.line > lines.len() || e.detail.is_empty() {
+                valid_w = false
+            }
+        }
+        valid_m && valid_w
     }
 
-    // Atomic rejection: valid lines before a failing line must NOT leak partial mutations
-    // through load_marrow(); it must return clean Marrow.default().
+    // Per-line recovery through load_marrow(): the five good lines apply, the
+    // sixth is reported on stderr, and only that one setting keeps its default.
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
         let partial_bad: str = "font_family = CustomMono\n"
             .concat("font_size = 24\n")
@@ -189,7 +186,13 @@ test "property: marrow parser invariants and atomic rejection on mid-file error"
         std.sys.write_text("/partial.marrow", partial_bad)?
         std.sys.Env.Test.set("ICHOR_MARROW", "/partial.marrow")
         let loaded: Marrow = ichor.load_marrow()
-        assert loaded == Marrow.default()
+        assert loaded != Marrow.default()
+        assert loaded.font_family == "CustomMono"
+        assert loaded.font_size == 24.0f32
+        assert loaded.serum == "plasma"
+        assert loaded.clot_lines == 42u64
+        assert loaded.motion == .Still
+        assert loaded.window_padding == DEFAULT_WINDOW_PADDING
         assert std.sys.Stdio.Capture.stderr_text()?.contains("line 6")
     }
 }
@@ -197,15 +200,249 @@ test "property: marrow parser invariants and atomic rejection on mid-file error"
 test "Circulation defaults off and accepts independent disk and live settings" {
     let defaults: Marrow = Marrow.default()
     assert !defaults.save_session && defaults.tmux_path.is_empty()
-    let disk: ParseResult = parse("save-session = yes\n")?
+    let disk: ParseResult = parse("save-session = yes\n")
     assert disk.marrow.save_session && disk.marrow.tmux_path.is_empty()
-    let live: ParseResult = parse("tmux_path = '/opt/my tools/tmux'\n")?
+    let live: ParseResult = parse("tmux_path = '/opt/my tools/tmux'\n")
     assert !live.marrow.save_session && live.marrow.tmux_path == "/opt/my tools/tmux"
     let invalid: [str; 2] = ["tmux_path = bin/tmux", "save_session = maybe"]
     for input in invalid {
-        match try parse(input) {
-            .Ok(_) => { assert false },
-            .Err(e) => { assert e.line == 1u64 },
-        }
+        let r: ParseResult = parse(input)
+        assert r.errors.len() == 1u64
+        assert r.errors[0].line == 1u64
+        assert r.marrow == Marrow.default()
     }
+}
+
+/// The example marrow file in README.md, verbatim, plus one line per key the
+/// README's "Supported Keys" table documents but the example leaves out.
+/// Change one and change the other: a reader who copies what we publish must
+/// get no warnings, no errors, and a serum that exists.
+priv const README_EXAMPLE: str = "# ~/.config/ichor/marrow\n"
+    .concat("font_family = \"JetBrains Mono\"\n")
+    .concat("font_size = 15\n")
+    .concat("serum = arterial\n")
+    .concat("clot_lines = 25000\n")
+    .concat("cursor_shape = bar\n")
+    .concat("cursor_blink = true\n")
+    .concat("window_padding = 12\n")
+    .concat("shell = /bin/zsh\n")
+    .concat("shell_args = -l\n")
+    .concat("option_as_alt = left\n")
+    .concat("motion = full\n")
+
+priv const README_REMAINING_KEYS: str = "tmux_path = /opt/homebrew/bin/tmux\n"
+    .concat("save_session = true\n")
+    .concat("confirm_on_close = true\n")
+    .concat("theme = plasma\n")
+    .concat("clot = 500\n")
+    .concat("scrollback_lines = 500\n")
+    .concat("confirm_on_clamp = false\n")
+
+test "the marrow example we publish parses clean and names a serum that exists" {
+    let res: ParseResult = parse(README_EXAMPLE)
+    assert res.is_clean()
+    assert res.warnings.len() == 0u64
+    assert ichor.serum.lookup(res.marrow.serum).is_some()
+
+    // The values the README promises each key will take.
+    assert res.marrow.font_family == "JetBrains Mono"
+    assert res.marrow.font_size == 15.0f32
+    assert res.marrow.serum == "arterial"
+    assert res.marrow.clot_lines == 25000u64
+    assert res.marrow.cursor_shape == .Bar
+    assert res.marrow.cursor_blink
+    assert res.marrow.window_padding == 12.0f32
+    assert res.marrow.shell == "/bin/zsh"
+    assert res.marrow.shell_args.len() == 1u64
+    assert res.marrow.shell_args[0] == "-l"
+    assert res.marrow.option_as_alt == .Left
+    assert res.marrow.motion == .Full
+}
+
+test "every key and alias the README documents is a key the parser knows" {
+    let res: ParseResult = parse(README_REMAINING_KEYS)
+    assert res.is_clean()
+    // No "unknown marrow key" warning: a documented key the parser dropped
+    // would show up here rather than in a bug report.
+    assert res.warnings.len() == 0u64
+    assert res.marrow.tmux_path == "/opt/homebrew/bin/tmux"
+    assert res.marrow.save_session
+    assert res.marrow.serum == "plasma"
+    assert res.marrow.clot_lines == 500u64
+    assert !res.marrow.confirm_on_close
+}
+
+test "the serums the README tabulates are exactly the serums the code ships" {
+    let shipped: Vec<str> = ichor.serum.names()
+    assert shipped.len() == 4u64
+    assert shipped[0] == "arterial"
+    assert shipped[1] == "venous"
+    assert shipped[2] == "plasma"
+    assert shipped[3] == "oxide"
+    assert ichor.serum.DEFAULT_SERUM_NAME == "arterial"
+    assert Marrow.default().serum == ichor.serum.DEFAULT_SERUM_NAME
+    // Every default the marrow table prints.
+    assert Marrow.default().font_family == "Menlo"
+    assert Marrow.default().window_padding == 12.0f32
+}
+
+test "a rejected shell takes its arguments down with it" {
+    // Arguments written for one program must never reach another. `/bin/sh prod`
+    // would treat `prod` as a script path and run whatever file that names.
+    let r: ParseResult = parse("shell = \"/usr/bin/ssh\nshell_args = prod\nserum = oxide\n")
+    assert r.errors.len() == 1u64
+    assert r.errors[0].key == "shell"
+    assert r.marrow.shell == DEFAULT_SHELL
+    assert r.marrow.shell_args.is_empty()
+    // An unrelated setting on another line is still applied.
+    assert r.marrow.serum == "oxide"
+}
+
+test "rejected arguments leave the shell they were written for alone" {
+    let base: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\n")
+    assert base.is_clean()
+    assert base.marrow.shell == "/bin/zsh" && base.marrow.shell_args.len() == 1u64
+
+    // The pair reverts together, to the layer underneath rather than to the
+    // default: a half-applied pair is the thing we are avoiding.
+    let over: ParseResult = parse_over(move base.marrow, "shell = /bin/bash\nshell_args = -c \"unterminated\n")
+    assert over.errors.len() == 1u64
+    assert over.errors[0].key == "shell_args"
+    assert over.marrow.shell == "/bin/zsh"
+    assert over.marrow.shell_args.len() == 1u64
+    assert over.marrow.shell_args[0] == "-l"
+}
+
+test "discarding the shell pair says so, naming the shell that will run" {
+    let r: ParseResult = parse("shell = /bin/zsh\nshell_args = -c \"unterminated\n")
+    assert r.errors.len() == 1u64
+    assert r.warnings.len() == 1u64
+    assert r.warnings[0].key == "shell"
+    assert r.warnings[0].line == 2u64
+    assert r.warnings[0].message.contains("both were discarded")
+    assert r.warnings[0].message.contains(DEFAULT_SHELL)
+    assert r.marrow.shell == DEFAULT_SHELL
+
+    // Layered, the warning names the shell that survives, not the default.
+    let base: ParseResult = parse("shell = /bin/dash\n")
+    let over: ParseResult = parse_over(move base.marrow, "shell = \"/bin/zsh\n")
+    assert over.warnings.len() == 1u64
+    assert over.warnings[0].message.contains("/bin/dash")
+    assert over.marrow.shell == "/bin/dash"
+}
+
+test "arguments never outlive a line the parser could not read as a shell" {
+    // However the shell line is misspelled — separator, quoting, a comment's
+    // own `=`, a byte order mark, or a key the parser has never heard of —
+    // the arguments written for it go with it.
+    let misspelled: [str; 8] = [
+        "shell: /usr/bin/ssh",
+        "shell /usr/bin/ssh",
+        "\"shell\": \"/usr/bin/ssh\"",
+        "shell: /usr/bin/ssh # host=prod",
+        "\u{FEFF}shell: /usr/bin/ssh",
+        "shel = /usr/bin/ssh",
+        "shell\t/usr/bin/ssh",
+        "[shell]",
+    ]
+    for line in misspelled {
+        let text: str = line.concat("\nshell_args = prod\n")
+        let r: ParseResult = parse(text)
+        assert !r.is_clean() || r.warnings.len() > 0u64
+        assert r.marrow.shell == DEFAULT_SHELL
+        // The whole point: `/bin/sh prod` would run a local file named prod.
+        assert r.marrow.shell_args.is_empty()
+    }
+}
+
+test "arguments travel with the shell they were written for" {
+    // Arguments alone, in a document we understood whole, apply to the shell
+    // underneath them.
+    let alone: ParseResult = parse("shell_args = -l\nserum = oxide\n")
+    assert alone.is_clean()
+    assert alone.marrow.shell == DEFAULT_SHELL
+    assert alone.marrow.shell_args.len() == 1u64
+
+    // A new shell does not inherit the arguments of the one it replaces.
+    let base: ParseResult = parse("shell = /usr/bin/ssh\nshell_args = prod\n")
+    assert base.marrow.shell_args.len() == 1u64
+    let replaced: ParseResult = parse_over(move base.marrow, "shell = /bin/sh\n")
+    assert replaced.marrow.shell == "/bin/sh"
+    assert replaced.marrow.shell_args.is_empty()
+
+    // Replacing both together is the ordinary case and keeps both.
+    let both: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\n")
+    assert both.marrow.shell == "/bin/zsh"
+    assert both.marrow.shell_args.len() == 1u64
+
+    // A key we do not recognise does not cost anyone their shell.
+    let future: ParseResult = parse("shell = /bin/zsh\nnot_a_key = 1\n")
+    assert future.warnings.len() == 1u64
+    assert future.marrow.shell == "/bin/zsh"
+}
+
+test "a rejected line anywhere sends the shell pair back where it came from" {
+    // We cannot tell a misspelled shell line from any other rejected line, so
+    // a document that touched the pair and was not understood whole keeps
+    // neither half. The stderr warning says which shell will run.
+    let unrelated: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\nfont_size = 999\n")
+    assert unrelated.errors.len() == 1u64
+    assert unrelated.marrow.shell == DEFAULT_SHELL
+    assert unrelated.marrow.shell_args.is_empty()
+
+    // Including when a second, malformed shell line follows a good one.
+    let shadowed: ParseResult = parse("shell = /bin/sh\nshell: /usr/bin/ssh\nshell_args = prod\n")
+    assert shadowed.errors.len() == 1u64
+    assert shadowed.marrow.shell == DEFAULT_SHELL
+    assert shadowed.marrow.shell_args.is_empty()
+
+    // Layered, "back where it came from" means the layer underneath.
+    let base: ParseResult = parse("shell = /usr/bin/ssh\nshell_args = prod\n")
+    let over: ParseResult = parse_over(move base.marrow, "shell = /bin/sh\nfont_size = invalid\n")
+    assert over.marrow.shell == "/usr/bin/ssh"
+    assert over.marrow.shell_args.len() == 1u64
+    assert over.marrow.shell_args[0] == "prod"
+
+    // A document that never touched the pair is left alone by all of this.
+    let untouched: ParseResult = parse_over(move over.marrow, "font_size = 999\nserum = oxide\n")
+    assert untouched.marrow.shell == "/usr/bin/ssh"
+    assert untouched.marrow.shell_args.len() == 1u64
+    assert untouched.marrow.serum == "oxide"
+}
+
+test "a byte order mark does not swallow the first line" {
+    // An editor that writes a BOM must not cost the reader their first key.
+    let clean: ParseResult = parse("\u{FEFF}serum = oxide\nfont_size = 15\n")
+    assert clean.is_clean()
+    assert clean.warnings.len() == 0u64
+    assert clean.marrow.serum == "oxide"
+    assert clean.marrow.font_size == 15.0f32
+}
+
+test "a comment cannot decide where a line splits" {
+    // The `=` inside the comment is not the assignment: the line has none,
+    // and saying so is better than inventing the key `shell: sh # host`.
+    let r: ParseResult = parse("shell: /usr/bin/ssh # host=prod\n")
+    assert r.errors.len() == 1u64
+    assert r.errors[0].kind == .MissingEquals
+    assert r.warnings.len() == 0u64
+
+    // The same for any key, which is the point: this is not a shell rule.
+    let any: ParseResult = parse("font_size 15 # was = 14\n")
+    assert any.errors.len() == 1u64
+    assert any.errors[0].kind == .MissingEquals
+
+    // A valid shell followed by that malformed override keeps neither half.
+    let shadowed: ParseResult = parse(
+        "shell = /bin/sh\nshell: /usr/bin/ssh # host=prod\nshell_args = prod\n"
+    )
+    assert shadowed.errors.len() == 1u64
+    assert shadowed.marrow.shell == DEFAULT_SHELL
+    assert shadowed.marrow.shell_args.is_empty()
+
+    // A `#` inside quotes is part of the value, not a comment.
+    let quoted: ParseResult = parse("font_family = \"Me # nlo\"\nshell = /bin/zsh # login\n")
+    assert quoted.is_clean()
+    assert quoted.marrow.font_family == "Me # nlo"
+    assert quoted.marrow.shell == "/bin/zsh"
 }

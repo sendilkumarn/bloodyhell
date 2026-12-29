@@ -76,8 +76,10 @@ priv fn marrow_candidate_paths() -> Vec<str> needs { std.sys.Env } {
 }
 
 /// Load marrow from the resolved path (checking legacy fallback locations when no
-/// explicit env var is set), falling back to defaults when no file exists or
-/// reporting a diagnostic to stderr on parse/I/O errors.
+/// explicit env var is set), falling back to defaults when no file exists.
+///
+/// A line the parser rejects is reported to stderr and skipped; every other line
+/// in the file still applies. Only an unreadable or non-UTF-8 file gives defaults.
 pub fn load_marrow() -> ichor.marrow.Marrow needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let candidates: Vec<str> = marrow_candidate_paths()
     for path in candidates {
@@ -87,6 +89,11 @@ pub fn load_marrow() -> ichor.marrow.Marrow needs { std.sys.Fs, std.sys.Env, std
                 let line: u64 = w.line
                 let msg: str = w.message
                 std.sys.Stdio.eprintln("ichor: marrow warning (line $line): $msg")
+            }
+            for e in res.errors {
+                let line: u64 = e.line
+                let detail: str = e.detail
+                std.sys.Stdio.eprintln("ichor: marrow '$path' line $line: $detail; ignoring that line")
             }
             .Some(move res.marrow)
         } catch {
@@ -100,10 +107,6 @@ pub fn load_marrow() -> ichor.marrow.Marrow needs { std.sys.Fs, std.sys.Env, std
             },
             std.Malformed { .. } => {
                 std.sys.Stdio.eprintln("ichor: marrow '$path' is not valid UTF-8; using defaults")
-                .Some(ichor.marrow.Marrow.default())
-            },
-            ichor.marrow.ParseError { line, detail, .. } => {
-                std.sys.Stdio.eprintln("ichor: marrow error in '$path' line $line: $detail; using defaults")
                 .Some(ichor.marrow.Marrow.default())
             },
         }
@@ -318,11 +321,20 @@ test "load_marrow and resolve_serum handle present, missing, and invalid marrow 
         assert serum_err.contains("plasma")
         assert serum_err.contains("oxide")
 
-        // Broken marrow file logs diagnostic to stderr and falls back safely to defaults.
-        std.sys.write_text("/broken.marrow", "font_size = not_a_number\n")?
+        // A line the parser refuses is reported and skipped; the file's other
+        // lines still apply, so one typo no longer costs the whole marrow.
+        std.sys.write_text("/broken.marrow", "font_size = not_a_number\nserum = oxide\n")?
         std.sys.Env.Test.set("ICHOR_MARROW", "/broken.marrow")
-        let fallback: ichor.marrow.Marrow = load_marrow()
-        assert fallback == ichor.marrow.Marrow.default()
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("marrow error")
+        let partial: ichor.marrow.Marrow = load_marrow()
+        assert partial.font_size == ichor.marrow.DEFAULT_FONT_SIZE
+        assert partial.serum == "oxide"
+        let broken_err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert broken_err.contains("line 1")
+        assert broken_err.contains("ignoring that line")
+
+        // A file whose only line is refused still leaves a usable marrow.
+        std.sys.write_text("/all-bad.marrow", "font_size = not_a_number\n")?
+        std.sys.Env.Test.set("ICHOR_MARROW", "/all-bad.marrow")
+        assert load_marrow() == ichor.marrow.Marrow.default()
     }
 }
