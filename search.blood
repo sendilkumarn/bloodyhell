@@ -5,7 +5,22 @@ pub struct Results {
     pub id: u64,
     pub generation: u64,
     pub first: u64,
+    /// Rows this pane had already dropped from the clot when it was scanned.
+    /// Absolute rows shift down as the clot evicts, so a match is only
+    /// comparable across scans once this is added back in.
+    pub evicted: u64,
     pub matches: Vec<vt.SearchMatch>,
+}
+
+/// The row a match sits on counted from the pane's first ever row, which no
+/// eviction changes.
+pub fn Results.lifetime_row(g: Results, i: u64) -> u64 {
+    g.evicted.wrapping_add(g.matches[i].abs_row)
+}
+
+/// Rows this pane has dropped from its clot. The alternate screen has none.
+pub fn evicted_rows(t: vt.Terminal) -> u64 {
+    if t.is_alt_screen() { 0u64 } else { t.primary.evicted_rows }
 }
 
 /// True when a group's coordinates still describe what `generation` shows.
@@ -26,7 +41,8 @@ pub fn Results.is_current(g: Results, generation: u64) -> bool {
 @derive(Copy, Eq, Show)
 pub struct Mark {
     pub id: u64,
-    pub abs_row: u64,
+    /// Counted from the pane's first ever row, so eviction cannot move it.
+    pub lifetime_row: u64,
     pub start_col: u64,
 }
 
@@ -109,8 +125,12 @@ pub fn Search.advance(mut s: Search, reverse: bool) {
 pub fn Search.mark(s: Search) -> Option<Mark> {
     for g in s.groups {
         if s.current >= g.first && s.current - g.first < g.matches.len() {
-            let hit: vt.SearchMatch = g.matches[s.current - g.first]
-            return .Some(Mark { id: g.id, abs_row: hit.abs_row, start_col: hit.start_col })
+            let i: u64 = s.current - g.first
+            return .Some(Mark {
+                id: g.id,
+                lifetime_row: g.lifetime_row(i),
+                start_col: g.matches[i].start_col,
+            })
         }
     }
     .None
@@ -122,22 +142,28 @@ pub fn Search.mark(s: Search) -> Option<Mark> {
 /// Exactly that match if it is still there; otherwise the first one after it
 /// in the same pane, so pressing Enter goes on moving forward; otherwise that
 /// pane's last match; and only if the pane itself has gone, the start.
-pub fn Search.restore(mut s: Search, m: Mark) {
+///
+/// Answers `true` only when the match itself was found. A caller about to
+/// advance must not: the selection has already moved to the match that took
+/// its place, and moving again would skip it.
+pub fn Search.restore(mut s: Search, m: Mark) -> bool {
     for g in s.groups {
         if g.id != m.id { continue }
         for i in 0u64..g.matches.len() {
-            let hit: vt.SearchMatch = g.matches[i]
-            if hit.abs_row > m.abs_row || (hit.abs_row == m.abs_row && hit.start_col >= m.start_col) {
+            let row: u64 = g.lifetime_row(i)
+            let col: u64 = g.matches[i].start_col
+            if row > m.lifetime_row || (row == m.lifetime_row && col >= m.start_col) {
                 s.current = g.first + i
-                return
+                return row == m.lifetime_row && col == m.start_col
             }
         }
         if g.matches.len() > 0u64 {
             s.current = g.first + g.matches.len() - 1u64
         }
-        return
+        return false
     }
     if s.current >= s.count { s.current = if s.count == 0u64 { 0u64 } else { s.count - 1u64 } }
+    false
 }
 
 priv fn pattern_rows(m: regex.Matcher, mut t: vt.Terminal) -> Vec<vt.SearchMatch> {
@@ -204,7 +230,7 @@ pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u
             if i == active && matches.len() > 0u64 { s.current = s.count - 1u64 }
             s.groups.push(Results {
                 id: ids[i], generation: veins[i].terminal.generation,
-                first, matches: move matches,
+                first, evicted: evicted_rows(veins[i].terminal), matches: move matches,
             })
         }
         i += 1u64
@@ -306,6 +332,42 @@ priv fn refresh_search(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySy
     show_search_result(mut b, mut cmds)
 }
 
+/// True when the open search's results still describe pane `idx` as it is.
+priv fn search_group_current(b: Body, idx: u64) -> bool {
+    if !b.search.open || idx >= b.veins.len() { return false }
+    let id: u64 = b.vein_ids[idx]
+    for g in b.search.groups {
+        if g.id == id { return g.is_current(b.veins[idx].terminal.generation) }
+    }
+    false
+}
+
+/// Record that pane `idx`'s results describe it as it is now.
+priv fn restamp_search_group(mut b: Body, idx: u64) {
+    if idx >= b.veins.len() { return }
+    let id: u64 = b.vein_ids[idx]
+    for j in 0u64..b.search.groups.len() {
+        if b.search.groups[j].id == id {
+            b.search.groups[j].generation = b.veins[idx].terminal.generation
+        }
+    }
+}
+
+/// Scroll the active pane's viewport, keeping an open search's highlights.
+///
+/// Scrolling moves the viewport, not the rows the matches sit on — but it
+/// moves the terminal's generation all the same, and results are only painted
+/// while their generation matches. Carry a group that was describing the pane
+/// correctly across the move; one that was already stale stays stale.
+priv fn scroll_active(mut b: Body, to: vt.ScrollTarget) {
+    if b.active_vein >= b.veins.len() { return }
+    let idx: u64 = b.active_vein
+    let was_current: bool = search_group_current(b, idx)
+    b.veins[idx].terminal.scroll(to)
+    sync_active_cache(mut b)
+    if was_current { restamp_search_group(mut b, idx) }
+}
+
 priv fn show_search_result(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySys, std.os.Libc } {
     b.needs_redraw = true
     let .Some((id, row)) = b.search.target() else { return }
@@ -314,12 +376,9 @@ priv fn show_search_result(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.P
     focus_id(mut b, id, mut cmds)
     b.search.bar_above = ichor.search.reveal(mut b.veins[i].terminal, row)
     sync_active_cache(mut b)
-    // A scroll changes generation without changing the result coordinates.
-    for j in 0u64..b.search.groups.len() {
-        if b.search.groups[j].id == id {
-            b.search.groups[j].generation = b.veins[i].terminal.generation
-        }
-    }
+    // Revealing a match scrolls, which changes the generation without
+    // changing a single result coordinate.
+    restamp_search_group(mut b, i)
 }
 
 /// How far the results may lag the screen before they are scanned again.
@@ -330,10 +389,16 @@ priv fn show_search_result(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.P
 priv const SEARCH_RESCAN_NS: u64 = 150_000_000u64
 
 /// Rebuild the results, leaving the selection on the match it was on.
-priv fn rebuild_keeping_place(mut b: Body) {
+///
+/// Answers `false` when that match is gone and the selection has landed on
+/// whatever took its place, which a caller about to advance must not skip.
+priv fn rebuild_keeping_place(mut b: Body) -> bool {
     let mark: Option<ichor.search.Mark> = b.search.mark()
     b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
-    if move mark is .Some(m) { b.search.restore(m) }
+    match move mark {
+        .Some(m) => b.search.restore(m),
+        .None => true,
+    }
 }
 
 /// Keep an open search honest while output arrives, without scanning the clot
@@ -342,10 +407,13 @@ priv fn rebuild_keeping_place(mut b: Body) {
 /// something wrong.
 priv fn refresh_search_if_stale(mut b: Body) {
     if !b.search.open || b.search.query.is_empty() { return }
+    // An unfinished regex matches nothing and clears every group, which makes
+    // the staleness test true forever. Editing the pattern rebuilds anyway.
+    if b.search.invalid { return }
     if b.now_ns < b.search_rescanned_ns + SEARCH_RESCAN_NS { return }
     if !search_changed(b) { return }
     b.search_rescanned_ns = b.now_ns
-    rebuild_keeping_place(mut b)
+    let _ = rebuild_keeping_place(mut b)
     b.needs_redraw = true
 }
 
@@ -373,8 +441,10 @@ priv fn search_key(mut b: Body, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<
     if key is .Escape {
         b.search = ichor.search.Search {}
     } else if key is .Enter | .Up | .Down || (mods.cmd && (ch == 103u32 || ch == 71u32)) {
-        if search_changed(b) { rebuild_keeping_place(mut b) }
-        b.search.advance(key is .Up || mods.shift)
+        let exact: bool = if search_changed(b) { rebuild_keeping_place(mut b) } else { true }
+        // When the selected match is gone, the selection already sits on the
+        // one that replaced it; advancing again would step over it.
+        if exact { b.search.advance(key is .Up || mods.shift) }
         show_search_result(mut b, mut cmds)
     } else if b.search.edit(key, mods) {
         refresh_search(mut b, mut cmds)

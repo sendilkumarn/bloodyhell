@@ -1508,8 +1508,7 @@ priv fn dispatch_pulse(
         },
         .Bytes(bytes) => {
             if b.veins[b.active_vein].terminal.viewport_offset() > 0u64 {
-                b.veins[b.active_vein].terminal.scroll(.Bottom)
-                sync_active_cache(mut b)
+                scroll_active(mut b, .Bottom)
             }
             if b.marrow.motion.allows_systole() {
                 b.systole_epoch_ns = b.now_ns
@@ -1653,8 +1652,7 @@ priv fn dispatch_wheel(
             if !b.veins[b.active_vein].terminal.is_alt_screen() && std.f32.is_finite(dy) && dy != 0.0f32 {
                 // dy < 0 scrolls up into the clot (+delta); dy > 0 scrolls down (-delta).
                 let delta: i64 = if dy < 0.0f32 { WHEEL_SCROLL_LINES } else { 0i64 - WHEEL_SCROLL_LINES }
-                b.veins[b.active_vein].terminal.scroll(.Delta(delta))
-                sync_active_cache(mut b)
+                scroll_active(mut b, .Delta(delta))
                 b.needs_redraw = true
             }
         },
@@ -1726,22 +1724,19 @@ priv fn handle_reflex(
         },
         .ScrollPageUp => {
             if b.active_vein < b.veins.len() {
-                b.veins[b.active_vein].terminal.scroll(.PageUp)
-                sync_active_cache(mut b)
+                scroll_active(mut b, .PageUp)
                 b.needs_redraw = true
             }
         },
         .ScrollPageDown => {
             if b.active_vein < b.veins.len() {
-                b.veins[b.active_vein].terminal.scroll(.PageDown)
-                sync_active_cache(mut b)
+                scroll_active(mut b, .PageDown)
                 b.needs_redraw = true
             }
         },
         .ScrollToTop => {
             if b.active_vein < b.veins.len() {
-                b.veins[b.active_vein].terminal.scroll(.Top)
-                sync_active_cache(mut b)
+                scroll_active(mut b, .Top)
                 b.needs_redraw = true
             }
         },
@@ -2062,8 +2057,7 @@ priv fn transfuse_text_into_active(mut b: Body, text: str) needs { pty.PtySys, s
     let encoded: std.bytes.Bytes = b.veins[b.active_vein].terminal.encode_paste(text)
     if encoded.len() > 0u64 {
         if b.veins[b.active_vein].terminal.viewport_offset() > 0u64 {
-            b.veins[b.active_vein].terminal.scroll(.Bottom)
-            sync_active_cache(mut b)
+            scroll_active(mut b, .Bottom)
         }
         let _ = b.veins[b.active_vein].write(encoded.view_of())
         b.needs_redraw = true

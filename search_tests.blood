@@ -22,40 +22,69 @@ test "a match that scrolls away hands the selection to the next one, not the sta
     let first = Vec.new<vt.SearchMatch>()
     first.push(vt.SearchMatch { abs_row: 2u64, start_col: 0u64, end_col: 3u64 })
     first.push(vt.SearchMatch { abs_row: 9u64, start_col: 4u64, end_col: 7u64 })
-    s.groups.push(Results { id: 7u64, generation: 1u64, first: 0u64, matches: move first })
+    s.groups.push(Results { id: 7u64, generation: 1u64, first: 0u64, evicted: 0u64, matches: move first })
     s.count = 2u64
     s.current = 1u64
 
     let .Some(m) = s.mark() else { assert false; return }
-    assert m == Mark { id: 7u64, abs_row: 9u64, start_col: 4u64 }
+    assert m == Mark { id: 7u64, lifetime_row: 9u64, start_col: 4u64 }
 
     // Rebuilt without that exact match: the one after it takes the selection.
     let rebuilt = Vec.new<vt.SearchMatch>()
     rebuilt.push(vt.SearchMatch { abs_row: 2u64, start_col: 0u64, end_col: 3u64 })
     rebuilt.push(vt.SearchMatch { abs_row: 11u64, start_col: 0u64, end_col: 3u64 })
     s.groups.clear()
-    s.groups.push(Results { id: 7u64, generation: 2u64, first: 0u64, matches: move rebuilt })
+    s.groups.push(Results { id: 7u64, generation: 2u64, first: 0u64, evicted: 0u64, matches: move rebuilt })
     s.current = 0u64
-    s.restore(m)
+    assert !s.restore(m)
     assert s.current == 1u64
 
     // Nothing after it: the pane's last match, so Enter still moves forward.
     let shrunk = Vec.new<vt.SearchMatch>()
     shrunk.push(vt.SearchMatch { abs_row: 2u64, start_col: 0u64, end_col: 3u64 })
     s.groups.clear()
-    s.groups.push(Results { id: 7u64, generation: 3u64, first: 0u64, matches: move shrunk })
+    s.groups.push(Results { id: 7u64, generation: 3u64, first: 0u64, evicted: 0u64, matches: move shrunk })
     s.count = 1u64
     s.current = 0u64
-    s.restore(m)
+    assert !s.restore(m)
     assert s.current == 0u64
 }
 
 test "highlights are not painted over rows the pane has moved past" {
-    let g = Results { id: 1u64, generation: 12u64, first: 0u64, matches: Vec.new<vt.SearchMatch>() }
+    let g = Results { id: 1u64, generation: 12u64, first: 0u64, evicted: 0u64, matches: Vec.new<vt.SearchMatch>() }
     assert g.is_current(12u64)
     // One byte of new output moves the generation, and every row these
     // coordinates name may now hold something else.
     assert !g.is_current(13u64)
+}
+
+test "an evicted clot does not move the match the selection is on" {
+    let s = Search {}
+    let before = Vec.new<vt.SearchMatch>()
+    before.push(vt.SearchMatch { abs_row: 4u64, start_col: 0u64, end_col: 3u64 })
+    before.push(vt.SearchMatch { abs_row: 9u64, start_col: 0u64, end_col: 3u64 })
+    s.groups.push(Results { id: 3u64, generation: 1u64, first: 0u64, evicted: 100u64, matches: move before })
+    s.count = 2u64
+    s.current = 1u64
+
+    // The mark is a lifetime row: 100 rows already dropped, plus row 9.
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.lifetime_row == 109u64
+
+    // The clot then drops six more rows. The earlier match goes with them and
+    // the one we are on renumbers from row 9 to row 3 — same text, same match.
+    let after = Vec.new<vt.SearchMatch>()
+    after.push(vt.SearchMatch { abs_row: 3u64, start_col: 0u64, end_col: 3u64 })
+    s.groups.clear()
+    s.groups.push(Results { id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, matches: move after })
+    s.count = 1u64
+    s.current = 0u64
+    assert s.restore(m)
+    assert s.current == 0u64
+
+    // Comparing raw absolute rows would have called row 3 "before" row 9 and
+    // left the selection on the pane's last match by the fallback path.
+    assert s.groups[0].lifetime_row(0u64) == 109u64
 }
 
 namespace ichor.heart
@@ -123,7 +152,7 @@ test "Find All keeps its place when an earlier pane prints another match" {
         on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
         let .Some(before) = b.search.mark() else { assert false; return }
         assert before.id == b.vein_ids[1]
-        assert before.abs_row == 0u64
+        assert before.lifetime_row == 0u64
 
         // Pane A prints another match, inserting one ahead of ours. Keeping
         // the numeric index would now point at pane A's new match, and Enter
@@ -134,7 +163,7 @@ test "Find All keeps its place when an earlier pane prints another match" {
         assert b.search.count == 4u64
         let .Some(after) = b.search.mark() else { assert false; return }
         assert after.id == before.id
-        assert after.abs_row > before.abs_row
+        assert after.lifetime_row > before.lifetime_row
         Body.clamp_all(move b)
     }
 }
