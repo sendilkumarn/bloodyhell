@@ -145,6 +145,13 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
     let warnings: Vec<MarrowWarning> = Vec.new<MarrowWarning>()
     let errors: Vec<ParseError> = Vec.new<ParseError>()
     let raw_lines: Vec<str> = std.text.lines(input)
+
+    // `shell` and `shell_args` are one setting wearing two keys: arguments
+    // written for one program must never be handed to another. If either line
+    // is rejected, both go back to what they were, together.
+    let base_shell: str = m.shell.clone()
+    let base_shell_args: Vec<str> = m.shell_args.clone()
+    let shell_pair_rejected: bool = false
     let idx: u64 = 0u64
 
     while idx < raw_lines.len() {
@@ -225,12 +232,12 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
         } else if norm_key == "shell" {
             match try setting_text(val_raw, line_no, key_raw, "shell") {
                 .Ok(v) => { m.shell = move v },
-                .Err(e) => { errors.push(e) },
+                .Err(e) => { errors.push(e); shell_pair_rejected = true },
             }
         } else if norm_key == "shell_args" {
             match try parse_shell_args(val_raw, line_no, key_raw) {
                 .Ok(v) => { m.shell_args = move v },
-                .Err(e) => { errors.push(e) },
+                .Err(e) => { errors.push(e); shell_pair_rejected = true },
             }
         } else if norm_key == "option_as_alt" {
             match try setting_option_as_alt(val_raw, line_no, key_raw) {
@@ -264,6 +271,11 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
                 message: "unknown marrow key: $key_raw",
             })
         }
+    }
+
+    if shell_pair_rejected {
+        m.shell = move base_shell
+        m.shell_args = move base_shell_args
     }
 
     ParseResult { marrow: move m, warnings: move warnings, errors: move errors }

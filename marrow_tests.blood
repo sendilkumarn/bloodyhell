@@ -285,3 +285,38 @@ test "the serums the README tabulates are exactly the serums the code ships" {
     assert Marrow.default().font_family == "Menlo"
     assert Marrow.default().window_padding == 12.0f32
 }
+
+test "a rejected shell takes its arguments down with it" {
+    // Arguments written for one program must never reach another. `/bin/sh prod`
+    // would treat `prod` as a script path and run whatever file that names.
+    let r: ParseResult = parse("shell = \"/usr/bin/ssh\nshell_args = prod\nserum = oxide\n")
+    assert r.errors.len() == 1u64
+    assert r.errors[0].key == "shell"
+    assert r.marrow.shell == DEFAULT_SHELL
+    assert r.marrow.shell_args.is_empty()
+    // An unrelated setting on another line is still applied.
+    assert r.marrow.serum == "oxide"
+}
+
+test "rejected arguments leave the shell they were written for alone" {
+    let base: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\n")
+    assert base.is_clean()
+    assert base.marrow.shell == "/bin/zsh" && base.marrow.shell_args.len() == 1u64
+
+    // The pair reverts together, to the layer underneath rather than to the
+    // default: a half-applied pair is the thing we are avoiding.
+    let over: ParseResult = parse_over(move base.marrow, "shell = /bin/bash\nshell_args = -c \"unterminated\n")
+    assert over.errors.len() == 1u64
+    assert over.errors[0].key == "shell_args"
+    assert over.marrow.shell == "/bin/zsh"
+    assert over.marrow.shell_args.len() == 1u64
+    assert over.marrow.shell_args[0] == "-l"
+}
+
+test "a valid shell pair still applies when another line is rejected" {
+    let r: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\nfont_size = 999\n")
+    assert r.errors.len() == 1u64
+    assert r.marrow.shell == "/bin/zsh"
+    assert r.marrow.shell_args.len() == 1u64
+    assert r.marrow.shell_args[0] == "-l"
+}
