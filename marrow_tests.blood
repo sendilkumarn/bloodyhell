@@ -320,3 +320,44 @@ test "a valid shell pair still applies when another line is rejected" {
     assert r.marrow.shell_args.len() == 1u64
     assert r.marrow.shell_args[0] == "-l"
 }
+
+test "a shell line too malformed to split still takes its arguments down" {
+    // No `=` at all: the line names `shell`, so `shell_args` must not be
+    // applied to whatever shell we fall back to.
+    let r: ParseResult = parse("shell /usr/bin/ssh\nshell_args = prod\nserum = venous\n")
+    assert r.errors.len() == 1u64
+    assert r.errors[0].kind == .MissingEquals
+    assert r.marrow.shell == DEFAULT_SHELL
+    assert r.marrow.shell_args.is_empty()
+    assert r.marrow.serum == "venous"
+
+    // The same the other way round, and through the hyphenated spelling.
+    let args_first: ParseResult = parse("shell = /bin/zsh\nshell-args -l prod\n")
+    assert args_first.errors.len() == 1u64
+    assert args_first.marrow.shell == DEFAULT_SHELL
+    assert args_first.marrow.shell_args.is_empty()
+
+    // A key that merely starts with "shell" is not half of the pair.
+    let unrelated: ParseResult = parse("shellfish nope\nshell = /bin/zsh\nshell_args = -l\n")
+    assert unrelated.errors.len() == 1u64
+    assert unrelated.marrow.shell == "/bin/zsh"
+    assert unrelated.marrow.shell_args.len() == 1u64
+}
+
+test "discarding the shell pair says so, naming the shell that will run" {
+    let r: ParseResult = parse("shell = /bin/zsh\nshell_args = -c \"unterminated\n")
+    assert r.errors.len() == 1u64
+    assert r.warnings.len() == 1u64
+    assert r.warnings[0].key == "shell"
+    assert r.warnings[0].line == 2u64
+    assert r.warnings[0].message.contains("both were discarded")
+    assert r.warnings[0].message.contains(DEFAULT_SHELL)
+    assert r.marrow.shell == DEFAULT_SHELL
+
+    // Layered, the warning names the shell that survives, not the default.
+    let base: ParseResult = parse("shell = /bin/dash\n")
+    let over: ParseResult = parse_over(move base.marrow, "shell = \"/bin/zsh\n")
+    assert over.warnings.len() == 1u64
+    assert over.warnings[0].message.contains("/bin/dash")
+    assert over.marrow.shell == "/bin/dash"
+}

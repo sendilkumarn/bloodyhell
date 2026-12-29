@@ -152,6 +152,7 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
     let base_shell: str = m.shell.clone()
     let base_shell_args: Vec<str> = m.shell_args.clone()
     let shell_pair_rejected: bool = false
+    let shell_pair_line: u64 = 0u64
     let idx: u64 = 0u64
 
     while idx < raw_lines.len() {
@@ -169,6 +170,12 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
             NotFound => .None,
         }
         let .Some(pair) = move split else {
+            // A line with no `=` still names a key, and if that key is half of
+            // the shell pair the other half must not be applied on its own.
+            if is_shell_key(leading_key(trimmed)) && !shell_pair_rejected {
+                shell_pair_rejected = true
+                shell_pair_line = line_no
+            }
             errors.push(ParseError {
                 line: line_no,
                 key: "",
@@ -232,12 +239,20 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
         } else if norm_key == "shell" {
             match try setting_text(val_raw, line_no, key_raw, "shell") {
                 .Ok(v) => { m.shell = move v },
-                .Err(e) => { errors.push(e); shell_pair_rejected = true },
+                .Err(e) => {
+                    errors.push(e)
+                    if !shell_pair_rejected { shell_pair_line = line_no }
+                    shell_pair_rejected = true
+                },
             }
         } else if norm_key == "shell_args" {
             match try parse_shell_args(val_raw, line_no, key_raw) {
                 .Ok(v) => { m.shell_args = move v },
-                .Err(e) => { errors.push(e); shell_pair_rejected = true },
+                .Err(e) => {
+                    errors.push(e)
+                    if !shell_pair_rejected { shell_pair_line = line_no }
+                    shell_pair_rejected = true
+                },
             }
         } else if norm_key == "option_as_alt" {
             match try setting_option_as_alt(val_raw, line_no, key_raw) {
@@ -274,6 +289,14 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
     }
 
     if shell_pair_rejected {
+        // Say so plainly: a person who set a shell here is about to get a
+        // different one, and that is worth more than a line number.
+        let kept: str = base_shell
+        warnings.push(MarrowWarning {
+            line: shell_pair_line,
+            key: "shell",
+            message: "shell and shell_args are one setting; both were discarded, keeping shell = $kept",
+        })
         m.shell = move base_shell
         m.shell_args = move base_shell_args
     }
@@ -359,6 +382,22 @@ priv fn bad_value(line: u64, key: str, value: str, detail: str) -> ParseError {
         kind: .InvalidValue,
         detail: detail.clone(),
     }
+}
+
+/// The key a line names, even when the line is too malformed to split on `=`.
+priv fn leading_key(line: str) -> str {
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b: u8 = line.byte(i)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x3Du8 { break }
+        i += 1u64
+    }
+    normalize_key(line[0..i].clone())
+}
+
+/// True for either half of the `shell` / `shell_args` pair.
+priv fn is_shell_key(norm_key: str) -> bool {
+    norm_key == "shell" || norm_key == "shell_args"
 }
 
 priv fn normalize_key(key: str) -> str {
