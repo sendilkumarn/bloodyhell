@@ -516,7 +516,7 @@ pub fn cell_metrics_from_font(
 
 /// Measure `CellMetrics` inside `draw` using `ui.View.measure_text` and optional host
 /// vertical `ui.FontMetrics`.
-pub fn measure_cell_metrics<S>(
+pub fn measure_cell_metrics<S: std.Storable>(
     mut v: ui.View<S>,
     font_size: f32,
     face: u8,
@@ -1325,7 +1325,7 @@ test "map_style resolves bold, dim, italic, underline color, strikethrough, inve
 
     // Bold brightens ANSI 1 (red) -> ANSI 9 (bright red).
     let bold_red: vt.Style = vt.Style {
-        fg: vt.PackedColor.indexed(1u8),
+        fg: ui.tokens.PackedColor.indexed(1u8),
         attrs: vt.ATTR_BOLD,
         ..vt.Style.default()
     }
@@ -1336,7 +1336,7 @@ test "map_style resolves bold, dim, italic, underline color, strikethrough, inve
 
     // Dim attenuates foreground alpha without losing hue.
     let dim_style: vt.Style = vt.Style {
-        fg: vt.PackedColor.rgb(100u8, 150u8, 200u8),
+        fg: ui.tokens.PackedColor.rgb(100u8, 150u8, 200u8),
         attrs: vt.ATTR_DIM,
         ..vt.Style.default()
     }
@@ -1347,8 +1347,8 @@ test "map_style resolves bold, dim, italic, underline color, strikethrough, inve
 
     // Italic + strikethrough + curly underline with explicit RGB underline color.
     let fancy: vt.Style = vt.Style {
-        fg: vt.PackedColor.indexed(2u8),
-        underline_color: vt.PackedColor.rgb(255u8, 0u8, 128u8),
+        fg: ui.tokens.PackedColor.indexed(2u8),
+        underline_color: ui.tokens.PackedColor.rgb(255u8, 0u8, 128u8),
         attrs: vt.ATTR_ITALIC | vt.ATTR_STRIKE,
         underline: .Curly,
         ..vt.Style.default()
@@ -1362,8 +1362,8 @@ test "map_style resolves bold, dim, italic, underline color, strikethrough, inve
 
     // Default underline color follows resolved foreground (including after inverse).
     let inv_ul: vt.Style = vt.Style {
-        fg: vt.PackedColor.indexed(3u8),
-        bg: vt.PackedColor.indexed(4u8),
+        fg: ui.tokens.PackedColor.indexed(3u8),
+        bg: ui.tokens.PackedColor.indexed(4u8),
         attrs: vt.ATTR_REVERSE,
         underline: .Single,
         ..vt.Style.default()
@@ -1398,8 +1398,8 @@ test "map_style resolves bold, dim, italic, underline color, strikethrough, inve
 
     // Invisible hides foreground and underline while preserving explicit background.
     let hidden: vt.Style = vt.Style {
-        fg: vt.PackedColor.indexed(1u8),
-        bg: vt.PackedColor.indexed(2u8),
+        fg: ui.tokens.PackedColor.indexed(1u8),
+        bg: ui.tokens.PackedColor.indexed(2u8),
         attrs: vt.ATTR_HIDDEN,
         underline: .Double,
         ..vt.Style.default()

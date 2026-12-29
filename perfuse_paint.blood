@@ -6,7 +6,7 @@ namespace ichor.perfuse
 
 /// Emit the terminal viewport into `v` using a pre-synced `PerfusionCache` and `View.col_rev`
 /// memoization so an unchanged frame replays its cached draw list with no new work.
-priv fn draw_viewport_cached<S: std.Clone>(
+priv fn draw_viewport_cached<S: std.Clone + std.Storable>(
     mut v: ui.View<S>,
     cache: PerfusionCache,
     term: vt.Terminal,
@@ -20,7 +20,7 @@ priv fn draw_viewport_cached<S: std.Clone>(
 /// Emit the terminal viewport (including any cached Kitty / Sixel inline images)
 /// into `v` using `View.col_rev` memoization so an idle frame — even with images
 /// on screen — replays its cached draw list with zero rebuild work.
-pub fn draw_viewport_cached_with_images<S: std.Clone>(
+pub fn draw_viewport_cached_with_images<S: std.Clone + std.Storable>(
     mut v: ui.View<S>,
     cache: PerfusionCache,
     term: vt.Terminal,
@@ -54,7 +54,7 @@ pub fn draw_viewport_cached_with_images<S: std.Clone>(
 
 /// Coalesce and emit the terminal viewport directly from `term` (convenience wrapper
 /// when no retained `PerfusionCache` is held).
-pub fn draw_viewport<S: std.Clone>(
+pub fn draw_viewport<S: std.Clone + std.Storable>(
     mut v: ui.View<S>,
     term: vt.Terminal,
     palette: vt.Palette,
@@ -79,7 +79,7 @@ priv fn blend_rgb_srgb(bg: vt.Rgb, fg: vt.Rgb, alpha: f32) -> vt.Rgb {
     vt.Rgb.new(r, g, b)
 }
 
-priv fn paint_rows_and_overlays<S>(
+priv fn paint_rows_and_overlays<S: std.Storable>(
     mut v: ui.View<S>,
     rows: Vec<RowRuns>,
     cache: PerfusionCache,
@@ -149,7 +149,7 @@ priv fn paint_rows_and_overlays<S>(
     }
 }
 
-priv fn paint_cell_backgrounds<S>(
+priv fn paint_cell_backgrounds<S: std.Storable>(
     mut v: ui.View<S>,
     rows: Vec<RowRuns>,
     term: vt.Terminal,
@@ -180,7 +180,7 @@ priv fn paint_cell_backgrounds<S>(
     }
 }
 
-priv fn paint_cell_texts<S>(
+priv fn paint_cell_texts<S: std.Storable>(
     mut v: ui.View<S>,
     rows: Vec<RowRuns>,
     cache: PerfusionCache,
@@ -212,7 +212,7 @@ priv fn paint_cell_texts<S>(
     }
 }
 
-priv fn paint_text_decorations<S>(
+priv fn paint_text_decorations<S: std.Storable>(
     mut v: ui.View<S>,
     rows: Vec<RowRuns>,
     opts: PerfusionOptions,
@@ -240,7 +240,7 @@ priv fn paint_text_decorations<S>(
     }
 }
 
-priv fn paint_cursor_overlay<S>(
+priv fn paint_cursor_overlay<S: std.Storable>(
     mut v: ui.View<S>,
     term: vt.Terminal,
     palette: vt.Palette,
@@ -306,7 +306,7 @@ priv fn paint_cursor_overlay<S>(
     }
 }
 
-priv fn paint_image_layer<S>(
+priv fn paint_image_layer<S: std.Storable>(
     mut v: ui.View<S>,
     layer_key: str,
     images: [ResolvedImagePlacement],
@@ -423,7 +423,7 @@ priv fn run_has_active_bleed(
     false
 }
 
-priv fn paint_run_with_bleed<S>(
+priv fn paint_run_with_bleed<S: std.Storable>(
     mut v: ui.View<S>,
     term: vt.Terminal,
     row: u64,
@@ -518,7 +518,7 @@ priv fn paint_run_with_bleed<S>(
     }
 }
 
-priv fn paint_underline<S>(
+priv fn paint_underline<S: std.Storable>(
     mut v: ui.View<S>,
     kind: vt.Underline,
     x: f32,
