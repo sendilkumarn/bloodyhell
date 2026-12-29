@@ -127,6 +127,41 @@ curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SU
 Then run `blood pkg update`, because Blood's own packages lock to the matching
 tag, and commit `package.lock` with it.
 
+## What guards the pipeline
+
+| Workflow | When | Guards |
+|---|---|---|
+| `Test Ichor` | every change | check, test, and the Linux tarball and AppImage |
+| `Lint CI` | every change | actionlint over the workflows, shellcheck over the scripts |
+| `macOS packaging check` | Sundays 05:00 UTC, or on demand | `bundle.sh`, `codesign`, `hdiutil`, and the zip's single-root layout |
+| Dependabot | Sundays | pinned action SHAs |
+
+The macOS check is a schedule rather than a pull-request job on purpose. GitHub's
+macOS arm64 runners are capacity constrained enough that a job can fail without
+ever starting; that is intolerable on a pull request and irrelevant overnight.
+It verifies the things nothing else can: that the bundle's seal passes
+`codesign --verify --deep --strict`, that the disk image mounts and the app
+inside it runs and reports the right version, and that the zip still has
+exactly one top-level entry — which is what lets Homebrew's strip find
+`Ichor.app` where the formula expects it.
+
+Dependabot covers the actions only. `.github/blood-toolchain.env` is bumped by
+hand, because its three checksums have to move together.
+
+## Provenance
+
+Released artifacts carry a signed build attestation from
+`actions/attest-build-provenance`, naming the workflow and the commit that
+produced them. A checksum proves a file did not change in transit; provenance
+proves which build made it. Anyone can check one:
+
+```sh
+gh attestation verify ichor-0.1.0-linux-x86_64.tar.gz --repo sendilkumarn/bloodyhell
+```
+
+The `publish` job needs `id-token: write` to sign and `attestations: write` to
+store them, which is why its permissions are wider than `contents: write`.
+
 ## The scripts
 
 | Script | Does |
@@ -139,6 +174,7 @@ tag, and commit `package.lock` with it.
 | `scripts/dist.sh` | every artifact for the host platform, plus checksums |
 | `scripts/homebrew-formula.sh` | renders the formula from a published `SHA256SUMS.txt` |
 | `scripts/release-notes.sh` | writes the release body |
+| `scripts/icons.sh` | regenerates the PNGs and `.icns` from the SVG |
 
 Each one runs standalone and takes an optional output directory, so any step
 can be reproduced by hand when a release goes wrong.

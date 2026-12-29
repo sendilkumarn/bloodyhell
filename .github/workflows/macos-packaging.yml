@@ -1,0 +1,80 @@
+name: macOS packaging check
+
+# Test Ichor runs exclusively on Ubuntu, so nothing exercises bundle.sh,
+# codesign or hdiutil between releases. This does, once a week.
+#
+# A schedule suits it: GitHub's macOS arm64 runners are capacity constrained
+# and a job can sit in the queue for a quarter of an hour, which is intolerable
+# on a pull request and irrelevant overnight.
+on:
+  schedule:
+    # Sundays, 05:00 UTC.
+    - cron: '0 5 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-packaging
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Bundle, sign and image (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Prepare locked dependencies
+        run: |
+          blood pkg fetch
+          blood load . --frozen
+
+      - name: Build the release artifacts
+        env:
+          ICHOR_BUILD_FLAGS: --frozen
+        run: ./scripts/dist.sh
+
+      # The point of the job. A bundle whose seal does not verify is one that
+      # cannot later be notarized, and nothing else in CI would notice.
+      - name: Verify the bundle seal
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict --verbose=2 Ichor.app
+          codesign -dv Ichor.app 2>&1 | grep -q adhoc
+
+      - name: Verify the disk image mounts and carries a working app
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -1)
+          dmg="dist/Ichor-$version-macos-arm64.dmg"
+          mount=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -quiet -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach -quiet "$mount" || true' EXIT
+          test -d "$mount/Ichor.app"
+          test -L "$mount/Applications"
+          got=$("$mount/Ichor.app/Contents/MacOS/ichor" --version)
+          [ "$got" = "ichor $version" ] || { echo "::error::dmg app says '$got'"; exit 1; }
+          codesign --verify --deep --strict "$mount/Ichor.app"
+
+      - name: Verify the zip round-trips the signature
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -1)
+          out=$(mktemp -d)
+          unzip -q "dist/ichor-$version-macos-arm64.zip" -d "$out"
+          root="$out/ichor-$version-macos-arm64"
+          # A single root directory is what lets Homebrew's strip find
+          # Ichor.app where the formula expects it.
+          [ "$(find "$out" -maxdepth 1 -mindepth 1 | wc -l | tr -d ' ')" = 1 ] || {
+            echo "::error::the zip has more than one top-level entry"
+            exit 1
+          }
+          codesign --verify --deep --strict "$root/Ichor.app"
+          "$root/Ichor.app/Contents/MacOS/ichor" --version

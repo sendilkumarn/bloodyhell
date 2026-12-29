@@ -84,6 +84,15 @@ sudo apt install libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 \\
 
 \`DEPENDENCIES.txt\` inside each tarball records what that build actually links.
 
+## Provenance
+
+Every artifact carries a signed build attestation naming the workflow and the
+commit that produced it. Verify one with the GitHub CLI:
+
+\`\`\`sh
+gh attestation verify ichor-$version-linux-x86_64.tar.gz --repo $repo
+\`\`\`
+
 ## Checksums
 
 \`\`\`
