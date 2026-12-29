@@ -605,8 +605,13 @@ test "tmux recovery orders sparse IDs numerically and only explicit tab close st
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let .Some(bin) = std.sys.Env.var_non_empty("ICHOR_TEST_TMUX") else { return }
         let pid: u32 = std.os.current_pid()
+        // A tmux client lives on the alternate screen, which is exactly the
+        // evidence the close question looks for, so every close here would
+        // stop and ask. This test is about which shells tmux keeps, not about
+        // being asked, so it answers the question in advance.
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
             tmux_path: move bin, tmux_socket: "ichor-tabs-test-$pid", shell: "/bin/sh",
+            confirm_on_close: false,
         }
         let names: [str; 3] = ["vein-10", "vein-2", "vein-02"]
         for name in names {
@@ -1038,9 +1043,18 @@ test "a pane promoted by its neighbour dying does not get the write it queued wh
         }
         assert gone
 
-        // Queued while still hidden, drained after the promotion.
+        // Queued while still hidden, drained after the promotion. The first
+        // pump is the one that judges the write — the hidden pane's request
+        // is drained there, before any promotion the user has seen. Reaping
+        // the dead child can take another pump on a loaded machine, so the
+        // clamp is waited for rather than assumed; it cannot re-judge a
+        // request that has already been answered.
         body.veins[1].terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
+        let clamp_deadline: u64 = std.perf.now_ns() + START_DEADLINE_NS
         on(mut body, Signal.Pump, mut cmds)
+        while body.veins.len() > 1u64 && std.perf.now_ns() < clamp_deadline {
+            on(mut body, Signal.Pump, mut cmds)
+        }
 
         assert body.veins.len() == 1u64
         assert body.active_vein == 0u64
