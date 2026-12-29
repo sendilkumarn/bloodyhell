@@ -398,6 +398,18 @@ The core modules live in the package root.
   (`resolve_marrow_path`), marrow loading (`load_marrow`), serum resolution
   (`resolve_serum`), and `main`.
 
+## Measuring performance
+
+```sh
+blood bench                 # every benchmark in bench.blood
+blood bench -k feed         # just the feed path
+blood bench --save main     # record a baseline, then --compare main
+```
+
+Results and what they mean are in [docs/performance.md](docs/performance.md).
+The benchmarks are dead code in a release build: including them changes the
+binary by seven bytes.
+
 ## Running the Tests
 
 With the `PATH` configured as above:
@@ -469,7 +481,10 @@ Remaining graphics gaps and other missing or unverified features:
   window padding but not the chrome strip; this looks correct because the events
   are viewport-relative, but nobody has confirmed it by dragging.
 - **Wide CJK and emoji** are handled by `vt` but have not been checked on screen.
-- **Performance** has not been measured under load.
+- **GPU submission, font rasterization and on-screen frame time** are not
+  measured. The emulator and render-plan paths are: see
+  [docs/performance.md](docs/performance.md), which records 1.93 GB/s on plain
+  output, a 210 us full viewport rebuild, and a 32 ns idle frame.
 
 ## License
 
