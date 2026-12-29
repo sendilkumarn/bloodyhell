@@ -133,13 +133,50 @@ pub fn path_depends_on_cwd(path_env: str) -> bool {
     false
 }
 
+/// How `PATH` reads for the purpose of moving a pane.
+@derive(Copy, Eq, Show)
+pub enum PathEnv {
+    /// Every entry is absolute, or `PATH` is unset and the C library's own
+    /// absolute default applies.
+    Absolute,
+    /// At least one entry is relative or empty, so a bare name resolves
+    /// differently in a different directory.
+    CwdRelative,
+    /// `PATH` is set to something we cannot read as text. The child inherits
+    /// the raw value and searches it anyway, so assume the worst.
+    Undecodable,
+}
+
 /// True when the configured program names the same file from any directory.
-pub fn program_is_portable(shell: str, launch_dir: str, path_env: str) -> bool {
+pub fn program_is_portable(shell: str, launch_dir: str, path_env: PathEnv) -> bool {
     if shell.starts_with("/") { return true }
     // A relative path is portable once we have somewhere to anchor it.
     if is_relative_path(shell) { return !launch_dir.is_empty() }
     // A bare name is a PATH lookup, which is only cwd-independent if PATH is.
-    !path_depends_on_cwd(path_env)
+    path_env == .Absolute
+}
+
+/// Read `PATH` as one of the three answers that matter here.
+pub fn read_path_env() -> PathEnv needs { std.sys.Env } {
+    match try std.sys.Env.var_strict("PATH") {
+        .Ok(.Some(value)) => {
+            if path_depends_on_cwd(value) { .CwdRelative } else { .Absolute }
+        },
+        .Ok(.None) => .Absolute,
+        .Err(_) => .Undecodable,
+    }
+}
+
+/// True when `dir/rel` is something this process could execute.
+priv fn is_executable_in(dir: str, rel: str) -> bool needs { std.os.Libc } {
+    match try std.os.DirFd.open_dir(dir) {
+        .Ok(d) => {
+            let ok: bool = d.access_bytes(std.bytes.of_str(rel), std.os.X_OK)
+            d.close_quiet()
+            ok
+        },
+        .Err(_) => false,
+    }
 }
 
 /// Decide whether panes may be given directories of their own, and pin the
@@ -151,13 +188,32 @@ pub fn program_is_portable(shell: str, launch_dir: str, path_env: str) -> bool {
 /// like `startup.sh` goes on meaning the file it always meant. The program is
 /// anchored only when the command may move at all, so a command that stays
 /// put keeps the `argv[0]` it was configured with.
-pub fn anchor_command(mut m: ichor.marrow.Marrow, mut o: Origin, path_env: str) {
+pub fn anchor_command(mut m: ichor.marrow.Marrow, mut o: Origin, path_env: PathEnv)
+    needs { std.os.Libc } {
     let movable: bool = is_plain_interactive(m.shell_args.view_of())
         && program_is_portable(m.shell, o.launch_dir, path_env)
-    o.inherit_only = !movable
-    if movable {
-        m.shell = anchored_path(m.shell, o.launch_dir)
+    if !movable {
+        o.inherit_only = true
+        return
     }
+    if is_relative_path(m.shell) {
+        // Only anchor to a program that is there and executable. If it is
+        // not, the configured path means something we cannot see from here,
+        // and inheriting ichor's directory is closer to what was asked for.
+        let anchored: str = anchored_path(m.shell, o.launch_dir)
+        if is_executable_in(o.launch_dir, trimmed_relative(m.shell)) {
+            m.shell = move anchored
+        } else {
+            o.inherit_only = true
+            return
+        }
+    }
+    o.inherit_only = false
+}
+
+/// A relative path without its leading `./`.
+priv fn trimmed_relative(word: str) -> str {
+    if word.starts_with("./") { word[2..word.len()].clone() } else { word.clone() }
 }
 
 pub fn local_directory(raw: str) -> str {
