@@ -107,7 +107,7 @@ test "Cmd+click opens the link under the pointer and nothing else" {
         let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
         let b = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
         let cmds = ui.Cmds.new<Signal>()
-        b.veins[0].terminal.feed_str("see https://example.test/page now")
+        b.panes[0].vein.terminal.feed_str("see https://example.test/page now")
 
         let pad = m.window_padding
         let r = active_rect(b)
@@ -138,7 +138,7 @@ test "a declared OSC 8 link is preferred, and a refused scheme opens nothing" {
         let cmds = ui.Cmds.new<Signal>()
         // The text says one address; the program declared another. The
         // declaration is what the program meant.
-        b.veins[0].terminal.feed_str("\x1b]8;;https://declared.test/x\x1b\\https://shown.test/y\x1b]8;;\x1b\\")
+        b.panes[0].vein.terminal.feed_str("\x1b]8;;https://declared.test/x\x1b\\https://shown.test/y\x1b]8;;\x1b\\")
 
         let pad = m.window_padding
         let r = active_rect(b)
@@ -151,7 +151,7 @@ test "a declared OSC 8 link is preferred, and a refused scheme opens nothing" {
         // A declared link we will not open opens nothing at all: reading the
         // row underneath it would open something the program did not mean.
         b.pending_open = .None
-        b.veins[0].terminal.feed_str("\r\n\x1b]8;;file:///etc/passwd\x1b\\https://shown.test/y\x1b]8;;\x1b\\")
+        b.panes[0].vein.terminal.feed_str("\r\n\x1b]8;;file:///etc/passwd\x1b\\https://shown.test/y\x1b]8;;\x1b\\")
         let y2 = r.y + pad + b.metrics.cell_height * 1.5f32
         on(mut b, .PointerDown { button: .Left, clicks: 1u32, x, y: y2, mods: cmd }, mut cmds)
         assert b.pending_open.is_none()

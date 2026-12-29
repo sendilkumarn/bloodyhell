@@ -389,8 +389,8 @@ priv fn pattern_rows(m: regex.Matcher, mut t: vt.Terminal) -> Vec<vt.SearchMatch
 }
 
 /// Scan every pane in scope from scratch, as a new or edited query must.
-pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u64>, active: u64) {
-    s.scan(mut veins, ids, active, false)
+pub fn Search.rebuild(mut s: Search, mut panes: Vec<ichor.heart.Pane>, active: u64) {
+    s.scan(mut panes, active, false)
 }
 
 /// Scan only the panes that have changed since the last scan, keeping the
@@ -401,8 +401,8 @@ pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u
 /// same work sixty times a minute, and under a regex it would scroll each of
 /// their viewports to the bottom and back, throwing away render caches that
 /// were perfectly good.
-pub fn Search.rescan_stale(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u64>, active: u64) {
-    s.scan(mut veins, ids, active, true)
+pub fn Search.rescan_stale(mut s: Search, mut panes: Vec<ichor.heart.Pane>, active: u64) {
+    s.scan(mut panes, active, true)
 }
 
 /// True when `g` still describes `t` exactly, so its matches can be kept.
@@ -416,8 +416,7 @@ priv fn Results.describes(g: Results, t: vt.Terminal) -> bool {
 
 priv fn Search.scan(
     mut s: Search,
-    mut veins: Vec<ichor.vein.Vein>,
-    ids: Vec<u64>,
+    mut panes: Vec<ichor.heart.Pane>,
     active: u64,
     reuse: bool,
 ) {
@@ -442,10 +441,10 @@ priv fn Search.scan(
         compiled = .Some(move matcher)
     }
     let i: u64 = 0u64
-    while i < veins.len() {
+    while i < panes.len() {
         if i == active || s.all {
             let kept: Option<Vec<vt.SearchMatch>> = if reuse {
-                take_reusable_matches(mut previous, ids[i], veins[i].terminal)
+                take_reusable_matches(mut previous, panes[i].id, panes[i].vein.terminal)
             } else {
                 .None
             }
@@ -453,13 +452,13 @@ priv fn Search.scan(
                 .Some(m) => move m,
                 .None => {
                     if compiled is .Some(m) {
-                        pattern_rows(m, mut veins[i].terminal)
+                        pattern_rows(m, mut panes[i].vein.terminal)
                     } else if s.exact {
-                        veins[i].terminal.find_all(s.query)
-                    } else if veins[i].terminal.is_alt_screen() {
-                        vt.search_find_all_icase(veins[i].terminal.alt, s.query)
+                        panes[i].vein.terminal.find_all(s.query)
+                    } else if panes[i].vein.terminal.is_alt_screen() {
+                        vt.search_find_all_icase(panes[i].vein.terminal.alt, s.query)
                     } else {
-                        vt.search_find_all_icase(veins[i].terminal.primary, s.query)
+                        vt.search_find_all_icase(panes[i].vein.terminal.primary, s.query)
                     }
                 },
             }
@@ -467,11 +466,11 @@ priv fn Search.scan(
             s.count += matches.len()
             if i == active && matches.len() > 0u64 { s.current = s.count - 1u64 }
             s.groups.push(Results {
-                id: ids[i], generation: veins[i].terminal.generation,
-                first, evicted: evicted_rows(veins[i].terminal),
-                cols: veins[i].terminal.size().cols,
-                alt: veins[i].terminal.is_alt_screen(),
-                reflow: reflow_gen(veins[i].terminal), matches: move matches,
+                id: panes[i].id, generation: panes[i].vein.terminal.generation,
+                first, evicted: evicted_rows(panes[i].vein.terminal),
+                cols: panes[i].vein.terminal.size().cols,
+                alt: panes[i].vein.terminal.is_alt_screen(),
+                reflow: reflow_gen(panes[i].vein.terminal), matches: move matches,
             })
         }
         i += 1u64
@@ -596,7 +595,7 @@ priv fn refresh_search(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySy
     b.search.pending_mark = .None
     b.search.pending_prior = Vec.new<u64>()
     b.search.pending_fresh = false
-    b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
+    b.search.rebuild(mut b.panes, b.active_vein)
     show_search_result(mut b, mut cmds)
 }
 
@@ -608,21 +607,21 @@ priv fn rebuild_keeping_place_forward(mut b: Body) {
 
 /// True when the open search's results still describe pane `idx` as it is.
 priv fn search_group_current(b: Body, idx: u64) -> bool {
-    if !b.search.open || idx >= b.veins.len() { return false }
-    let id: u64 = b.vein_ids[idx]
+    if !b.search.open || idx >= b.panes.len() { return false }
+    let id: u64 = b.panes[idx].id
     for g in b.search.groups {
-        if g.id == id { return g.is_current(b.veins[idx].terminal.generation) }
+        if g.id == id { return g.is_current(b.panes[idx].vein.terminal.generation) }
     }
     false
 }
 
 /// Record that pane `idx`'s results describe it as it is now.
 priv fn restamp_search_group(mut b: Body, idx: u64) {
-    if idx >= b.veins.len() { return }
-    let id: u64 = b.vein_ids[idx]
+    if idx >= b.panes.len() { return }
+    let id: u64 = b.panes[idx].id
     for j in 0u64..b.search.groups.len() {
         if b.search.groups[j].id == id {
-            b.search.groups[j].generation = b.veins[idx].terminal.generation
+            b.search.groups[j].generation = b.panes[idx].vein.terminal.generation
         }
     }
 }
@@ -634,10 +633,10 @@ priv fn restamp_search_group(mut b: Body, idx: u64) {
 /// while their generation matches. Carry a group that was describing the pane
 /// correctly across the move; one that was already stale stays stale.
 priv fn scroll_active(mut b: Body, to: vt.ScrollTarget) {
-    if b.active_vein >= b.veins.len() { return }
+    if b.active_vein >= b.panes.len() { return }
     let idx: u64 = b.active_vein
     let was_current: bool = search_group_current(b, idx)
-    b.veins[idx].terminal.scroll(to)
+    b.panes[idx].vein.terminal.scroll(to)
     sync_active_cache(mut b)
     if was_current { restamp_search_group(mut b, idx) }
 }
@@ -646,15 +645,15 @@ priv fn show_search_result(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.P
     b.needs_redraw = true
     let .Some((id, row)) = b.search.target() else { return }
     let i = vein_index(b, id)
-    if i >= b.veins.len() { return }
+    if i >= b.panes.len() { return }
     focus_id(mut b, id, mut cmds)
-    b.search.bar_above = ichor.search.reveal(mut b.veins[i].terminal, row)
+    b.search.bar_above = ichor.search.reveal(mut b.panes[i].vein.terminal, row)
     sync_active_cache(mut b)
     // Focusing a pane inside a zoomed split resizes it to fill the window,
     // and that rewraps its rows. Certifying the old coordinates as current
     // would paint highlights over whatever the rewrap moved into those
     // cells, so rescan that pane instead of restamping it.
-    if ichor.search.group_matches_shape(b.search, id, b.veins[i].terminal) {
+    if ichor.search.group_matches_shape(b.search, id, b.panes[i].vein.terminal) {
         // Revealing a match scrolls, which changes the generation without
         // changing a single result coordinate.
         restamp_search_group(mut b, i)
@@ -693,7 +692,7 @@ priv fn rebuild_keeping_place(mut b: Body, reverse: bool) -> bool {
     } else {
         b.search.group_ids()
     }
-    b.search.rescan_stale(mut b.veins, b.vein_ids, b.active_vein)
+    b.search.rescan_stale(mut b.panes, b.active_vein)
     match move mark {
         .Some(m) => {
             let exact: bool = b.search.restore(m, reverse, prior.view_of())
@@ -739,11 +738,11 @@ priv fn refresh_search_if_stale(mut b: Body) {
 
 // Recheck on navigation, so continuous PTY output never scans history on every frame.
 priv fn search_changed(b: Body) -> bool {
-    if b.search.all && b.search.groups.len() != b.veins.len() { return true }
+    if b.search.all && b.search.groups.len() != b.panes.len() { return true }
     for g in b.search.groups {
         let i = vein_index(b, g.id)
-        if i >= b.veins.len() || (!b.search.all && i != b.active_vein) { return true }
-        if b.veins[i].terminal.generation != g.generation { return true }
+        if i >= b.panes.len() || (!b.search.all && i != b.active_vein) { return true }
+        if b.panes[i].vein.terminal.generation != g.generation { return true }
     }
     false
 }

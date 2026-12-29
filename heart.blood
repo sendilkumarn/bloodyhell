@@ -137,7 +137,7 @@ priv struct Notice {
 pub struct Body {
     pub search: ichor.search.Search = ichor.search.Search {},
     pub confirm: ichor.confirm.Confirm = ichor.confirm.Confirm {},
-    pub veins: Vec<ichor.vein.Vein>,
+    pub panes: Vec<Pane>,
     pub active_vein: u64,
     pub quick: bool = false,
     pub quick_visible: bool = true,
@@ -164,14 +164,8 @@ pub struct Body {
     pub clipboard_reads_denied: u64 = 0u64,
     pub should_quit: bool,
     pub needs_redraw: bool,
-    pub vein_caches: Vec<ichor.perfuse.PerfusionCache>,
-    pub vein_titles: Vec<str>,
-    pub vein_cwds: Vec<str>,
     pub image_cache: ichor.perfuse.ImageCache,
     pub now_ns: u64,
-    priv vein_ids: Vec<u64>,
-    priv vein_cursor_failed: Vec<bool>,
-    priv vein_flatline_start: Vec<Option<u64>>,
     priv pending_stops: Vec<u64> = Vec.new<u64>(),
     priv recent_vein_id: u64 = 0u64,
     /// When the open search last rescanned, so a flood of output cannot make
@@ -233,8 +227,8 @@ pub fn Body.new(
     veins.push(move first)
     let body: Body = Body.from_veins(move veins, marrow, serum)
     body.origin = origin.clone()
-    if !start.is_empty() && body.vein_cwds.len() > 0u64 && body.vein_cwds[0].is_empty() {
-        body.vein_cwds[0] = move start
+    if !start.is_empty() && body.panes.len() > 0u64 && body.panes[0].cwd.is_empty() {
+        body.panes[0].cwd = move start
     }
     move body
 }
@@ -242,28 +236,28 @@ pub fn Body.new(
 priv fn snapshot(b: Body) -> ichor.circulation.Snapshot needs { std.sys.Process } {
     let tabs: Vec<ichor.circulation.Tab> = Vec.new<ichor.circulation.Tab>()
     let i: u64 = 0u64
-    while i < b.veins.len() {
-        let cwd: str = ichor.circulation.local_directory(b.vein_cwds[i])
+    while i < b.panes.len() {
+        let cwd: str = ichor.circulation.local_directory(b.panes[i].cwd)
         if cwd.is_empty() { cwd = b.origin.start_directory("") }
         let text: str = if !b.marrow.tmux_path.is_empty() {
-            let id: u64 = b.vein_ids[i]
+            let id: u64 = b.panes[i].id
             let pane_args: [str; 5] = ["display-message", "-p", "-t", "=vein-$id:", "#{pane_current_path}"]
             if ichor.circulation.query(b.marrow, pane_args) is .Some(path) {
                 cwd = ichor.circulation.local_directory(path.trim())
             }
             let capture: [str; 6] = ["capture-pane", "-p", "-S", "-500", "-t", "=vein-$id:"]
             if b.marrow.save_session { ichor.circulation.query(b.marrow, capture) ?? "" } else { "" }
-        } else if !b.marrow.save_session || b.veins[i].terminal.is_alt_screen() {
+        } else if !b.marrow.save_session || b.panes[i].vein.terminal.is_alt_screen() {
             ""
         } else {
-            b.veins[i].terminal.format_plain(500u64)
+            b.panes[i].vein.terminal.format_plain(500u64)
         }
         tabs.push(ichor.circulation.Tab { cwd: move cwd, text: move text })
         i += 1u64
     }
     ichor.circulation.Snapshot {
         version: 1u64, active: b.active_vein, tabs: move tabs,
-        ids: b.vein_ids.clone(), layout: b.layout.save(b.vein_ids),
+        ids: b.pane_ids(), layout: b.layout.save(b.pane_ids()),
     }
 }
 
@@ -311,15 +305,27 @@ pub fn restore(
     let body: Body = Body.from_veins(move veins, m, ser)
     body.origin = origin.clone()
     body.next_vein_id = ids[ids.len() - 1u64] + 1u64
-    body.vein_ids = move ids
-    body.vein_cwds = move dirs
+    // The panes were built in the order the snapshot listed them, so the ids
+    // and directories it carried belong to them one for one.
+    for i in 0u64..body.panes.len() {
+        if i < ids.len() { body.panes[i].id = ids[i] }
+        if i < dirs.len() { body.panes[i].cwd = dirs[i].clone() }
+    }
     body.active_vein = active
-    body.layout = ichor.panes.restore(saved.layout, body.vein_ids)
-    body.layout.focus(body.vein_ids[active])
+    body.layout = ichor.panes.restore(saved.layout, body.pane_ids())
+    body.layout.focus(body.panes[active].id)
     body.clamp_from_pos = active_tab(body).to_f32()
     body.clamp_to_pos = active_tab(body).to_f32()
-    if body.layout.count() < body.veins.len() { resize_all_veins(mut body) }
+    if body.layout.count() < body.panes.len() { resize_all_veins(mut body) }
     move body
+}
+
+/// The panes' ids, in order. `panes.Layout` and the session snapshot both
+/// address panes by id, and neither has any business seeing a `Pane`.
+pub fn Body.pane_ids(b: Body) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(b.panes.len())
+    for pane in b.panes { out.push(pane.id) }
+    out
 }
 
 /// Construct organism state from pre-built veins (useful for headless testing
@@ -332,27 +338,17 @@ pub fn Body.from_veins(
     let palette: vt.Palette = serum.to_palette()
     let font_size: f32 = marrow.font_size
     let metrics: ichor.perfuse.CellMetrics = ichor.perfuse.fallback_cell_metrics(font_size)
-    let vein_caches: Vec<ichor.perfuse.PerfusionCache> = Vec.with_capacity(veins.len())
-    let vein_titles: Vec<str> = Vec.with_capacity(veins.len())
-    let vein_cwds: Vec<str> = Vec.with_capacity(veins.len())
-    let vein_ids: Vec<u64> = Vec.with_capacity(veins.len())
-    let vein_cursor_failed: Vec<bool> = Vec.with_capacity(veins.len())
-    let vein_flatline_start: Vec<Option<u64>> = Vec.with_capacity(veins.len())
-
+    let count: u64 = veins.len()
+    let panes: Vec<Pane> = Vec.with_capacity(count)
     let bleed_on: bool = marrow.motion.allows_effects()
-    let i: u64 = 0u64
-    while i < veins.len() {
+    let index: u64 = 0u64
+    veins.drain_with() { move v =>
         let cache: ichor.perfuse.PerfusionCache = ichor.perfuse.PerfusionCache.new()
-        let _ = cache.sync_and_clear(mut veins[i].terminal, palette, 0u64, bleed_on)
-        vein_caches.push(move cache)
-        vein_titles.push(veins[i].terminal.title())
-        vein_cwds.push(veins[i].terminal.cwd())
-        vein_ids.push(i + 1u64)
-        vein_cursor_failed.push(false)
-        vein_flatline_start.push(.None)
-        i += 1u64
+        let _ = cache.sync_and_clear(mut v.terminal, palette, 0u64, bleed_on)
+        index += 1u64
+        panes.push(Pane.new(move v, index, move cache))
     }
-    let next_vein_id: u64 = veins.len() + 1u64
+    let next_vein_id: u64 = count + 1u64
 
     let initial_alpha: f32 = if marrow.motion.allows_systole() && marrow.cursor_blink {
         ichor.perfuse.systole_alpha(0u64)
@@ -360,10 +356,12 @@ pub fn Body.from_veins(
         1.0f32
     }
 
-    let layout: ichor.panes.Layout = ichor.panes.restore("", vein_ids)
+    let ids: Vec<u64> = Vec.with_capacity(panes.len())
+    for pane in panes { ids.push(pane.id) }
+    let layout: ichor.panes.Layout = ichor.panes.restore("", ids)
     Body {
         layout: move layout,
-        veins: move veins,
+        panes: move panes,
         active_vein: 0u64,
         marrow: marrow.clone(),
         palette: move palette,
@@ -379,14 +377,8 @@ pub fn Body.from_veins(
         clipboard: "",
         should_quit: false,
         needs_redraw: true,
-        vein_caches: move vein_caches,
-        vein_titles: move vein_titles,
-        vein_cwds: move vein_cwds,
         image_cache: ichor.perfuse.ImageCache.new(),
         now_ns: 0u64,
-        vein_ids: move vein_ids,
-        vein_cursor_failed: move vein_cursor_failed,
-        vein_flatline_start: move vein_flatline_start,
         next_vein_id,
         pointer: ichor.pulse.PointerState.new(),
         host_metrics: .None,
@@ -409,11 +401,11 @@ pub fn Body.from_veins(
 
 /// Active window title following the active vein's title (falling back to `"ichor"`).
 pub fn Body.window_title(b: Body) -> str {
-    if b.active_vein < b.veins.len() {
-        if b.active_vein < b.vein_titles.len() && !b.vein_titles[b.active_vein].is_empty() {
-            return b.vein_titles[b.active_vein].clone()
+    if b.active_vein < b.panes.len() {
+        if b.active_vein < b.panes.len() && !b.panes[b.active_vein].title.is_empty() {
+            return b.panes[b.active_vein].title.clone()
         }
-        let term_title: str = b.veins[b.active_vein].terminal.title()
+        let term_title: str = b.panes[b.active_vein].vein.terminal.title()
         if !term_title.is_empty() {
             return move term_title
         }
@@ -423,11 +415,11 @@ pub fn Body.window_title(b: Body) -> str {
 
 /// Display label for vein `idx` in the vein bar.
 pub fn Body.vein_title(b: Body, idx: u64) -> str {
-    if idx < b.vein_titles.len() && !b.vein_titles[idx].is_empty() {
-        return b.vein_titles[idx].clone()
+    if idx < b.panes.len() && !b.panes[idx].title.is_empty() {
+        return b.panes[idx].title.clone()
     }
-    if idx < b.veins.len() {
-        let t: str = b.veins[idx].terminal.title()
+    if idx < b.panes.len() {
+        let t: str = b.panes[idx].vein.terminal.title()
         if !t.is_empty() {
             return move t
         }
@@ -462,17 +454,17 @@ pub fn Body.systole_active(b: Body) -> bool {
     if !b.marrow.motion.allows_systole() || !b.focused || !b.marrow.cursor_blink {
         return false
     }
-    if b.active_vein >= b.veins.len() {
+    if b.active_vein >= b.panes.len() {
         return false
     }
-    let cur: vt.Cursor = b.veins[b.active_vein].terminal.cursor()
+    let cur: vt.Cursor = b.panes[b.active_vein].vein.terminal.cursor()
     cur.visible && cur.blink
 }
 
 /// True when the active vein's most recent finished OSC 133 command reported a
 /// non-zero exit code and the next command has not yet begun.
 pub fn Body.cursor_failed(b: Body) -> bool {
-    b.active_vein < b.vein_cursor_failed.len() && b.vein_cursor_failed[b.active_vein]
+    b.active_vein < b.panes.len() && b.panes[b.active_vein].cursor_failed
 }
 
 /// Effective cursor colour for the active vein (`serum.venous` while failed,
@@ -496,10 +488,10 @@ pub fn Body.cursor_color_override(b: Body) -> Option<vt.Rgb> {
 
 /// True when the active vein is currently within its 600 ms Flatline hold under `motion = full`.
 pub fn Body.flatline_active(b: Body) -> bool {
-    if !b.marrow.motion.allows_effects() || b.active_vein >= b.vein_flatline_start.len() {
+    if !b.marrow.motion.allows_effects() || b.active_vein >= b.panes.len() {
         return false
     }
-    match b.vein_flatline_start[b.active_vein] {
+    match b.panes[b.active_vein].flatline_start {
         .Some(t0) => ichor.perfuse.elapsed_ns_since(b.now_ns, t0) < ichor.perfuse.FLATLINE_DURATION_NS,
         .None => false,
     }
@@ -511,16 +503,16 @@ pub fn Body.cursor_alpha(b: Body) -> f32 {
     let pulse_mode: ichor.perfuse.CursorPulseMode = if !b.focused {
         .Unfocused
     } else if b.marrow.cursor_blink
-        && (b.active_vein >= b.veins.len() || b.veins[b.active_vein].terminal.cursor().blink)
+        && (b.active_vein >= b.panes.len() || b.panes[b.active_vein].vein.terminal.cursor().blink)
     {
         .FocusedBeating
     } else {
         .FocusedSteady
     }
     let flatline_el: Option<u64> = if b.marrow.motion.allows_effects()
-        && b.active_vein < b.vein_flatline_start.len()
+        && b.active_vein < b.panes.len()
     {
-        match b.vein_flatline_start[b.active_vein] {
+        match b.panes[b.active_vein].flatline_start {
             .Some(t0) => .Some(ichor.perfuse.elapsed_ns_since(b.now_ns, t0)),
             .None => .None,
         }
@@ -588,8 +580,8 @@ pub fn Body.clamp_position(b: Body) -> f32 {
 pub fn Body.has_active_bleed(b: Body) -> bool {
     if !b.marrow.motion.allows_effects() { return false }
     let tab = active_tab(b)
-    for i in 0u64..b.vein_caches.len() {
-        if b.vein_caches[i].has_active_bleed() && b.layout.tab(b.vein_ids[i]) == tab { return true }
+    for i in 0u64..b.panes.len() {
+        if b.panes[i].cache.has_active_bleed() && b.layout.tab(b.panes[i].id) == tab { return true }
     }
     false
 }
@@ -644,10 +636,10 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
             }
         }
         let fi: u64 = 0u64
-        while fi < b.vein_flatline_start.len() {
-            if b.vein_flatline_start[fi] is .Some(t0) {
+        while fi < b.panes.len() {
+            if b.panes[fi].flatline_start is .Some(t0) {
                 if ichor.perfuse.elapsed_ns_since(b.now_ns, t0) >= ichor.perfuse.FLATLINE_DURATION_NS {
-                    b.vein_flatline_start[fi] = .None
+                    b.panes[fi].flatline_start = .None
                     if fi == b.active_vein {
                         b.systole_epoch_ns = t0.wrapping_add(ichor.perfuse.FLATLINE_DURATION_NS)
                         b.systole_phase_bias_ns = 0u64
@@ -658,8 +650,8 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
             fi += 1u64
         }
         let tab = active_tab(b)
-        for i in 0u64..b.vein_caches.len() {
-            if b.vein_caches[i].prune_bleed(b.now_ns) && b.layout.tab(b.vein_ids[i]) == tab { changed = true }
+        for i in 0u64..b.panes.len() {
+            if b.panes[i].cache.prune_bleed(b.now_ns) && b.layout.tab(b.panes[i].id) == tab { changed = true }
         }
     }
 
@@ -679,8 +671,8 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
 
 /// Stable monotonic ID of the active vein (or `0` when no veins are open).
 pub fn Body.active_vein_id(b: Body) -> u64 {
-    if b.active_vein < b.vein_ids.len() {
-        b.vein_ids[b.active_vein]
+    if b.active_vein < b.panes.len() {
+        b.panes[b.active_vein].id
     } else {
         0u64
     }
@@ -694,7 +686,7 @@ pub fn Body.add_vein(
     append_vein(mut b, move v, .None)
 }
 
-/// Install a shell in the parallel caches and its final layout in one step.
+/// Install a shell as a pane, with its final place in the layout, in one step.
 priv fn append_vein(
     mut b: Body,
     move v: ichor.vein.Vein,
@@ -702,29 +694,21 @@ priv fn append_vein(
 ) needs { pty.PtySys } {
     let source = b.active_vein_id()
     let prev_pos: f32 = b.clamp_position()
-    let had_multiple: bool = b.veins.len() > 0u64
-    let title: str = v.terminal.title()
-    let cwd: str = v.terminal.cwd()
+    let had_multiple: bool = b.panes.len() > 0u64
     let cache: ichor.perfuse.PerfusionCache = ichor.perfuse.PerfusionCache.new()
     let _ = cache.sync_and_clear(mut v.terminal, b.palette, b.now_ns, b.marrow.motion.allows_effects())
 
     let vid: u64 = b.next_vein_id
     b.next_vein_id += 1u64
     b.recent_vein_id = b.active_vein_id()
-    b.veins.push(move v)
-    b.vein_caches.push(move cache)
-    b.vein_titles.push(move title)
-    b.vein_cwds.push(move cwd)
-    b.vein_ids.push(vid)
+    b.panes.push(Pane.new(move v, vid, move cache))
     if split is .Some(side) {
         b.layout.split(source, vid, side)
     } else {
         b.layout.add(vid)
     }
     b.dragging = .None
-    b.vein_cursor_failed.push(false)
-    b.vein_flatline_start.push(.None)
-    let next_idx: u64 = b.veins.len() - 1u64
+    let next_idx: u64 = b.panes.len() - 1u64
     b.active_vein = next_idx
     if b.marrow.motion.allows_effects() && had_multiple && split.is_none() {
         b.clamp_from_pos = prev_pos
@@ -758,8 +742,8 @@ pub fn Body.pump_all(
     // neighbour to active. A clipboard write that neighbour queued while it was
     // still in the background must not be let through on the strength of a
     // promotion the user has not even seen yet.
-    let focused_id: Option<u64> = if b.focused && b.active_vein < b.vein_ids.len() {
-        .Some(b.vein_ids[b.active_vein])
+    let focused_id: Option<u64> = if b.focused && b.active_vein < b.panes.len() {
+        .Some(b.panes[b.active_vein].id)
     } else {
         .None
     }
@@ -775,39 +759,39 @@ pub fn Body.pump_all(
     }
 
     let drained: u64 = 0u64
-    while i < b.veins.len() {
+    while i < b.panes.len() {
         // Queued input before new output: the child is most likely to have room
         // right after it has read, and this is the cadence the PTY wakes us on.
-        let flushed: Result<u64, ichor.vein.WriteError> = b.veins[i].flush_out()
+        let flushed: Result<u64, ichor.vein.WriteError> = b.panes[i].vein.flush_out()
         if flushed is .Ok(moved) {
             drained += moved
         }
         report_write(mut b, "input", flushed)
 
-        let n: u64 = b.veins[i].pump()
+        let n: u64 = b.panes[i].vein.pump()
         if n > 0u64 {
             any_bytes = true
         }
 
-        let symptoms: Vec<ichor.vein.Symptom> = b.veins[i].drain()
+        let symptoms: Vec<ichor.vein.Symptom> = b.panes[i].vein.drain()
         // `drain` answers the child's own queries. A refused reply leaves the
         // program that asked waiting, so say so rather than let it look like a
         // hang with no cause.
-        if b.veins[i].take_reply_failure() is .Some(e) {
+        if b.panes[i].vein.take_reply_failure() is .Some(e) {
             report_write(mut b, "terminal reply", .Err(e))
         }
         let flatlined: bool = false
         for sym in move symptoms {
             match move sym {
                 .Titled(title) => {
-                    if i < b.vein_titles.len() {
-                        b.vein_titles[i] = move title
+                    if i < b.panes.len() {
+                        b.panes[i].title = move title
                     }
                     any_visual = true
                 },
                 .Cwd(cwd) => {
-                    if i < b.vein_cwds.len() {
-                        b.vein_cwds[i] = move cwd
+                    if i < b.panes.len() {
+                        b.panes[i].cwd = move cwd
                     }
                 },
                 .Palpitation => {
@@ -819,7 +803,7 @@ pub fn Body.pump_all(
                 },
                 .Transfusion(req) => {
                     let from_focused: bool = if focused_id is .Some(fid) {
-                        i < b.vein_ids.len() && b.vein_ids[i] == fid
+                        i < b.panes.len() && b.panes[i].id == fid
                     } else {
                         false
                     }
@@ -842,9 +826,9 @@ pub fn Body.pump_all(
             continue
         }
 
-        if i < b.vein_caches.len() {
-            if b.vein_caches[i].sync_and_clear(
-                mut b.veins[i].terminal,
+        if i < b.panes.len() {
+            if b.panes[i].cache.sync_and_clear(
+                mut b.panes[i].vein.terminal,
                 b.palette,
                 b.now_ns,
                 b.marrow.motion.allows_effects(),
@@ -854,8 +838,8 @@ pub fn Body.pump_all(
                 }
             }
         }
-        if i == b.active_vein && i < b.vein_ids.len() {
-            if b.image_cache.vein_needs_sync(b.vein_ids[i], b.veins[i].terminal) {
+        if i == b.active_vein && i < b.panes.len() {
+            if b.image_cache.vein_needs_sync(b.panes[i].id, b.panes[i].vein.terminal) {
                 any_visual = true
             }
         }
@@ -892,8 +876,8 @@ pub fn Body.notice_text(b: Body) -> Option<str> {
 
 /// True while any vein still owes its child bytes the PTY would not take.
 pub fn Body.has_pending_out(b: Body) -> bool {
-    for i in 0u64..b.veins.len() {
-        if b.veins[i].pending_out() > 0u64 {
+    for i in 0u64..b.panes.len() {
+        if b.panes[i].vein.pending_out() > 0u64 {
             return true
         }
     }
@@ -972,9 +956,9 @@ priv fn report_write(
 
 /// Consume `Body` and cleanly clamp every live vein's PTY.
 pub fn Body.clamp_all(move b: Body) needs { pty.PtySys, std.os.Libc } {
-    let Body { veins, .. } = move b
-    veins.drain_with() { move v =>
-        let _ = v.close()
+    let Body { panes, .. } = move b
+    panes.drain_with() { move p =>
+        let _ = p.vein.close()
     }
 }
 
@@ -989,7 +973,7 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
         draw_vein_bar(b, mut v, base_bg_ui, fg_ui)
 
         v.stack(TERMINAL_KEY, ui.Box.fill().with_style(root_style)) { mut v =>
-            if b.active_vein < b.veins.len() && b.active_vein < b.vein_caches.len() {
+            if b.active_vein < b.panes.len() {
                 let faces: ichor.perfuse.FontFaces = b.font_faces()
                 let measured: ichor.perfuse.CellMetrics = ichor.perfuse.measure_cell_metrics(
                     mut v,
@@ -1018,7 +1002,7 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                 let clip = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
                 for pane in frame.panes {
                     let idx = vein_index(b, pane.id)
-                    if idx >= b.veins.len() { continue }
+                    if idx >= b.panes.len() { continue }
                     let area = pane.rect
                     let pad = ui.Insets {
                         left: area.x, top: area.y,
@@ -1047,8 +1031,8 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                             }
                             ichor.perfuse.draw_viewport_cached_with_images(
                                 mut v,
-                                b.vein_caches[idx],
-                                b.veins[idx].terminal,
+                                b.panes[idx].cache,
+                                b.panes[idx].vein.terminal,
                                 b.palette,
                                 opts,
                                 b.image_cache,
@@ -1056,7 +1040,7 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                             )
                             if b.search.open {
                                 v.col("matches", ui.Box.fill()) { mut v =>
-                                    ichor.search.highlight(mut v, b.search, pane.id, b.veins[idx].terminal, opts, fg_ui)
+                                    ichor.search.highlight(mut v, b.search, pane.id, b.panes[idx].vein.terminal, opts, fg_ui)
                                 }
                             }
                         }
@@ -1165,14 +1149,14 @@ pub fn on(
         },
         .SwitchVein(idx) => {
             if swallow_while_open(mut b, mut cmds) { return }
-            if idx < b.veins.len() && idx != b.active_vein {
+            if idx < b.panes.len() && idx != b.active_vein {
                 switch_active_vein(mut b, idx, mut cmds)
             }
         },
         .ClampVeinAt(idx) => {
             if swallow_while_open(mut b, mut cmds) { return }
-            if idx < b.vein_ids.len() {
-                request_close(mut b, .Pane(b.vein_ids[idx]), mut cmds)
+            if idx < b.panes.len() {
+                request_close(mut b, .Pane(b.panes[idx].id), mut cmds)
             }
         },
         .TransfuseText(text) => {
@@ -1290,8 +1274,8 @@ pub fn shell(b: Body, mut sh: ui.app.Shell<ui.app.Main, Signal>) {
     sh.on_close(Signal.WindowCloseRequested)
 
     let i: u64 = 0u64
-    while i < b.veins.len() {
-        if b.veins[i].wait_handle() is .Some(handle) {
+    while i < b.panes.len() {
+        if b.panes[i].vein.wait_handle() is .Some(handle) {
             if handle is .PosixFd(fd) {
                 sh.fd(fd, Signal.Pump)
             }
@@ -1318,8 +1302,8 @@ pub fn shell(b: Body, mut sh: ui.app.Shell<ui.app.Main, Signal>) {
 /// puts the whole loop back on the fast poll. The alternative, polling only
 /// that vein, needs a per-vein timer the shell does not offer.
 pub fn Body.all_veins_pollable(b: Body) -> bool {
-    for v in b.veins {
-        match v.wait_handle() {
+    for pane in b.panes {
+        match pane.vein.wait_handle() {
             .Some(handle) => {
                 if !(handle is .PosixFd) { return false }
             },
@@ -1514,10 +1498,10 @@ priv fn step_runner_turn(
                 let leased: Option<ui.app.WindowSlot<ui.app.Main, Signal>> = r.take_slot(slot)
                 if move leased is .Some(lw) {
                     defer r.restore_slot(slot, move lw)
-                    if b.active_vein < b.veins.len() && b.active_vein < b.vein_ids.len() {
+                    if b.active_vein < b.panes.len() {
                         b.image_cache.sync_vein_window(
-                            b.vein_ids[b.active_vein],
-                            b.veins[b.active_vein].terminal,
+                            b.panes[b.active_vein].id,
+                            b.panes[b.active_vein].vein.terminal,
                             mut lw.sh,
                         )
                     } else if b.image_cache.has_pending_releases() {
@@ -1785,11 +1769,11 @@ priv fn dispatch_pulse(
     ev: ui.InputEvent,
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    if b.active_vein >= b.veins.len() {
+    if b.active_vein >= b.panes.len() {
         return
     }
     let imp: ichor.pulse.Impulse = ichor.pulse.handle_input_event(
-        b.veins[b.active_vein].terminal,
+        b.panes[b.active_vein].vein.terminal,
         ev,
         pulse_grid_metrics(b),
         b.marrow.option_as_alt,
@@ -1801,7 +1785,7 @@ priv fn dispatch_pulse(
             handle_reflex(mut b, reflex, mut cmds)
         },
         .Bytes(bytes) => {
-            if b.veins[b.active_vein].terminal.viewport_offset() > 0u64 {
+            if b.panes[b.active_vein].vein.terminal.viewport_offset() > 0u64 {
                 scroll_active(mut b, .Bottom)
             }
             if b.marrow.motion.allows_systole() {
@@ -1809,7 +1793,7 @@ priv fn dispatch_pulse(
                 b.systole_phase_bias_ns = ichor.perfuse.SYSTOLE_UPSTROKE_NS
                 b.last_cursor_alpha = ichor.perfuse.SYSTOLE_PEAK_ALPHA
             }
-            let sent: Result<u64, ichor.vein.WriteError> = b.veins[b.active_vein].write(bytes.view_of())
+            let sent: Result<u64, ichor.vein.WriteError> = b.panes[b.active_vein].vein.write(bytes.view_of())
             report_write(mut b, "keystroke", sent)
             b.needs_redraw = true
         },
@@ -1826,7 +1810,7 @@ priv fn dispatch_pointer_down(
     mods: ui.Mods,
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    if b.active_vein >= b.veins.len() {
+    if b.active_vein >= b.panes.len() {
         return
     }
     // Cmd+click opens a link whatever else is going on, including while a
@@ -1835,7 +1819,7 @@ priv fn dispatch_pointer_down(
     if button is .Left && mods.cmd && open_link_at(mut b, x, y) {
         return
     }
-    let tracking_active: bool = !(b.veins[b.active_vein].terminal.modes().mouse_tracking is .None)
+    let tracking_active: bool = !(b.panes[b.active_vein].vein.terminal.modes().mouse_tracking is .None)
     if tracking_active {
         dispatch_pulse(mut b, make_input_event(.Down { button, clicks }, x, y, mods), mut cmds)
         return
@@ -1857,13 +1841,13 @@ priv fn dispatch_pointer_down(
             b.selection_anchor = pt
             b.selection_kind = kind
             if clicks >= 2u32 {
-                b.veins[b.active_vein].terminal.set_selection(vt.Selection {
+                b.panes[b.active_vein].vein.terminal.set_selection(vt.Selection {
                     anchor: pt,
                     focus: pt,
                     kind,
                 })
             } else {
-                b.veins[b.active_vein].terminal.clear_selection()
+                b.panes[b.active_vein].vein.terminal.clear_selection()
             }
             b.needs_redraw = true
         }
@@ -1877,10 +1861,10 @@ priv fn dispatch_pointer_move(
     mods: ui.Mods,
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    if b.active_vein >= b.veins.len() {
+    if b.active_vein >= b.panes.len() {
         return
     }
-    let tracking_active: bool = !(b.veins[b.active_vein].terminal.modes().mouse_tracking is .None)
+    let tracking_active: bool = !(b.panes[b.active_vein].vein.terminal.modes().mouse_tracking is .None)
     if tracking_active {
         dispatch_pulse(mut b, make_input_event(.Move, x, y, mods), mut cmds)
         return
@@ -1888,7 +1872,7 @@ priv fn dispatch_pointer_move(
 
     if b.selecting && b.pointer.held_button == .Some(.Left) {
         if point_to_abs_cell(b, x, y) is .Some(pt) {
-            b.veins[b.active_vein].terminal.set_selection(vt.Selection {
+            b.panes[b.active_vein].vein.terminal.set_selection(vt.Selection {
                 anchor: b.selection_anchor,
                 focus: pt,
                 kind: b.selection_kind,
@@ -1906,10 +1890,10 @@ priv fn dispatch_pointer_up(
     mods: ui.Mods,
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    if b.active_vein >= b.veins.len() {
+    if b.active_vein >= b.panes.len() {
         return
     }
-    let tracking_active: bool = !(b.veins[b.active_vein].terminal.modes().mouse_tracking is .None)
+    let tracking_active: bool = !(b.panes[b.active_vein].vein.terminal.modes().mouse_tracking is .None)
     if tracking_active {
         dispatch_pulse(mut b, make_input_event(.Up { button }, x, y, mods), mut cmds)
         return
@@ -1932,11 +1916,11 @@ priv fn dispatch_wheel(
     mods: ui.Mods,
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    if b.active_vein >= b.veins.len() {
+    if b.active_vein >= b.panes.len() {
         return
     }
     let imp: ichor.pulse.Impulse = ichor.pulse.handle_input_event(
-        b.veins[b.active_vein].terminal,
+        b.panes[b.active_vein].vein.terminal,
         make_input_event(.Wheel { dx, dy, precise }, x, y, mods),
         pulse_grid_metrics(b),
         b.marrow.option_as_alt,
@@ -1946,12 +1930,12 @@ priv fn dispatch_wheel(
     match move imp {
         .Reflex(reflex) => handle_reflex(mut b, reflex, mut cmds),
         .Bytes(bytes) => {
-            let sent: Result<u64, ichor.vein.WriteError> = b.veins[b.active_vein].write(bytes.view_of())
+            let sent: Result<u64, ichor.vein.WriteError> = b.panes[b.active_vein].vein.write(bytes.view_of())
             report_write(mut b, "mouse report", sent)
             b.needs_redraw = true
         },
         .None => {
-            if !b.veins[b.active_vein].terminal.is_alt_screen() && std.f32.is_finite(dy) && dy != 0.0f32 {
+            if !b.panes[b.active_vein].vein.terminal.is_alt_screen() && std.f32.is_finite(dy) && dy != 0.0f32 {
                 // dy < 0 scrolls up into the clot (+delta); dy > 0 scrolls down (-delta).
                 let delta: i64 = if dy < 0.0f32 { WHEEL_SCROLL_LINES } else { 0i64 - WHEEL_SCROLL_LINES }
                 scroll_active(mut b, .Delta(delta))
@@ -1977,7 +1961,7 @@ priv fn handle_reflex(
             draw_new_vein(mut b, mut cmds)
         },
         .Clamp => {
-            if b.active_vein < b.veins.len() {
+            if b.active_vein < b.panes.len() {
                 request_close(mut b, .Pane(b.active_vein_id()), mut cmds)
             } else {
                 b.should_quit = true
@@ -2025,75 +2009,75 @@ priv fn handle_reflex(
             set_font_size(mut b, b.marrow.font_size)
         },
         .ScrollPageUp => {
-            if b.active_vein < b.veins.len() {
+            if b.active_vein < b.panes.len() {
                 scroll_active(mut b, .PageUp)
                 b.needs_redraw = true
             }
         },
         .ScrollPageDown => {
-            if b.active_vein < b.veins.len() {
+            if b.active_vein < b.panes.len() {
                 scroll_active(mut b, .PageDown)
                 b.needs_redraw = true
             }
         },
         .ScrollToTop => {
-            if b.active_vein < b.veins.len() {
+            if b.active_vein < b.panes.len() {
                 scroll_active(mut b, .Top)
                 b.needs_redraw = true
             }
         },
         .ScrollToBottom => {
-            if b.active_vein < b.veins.len() {
-                b.veins[b.active_vein].terminal.scroll(.Bottom)
+            if b.active_vein < b.panes.len() {
+                b.panes[b.active_vein].vein.terminal.scroll(.Bottom)
                 sync_active_cache(mut b)
                 b.needs_redraw = true
             }
         },
         .PrevPrompt => {
-            if b.active_vein < b.veins.len() {
-                if ichor.vein.jump_prev_prompt(mut b.veins[b.active_vein].terminal) {
+            if b.active_vein < b.panes.len() {
+                if ichor.vein.jump_prev_prompt(mut b.panes[b.active_vein].vein.terminal) {
                     sync_active_cache(mut b)
                     b.needs_redraw = true
                 }
             }
         },
         .NextPrompt => {
-            if b.active_vein < b.veins.len() {
-                if ichor.vein.jump_next_prompt(mut b.veins[b.active_vein].terminal) {
+            if b.active_vein < b.panes.len() {
+                if ichor.vein.jump_next_prompt(mut b.panes[b.active_vein].vein.terminal) {
                     sync_active_cache(mut b)
                     b.needs_redraw = true
                 }
             }
         },
         .SelectAll => {
-            if b.active_vein < b.veins.len() {
+            if b.active_vein < b.panes.len() {
                 b.selecting = false
-                select_rows(mut b.veins[b.active_vein].terminal, true)
+                select_rows(mut b.panes[b.active_vein].vein.terminal, true)
                 b.needs_redraw = true
             }
         },
         .CopyViewport => {
-            if b.active_vein < b.veins.len() {
-                let prior: Option<vt.Selection> = b.veins[b.active_vein].terminal.selection()
-                select_rows(mut b.veins[b.active_vein].terminal, false)
+            if b.active_vein < b.panes.len() {
+                let prior: Option<vt.Selection> = b.panes[b.active_vein].vein.terminal.selection()
+                select_rows(mut b.panes[b.active_vein].vein.terminal, false)
                 aspirate_active(mut b)
                 match prior {
-                    .Some(sel) => b.veins[b.active_vein].terminal.set_selection(sel),
-                    .None => b.veins[b.active_vein].terminal.clear_selection(),
+                    .Some(sel) => b.panes[b.active_vein].vein.terminal.set_selection(sel),
+                    .None => b.panes[b.active_vein].vein.terminal.clear_selection(),
                 }
             }
         },
         .SelectLastOutput => {
-            if b.active_vein < b.veins.len() {
-                if ichor.vein.select_last_command_output(mut b.veins[b.active_vein].terminal).is_some() {
+            if b.active_vein < b.panes.len() {
+                if ichor.vein.select_last_command_output(mut b.panes[b.active_vein].vein.terminal).is_some() {
                     aspirate_active(mut b)
                     b.needs_redraw = true
                 }
             }
         },
         .Flush => {
-            if b.active_vein < b.veins.len() {
-                b.veins[b.active_vein].terminal.clear_scrollback()
+            if b.active_vein < b.panes.len() {
+                b.panes[b.active_vein].vein.terminal.clear_scrollback()
                 sync_active_cache(mut b)
                 b.needs_redraw = true
             }
@@ -2115,7 +2099,7 @@ priv fn draw_new_vein(
     )
     // A new tab opens where the pane it was drawn from is, exactly as a split
     // does, and where a fresh shell would open when that is unknown.
-    let known = if b.active_vein < b.vein_cwds.len() { b.vein_cwds[b.active_vein].clone() } else { "" }
+    let known = if b.active_vein < b.panes.len() { b.panes[b.active_vein].cwd.clone() } else { "" }
     let cwd = b.origin.openable_start_directory(known)
     let spawned: Result<ichor.vein.Vein, std.sys.IoError> = try {
         ichor.circulation.spawn_tab(b.marrow, grid, cwd, b.next_vein_id, false)?
@@ -2128,7 +2112,7 @@ priv fn draw_new_vein(
                 v.resize_with_pixels(grid.rows, grid.cols, .Some(vt.PixelSize { width: px_w, height: px_h }))
             }
             b.add_vein(move v)
-            b.vein_cwds[b.active_vein] = move cwd
+            b.panes[b.active_vein].cwd = move cwd
             cmds.focus(terminal_view_id())
         },
         .Err(_) => {},
@@ -2141,73 +2125,31 @@ priv fn clamp_vein_at(
     explicit: bool,
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    if idx >= b.veins.len() {
+    if idx >= b.panes.len() {
         return
     }
     retarget_confirm_before_close(mut b, idx)
-    let was_split = b.layout.count() < b.veins.len()
+    let was_split = b.layout.count() < b.panes.len()
     let closing_active = idx == b.active_vein
-    let fallback = b.layout.close(b.vein_ids[idx])
+    let fallback = b.layout.close(b.panes[idx].id)
     b.dragging = .None
 
     try {
-        let v: ichor.vein.Vein = b.veins.remove(idx)?
-        let _ = v.close()
+        let pane: Pane = b.panes.remove(idx)?
+        if explicit && !b.marrow.tmux_path.is_empty() { b.pending_stops.push(pane.id) }
+        b.image_cache.evict_vein(pane.id)
+        let _ = pane.vein.close()
     } catch {
         std.NotFound => {
-            std.sys.Stdio.eprintln("ichor: failed to clamp vein $idx: vein index out of bounds")
+            std.sys.Stdio.eprintln("ichor: failed to clamp vein $idx: pane index out of bounds")
             return
-        },
-    }
-    try {
-        let _ = b.vein_caches.remove(idx)?
-    } catch {
-        std.NotFound => {
-            std.sys.Stdio.eprintln("ichor: failed to remove perfusion cache for vein $idx")
-        },
-    }
-    try {
-        let _ = b.vein_titles.remove(idx)?
-    } catch {
-        std.NotFound => {
-            std.sys.Stdio.eprintln("ichor: failed to remove title entry for vein $idx")
-        },
-    }
-    try {
-        let _ = b.vein_cwds.remove(idx)?
-    } catch {
-        std.NotFound => {
-            std.sys.Stdio.eprintln("ichor: failed to remove cwd entry for vein $idx")
-        },
-    }
-    try {
-        let vid: u64 = b.vein_ids.remove(idx)?
-        if explicit && !b.marrow.tmux_path.is_empty() { b.pending_stops.push(vid) }
-        b.image_cache.evict_vein(vid)
-    } catch {
-        std.NotFound => {
-            std.sys.Stdio.eprintln("ichor: failed to remove image cache state for vein $idx")
-        },
-    }
-    try {
-        let _ = b.vein_cursor_failed.remove(idx)?
-    } catch {
-        std.NotFound => {
-            std.sys.Stdio.eprintln("ichor: failed to remove cursor failure state for vein $idx")
-        },
-    }
-    try {
-        let _ = b.vein_flatline_start.remove(idx)?
-    } catch {
-        std.NotFound => {
-            std.sys.Stdio.eprintln("ichor: failed to remove flatline state for vein $idx")
         },
     }
 
     b.selecting = false
     b.pointer.reset()
 
-    if b.veins.len() == 0u64 {
+    if b.panes.len() == 0u64 {
         b.active_vein = 0u64
         b.clamp_from_pos = 0.0f32
         b.clamp_to_pos = 0.0f32
@@ -2221,8 +2163,8 @@ priv fn clamp_vein_at(
         b.active_vein = vein_index(b, fallback)
     } else if idx < b.active_vein {
         b.active_vein -= 1u64
-    } else if b.active_vein >= b.veins.len() {
-        b.active_vein = b.veins.len() - 1u64
+    } else if b.active_vein >= b.panes.len() {
+        b.active_vein = b.panes.len() - 1u64
     }
     b.clamp_from_pos = active_tab(b).to_f32()
     b.clamp_to_pos = active_tab(b).to_f32()
@@ -2261,7 +2203,7 @@ priv fn resize_all_veins(mut b: Body) needs { pty.PtySys } {
         let frame = pane_frame(b, b.layout.selected(tab))
         for pane in frame.panes {
             let i = vein_index(b, pane.id)
-            if i >= b.veins.len() { continue }
+            if i >= b.panes.len() { continue }
             let grid = ichor.perfuse.derive_grid_size(pane.rect.w, pane.rect.h, b.marrow.window_padding, b.metrics)
             let px_w: u32 = std.f32.floor(grid.cols.to_f32() * b.metrics.cell_width * b.scale).to_u32_sat()
             let px_h: u32 = std.f32.floor(grid.rows.to_f32() * b.metrics.cell_height * b.scale).to_u32_sat()
@@ -2270,10 +2212,10 @@ priv fn resize_all_veins(mut b: Body) needs { pty.PtySys } {
             } else {
                 .None
             }
-            b.veins[i].resize_with_pixels(grid.rows, grid.cols, px)
-            if i < b.vein_caches.len() {
-                let _ = b.vein_caches[i].sync_and_clear(
-                    mut b.veins[i].terminal,
+            b.panes[i].vein.resize_with_pixels(grid.rows, grid.cols, px)
+            if i < b.panes.len() {
+                let _ = b.panes[i].cache.sync_and_clear(
+                    mut b.panes[i].vein.terminal,
                     b.palette,
                     b.now_ns,
                     b.marrow.motion.allows_effects(),
@@ -2289,16 +2231,16 @@ priv fn switch_active_vein(
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys } {
     let from_pos: f32 = b.clamp_position()
-    let was_zoomed = b.layout.maximized(b.layout.selected(b.layout.tab(b.vein_ids[next_idx])))
+    let was_zoomed = b.layout.maximized(b.layout.selected(b.layout.tab(b.panes[next_idx].id)))
     let prev_active: u64 = b.active_vein
     if next_idx != prev_active {
         b.recent_vein_id = b.active_vein_id()
     }
     b.active_vein = next_idx
-    b.layout.focus(b.vein_ids[next_idx])
+    b.layout.focus(b.panes[next_idx].id)
     b.dragging = .None
     if was_zoomed { resize_all_veins(mut b) }
-    if b.marrow.motion.allows_effects() && b.veins.len() > 1u64 && next_idx != prev_active {
+    if b.marrow.motion.allows_effects() && b.panes.len() > 1u64 && next_idx != prev_active {
         b.clamp_from_pos = from_pos
         b.clamp_to_pos = active_tab(b).to_f32()
         b.clamp_start_ns = .Some(b.now_ns)
@@ -2315,9 +2257,9 @@ priv fn switch_active_vein(
 }
 
 priv fn sync_active_cache(mut b: Body) {
-    if b.active_vein < b.veins.len() && b.active_vein < b.vein_caches.len() {
-        let _ = b.vein_caches[b.active_vein].sync_and_clear(
-            mut b.veins[b.active_vein].terminal,
+    if b.active_vein < b.panes.len() {
+        let _ = b.panes[b.active_vein].cache.sync_and_clear(
+            mut b.panes[b.active_vein].vein.terminal,
             b.palette,
             b.now_ns,
             b.marrow.motion.allows_effects(),
@@ -2344,10 +2286,10 @@ priv fn handle_focus_change(mut b: Body, focused: bool) needs { pty.PtySys, std.
         b.pointer.reset()
         b.selecting = false
     }
-    if b.active_vein < b.veins.len() {
-        let report: std.bytes.Bytes = b.veins[b.active_vein].terminal.encode_focus(focused)
+    if b.active_vein < b.panes.len() {
+        let report: std.bytes.Bytes = b.panes[b.active_vein].vein.terminal.encode_focus(focused)
         if report.len() > 0u64 {
-            let sent: Result<u64, ichor.vein.WriteError> = b.veins[b.active_vein].write(report.view_of())
+            let sent: Result<u64, ichor.vein.WriteError> = b.panes[b.active_vein].vein.write(report.view_of())
             report_write(mut b, "focus report", sent)
         }
     }
@@ -2360,15 +2302,15 @@ priv fn handle_focus_change(mut b: Body, focused: bool) needs { pty.PtySys, std.
 /// it is written in a single call on purpose: `Vein.write` accepts or refuses a
 /// call whole, so the markers can never be separated from what they wrap.
 priv fn transfuse_text_into_active(mut b: Body, text: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    if text.is_empty() || b.active_vein >= b.veins.len() {
+    if text.is_empty() || b.active_vein >= b.panes.len() {
         return
     }
-    let encoded: std.bytes.Bytes = b.veins[b.active_vein].terminal.encode_paste(text)
+    let encoded: std.bytes.Bytes = b.panes[b.active_vein].vein.terminal.encode_paste(text)
     if encoded.len() > 0u64 {
-        if b.veins[b.active_vein].terminal.viewport_offset() > 0u64 {
+        if b.panes[b.active_vein].vein.terminal.viewport_offset() > 0u64 {
             scroll_active(mut b, .Bottom)
         }
-        let sent: Result<u64, ichor.vein.WriteError> = b.veins[b.active_vein].write(encoded.view_of())
+        let sent: Result<u64, ichor.vein.WriteError> = b.panes[b.active_vein].vein.write(encoded.view_of())
         report_write(mut b, "paste", sent)
         b.needs_redraw = true
     }
@@ -2391,8 +2333,8 @@ priv fn select_rows(mut term: vt.Terminal, include_history: bool) {
 }
 
 priv fn aspirate_active(mut b: Body) {
-    if b.active_vein < b.veins.len() {
-        let text: str = b.veins[b.active_vein].terminal.selected_text()
+    if b.active_vein < b.panes.len() {
+        let text: str = b.panes[b.active_vein].vein.terminal.selected_text()
         if !text.is_empty() {
             b.clipboard = text.clone()
             b.pending_clipboard_write = .Some(move text)
@@ -2401,15 +2343,15 @@ priv fn aspirate_active(mut b: Body) {
 }
 
 priv fn apply_prompt_symptom(mut b: Body, idx: u64, pe: vt.PromptEvent) -> bool {
-    if idx >= b.vein_cursor_failed.len() || idx >= b.vein_flatline_start.len() {
+    if idx >= b.panes.len() {
         return false
     }
     match pe {
         .CommandEnd { exit_code: .Some(code) } if code != 0i32 => {
-            let was_failed: bool = b.vein_cursor_failed[idx]
-            b.vein_cursor_failed[idx] = true
+            let was_failed: bool = b.panes[idx].cursor_failed
+            b.panes[idx].cursor_failed = true
             if b.marrow.motion.allows_effects() {
-                b.vein_flatline_start[idx] = .Some(b.now_ns)
+                b.panes[idx].flatline_start = .Some(b.now_ns)
                 if idx == b.active_vein {
                     b.last_cursor_alpha = b.cursor_alpha()
                 }
@@ -2419,10 +2361,10 @@ priv fn apply_prompt_symptom(mut b: Body, idx: u64, pe: vt.PromptEvent) -> bool 
             }
         },
         .CommandExecuted | .CommandEnd { .. } => {
-            let was_failed: bool = b.vein_cursor_failed[idx]
-            let was_flat: bool = b.vein_flatline_start[idx].is_some()
-            b.vein_cursor_failed[idx] = false
-            b.vein_flatline_start[idx] = .None
+            let was_failed: bool = b.panes[idx].cursor_failed
+            let was_flat: bool = b.panes[idx].flatline_start.is_some()
+            b.panes[idx].cursor_failed = false
+            b.panes[idx].flatline_start = .None
             if was_flat && idx == b.active_vein && b.marrow.motion.allows_systole() {
                 b.systole_epoch_ns = b.now_ns
                 b.systole_phase_bias_ns = 0u64
@@ -2511,13 +2453,13 @@ priv fn deny_clipboard_write(mut b: Body) needs { std.sys.Stdio } {
 }
 
 priv fn point_to_abs_cell(b: Body, x: f32, y: f32) -> Option<vt.AbsPoint> {
-    if b.active_vein >= b.veins.len() || !b.metrics.is_valid() {
+    if b.active_vein >= b.panes.len() || !b.metrics.is_valid() {
         return .None
     }
     if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
         return .None
     }
-    let size: vt.GridSize = b.veins[b.active_vein].terminal.size()
+    let size: vt.GridSize = b.panes[b.active_vein].vein.terminal.size()
     if size.rows == 0u64 || size.cols == 0u64 {
         return .None
     }
@@ -2531,7 +2473,7 @@ priv fn point_to_abs_cell(b: Body, x: f32, y: f32) -> Option<vt.AbsPoint> {
     let row_raw: u64 = std.f32.floor(rel_y / b.metrics.cell_height).to_u64()
     let col: u64 = if col_raw >= size.cols { size.cols - 1u64 } else { col_raw }
     let row: u64 = if row_raw >= size.rows { size.rows - 1u64 } else { row_raw }
-    let vp_top: u64 = ichor.perfuse.viewport_top_abs_row(b.veins[b.active_vein].terminal)
+    let vp_top: u64 = ichor.perfuse.viewport_top_abs_row(b.panes[b.active_vein].vein.terminal)
     .Some(vt.AbsPoint { abs_row: vp_top + row, col })
 }
 
@@ -2621,8 +2563,8 @@ priv fn sync_host_images(
     let any_work: bool = b.image_cache.has_pending_releases()
     if !any_work {
         let i: u64 = 0u64
-        while i < b.veins.len() && i < b.vein_ids.len() {
-            if b.image_cache.vein_needs_sync(b.vein_ids[i], b.veins[i].terminal) {
+        while i < b.panes.len() {
+            if b.image_cache.vein_needs_sync(b.panes[i].id, b.panes[i].vein.terminal) {
                 any_work = true
                 break
             }
@@ -2638,9 +2580,9 @@ priv fn sync_host_images(
             b.image_cache.flush_releases_window(mut win)
         }
         let i: u64 = 0u64
-        while i < b.veins.len() && i < b.vein_ids.len() {
-            if b.image_cache.vein_needs_sync(b.vein_ids[i], b.veins[i].terminal) {
-                b.image_cache.sync_vein_window(b.vein_ids[i], b.veins[i].terminal, mut win)
+        while i < b.panes.len() {
+            if b.image_cache.vein_needs_sync(b.panes[i].id, b.panes[i].vein.terminal) {
+                b.image_cache.sync_vein_window(b.panes[i].id, b.panes[i].vein.terminal, mut win)
             }
             i += 1u64
         }
@@ -2677,7 +2619,7 @@ test "veins draw, switch, clamp, and clamping the last vein quits" {
         veins.push(move v0)
         let body: Body = Body.from_veins(move veins, m, ser)
 
-        assert body.veins.len() == 1u64
+        assert body.panes.len() == 1u64
         assert body.active_vein == 0u64
         assert body.window_title() == "alpha"
         assert body.vein_bar_height() == VEIN_BAR_HEIGHT
@@ -2686,7 +2628,7 @@ test "veins draw, switch, clamp, and clamping the last vein quits" {
         let t1: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
         t1.feed_str("\x1b]2;beta\x07")
         body.add_vein(ichor.vein.Vein.new(move t1, .None))
-        assert body.veins.len() == 2u64
+        assert body.panes.len() == 2u64
         assert body.active_vein == 1u64
         assert body.window_title() == "beta"
         assert body.vein_bar_height() == VEIN_BAR_HEIGHT
@@ -2694,7 +2636,7 @@ test "veins draw, switch, clamp, and clamping the last vein quits" {
         let t2: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
         t2.feed_str("\x1b]2;gamma\x07")
         body.add_vein(ichor.vein.Vein.new(move t2, .None))
-        assert body.veins.len() == 3u64
+        assert body.panes.len() == 3u64
         assert body.active_vein == 2u64
         assert body.window_title() == "gamma"
 
@@ -2723,7 +2665,7 @@ test "veins draw, switch, clamp, and clamping the last vein quits" {
         // Clamp middle vein (beta) -> stays live with 2 veins, active shifts to gamma (index 1).
         let c1: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
         on(mut body, Signal.Reflex(.Clamp), mut c1)
-        assert body.veins.len() == 2u64
+        assert body.panes.len() == 2u64
         assert !body.should_quit
         assert !cmds_has_quit(mut c1)
         assert body.window_title() == "gamma"
@@ -2731,7 +2673,7 @@ test "veins draw, switch, clamp, and clamping the last vein quits" {
         // Clamp first vein (alpha) via ClampVeinAt(0) -> 1 vein left (gamma), vein bar hides.
         let c2: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
         on(mut body, Signal.ClampVeinAt(0u64), mut c2)
-        assert body.veins.len() == 1u64
+        assert body.panes.len() == 1u64
         assert body.active_vein == 0u64
         assert body.window_title() == "gamma"
         assert body.vein_bar_height() == VEIN_BAR_HEIGHT
@@ -2741,7 +2683,7 @@ test "veins draw, switch, clamp, and clamping the last vein quits" {
         // Clamping the last vein emits Quit and marks should_quit.
         let c3: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
         on(mut body, Signal.Reflex(.Clamp), mut c3)
-        assert body.veins.len() == 0u64
+        assert body.panes.len() == 0u64
         assert body.should_quit == true
         assert cmds_has_quit(mut c3)
         assert body.window_title() == DEFAULT_TITLE
@@ -2786,21 +2728,21 @@ test "window title updates from OSC title symptoms and reflexes control font, cl
         assert body.font_size == m.font_size
 
         // Scroll reflexes navigate the clot and Flush wipes it.
-        assert body.veins[0].terminal.scrollback_len() > 0u64
+        assert body.panes[0].vein.terminal.scrollback_len() > 0u64
         on(mut body, Signal.Reflex(.ScrollToTop), mut cmds)
-        assert body.veins[0].terminal.viewport_offset() == body.veins[0].terminal.scrollback_len()
+        assert body.panes[0].vein.terminal.viewport_offset() == body.panes[0].vein.terminal.scrollback_len()
         on(mut body, Signal.Reflex(.ScrollPageDown), mut cmds)
-        assert body.veins[0].terminal.viewport_offset() < body.veins[0].terminal.scrollback_len()
+        assert body.panes[0].vein.terminal.viewport_offset() < body.panes[0].vein.terminal.scrollback_len()
         on(mut body, Signal.Reflex(.ScrollPageUp), mut cmds)
-        assert body.veins[0].terminal.viewport_offset() == body.veins[0].terminal.scrollback_len()
+        assert body.panes[0].vein.terminal.viewport_offset() == body.panes[0].vein.terminal.scrollback_len()
         on(mut body, Signal.Reflex(.ScrollToBottom), mut cmds)
-        assert body.veins[0].terminal.viewport_offset() == 0u64
+        assert body.panes[0].vein.terminal.viewport_offset() == 0u64
         on(mut body, Signal.Reflex(.Flush), mut cmds)
-        assert body.veins[0].terminal.scrollback_len() == 0u64
+        assert body.panes[0].vein.terminal.scrollback_len() == 0u64
 
         // Aspirate extracts selected text into clipboard.
-        body.veins[0].terminal.feed_str("\x1b[2J\x1b[Hcopy-me")
-        body.veins[0].terminal.set_selection(vt.Selection {
+        body.panes[0].vein.terminal.feed_str("\x1b[2J\x1b[Hcopy-me")
+        body.panes[0].vein.terminal.set_selection(vt.Selection {
             anchor: vt.AbsPoint { abs_row: 0u64, col: 0u64 },
             focus: vt.AbsPoint { abs_row: 0u64, col: 6u64 },
             kind: .Char,
@@ -2809,7 +2751,7 @@ test "window title updates from OSC title symptoms and reflexes control font, cl
         assert body.clipboard == "copy-me"
 
         // WindowChanged updates dimensions, focus, and resizes the terminal grid.
-        let prev_size: vt.GridSize = body.veins[0].terminal.size()
+        let prev_size: vt.GridSize = body.panes[0].vein.terminal.size()
         on(mut body, Signal.WindowChanged(ui.WindowInfo {
             w: 400.0f32,
             h: 300.0f32,
@@ -2820,8 +2762,8 @@ test "window title updates from OSC title symptoms and reflexes control font, cl
         assert body.window_w == 400.0f32
         assert body.window_h == 300.0f32
         assert body.scale == 2.0f32
-        assert body.veins[0].terminal.size() == body.grid_size()
-        assert body.veins[0].terminal.size() != prev_size
+        assert body.panes[0].vein.terminal.size() == body.grid_size()
+        assert body.panes[0].vein.terminal.size() != prev_size
 
         body.clamp_all()
     }
@@ -2853,8 +2795,8 @@ test "pumping a live vein requests redraw when bytes arrive and clamps flatlined
         let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
 
         while !body.should_quit && std.perf.now_ns() < deadline {
-            if body.veins.len() > 0u64 {
-                let n: u64 = body.veins[0].pump_within(std.time.millis(20i64))
+            if body.panes.len() > 0u64 {
+                let n: u64 = body.panes[0].vein.pump_within(std.time.millis(20i64))
                 if n > 0u64 {
                     saw_redraw = true
                 }
@@ -2931,11 +2873,11 @@ test "motion = full drives systole, bleed, flush, and clamp animations" {
         assert std.f32.abs(body.cursor_alpha() - 0.68f32) < 1e-4f32
 
         // Flush on Symptom.Palpitation warms ground toward venous at 210 ms and returns by 420 ms.
-        body.veins[0].terminal.feed_str("\x07hello")
+        body.panes[0].vein.terminal.feed_str("\x07hello")
         on(mut body, Signal.Pump, mut cmds)
         assert body.palpitation_count == 1u64
         assert body.has_active_bleed()
-        assert body.vein_caches[0].bleed_started_at(0u64, 0u64) == .Some(320_000_000u64)
+        assert body.panes[0].cache.bleed_started_at(0u64, 0u64) == .Some(320_000_000u64)
 
         // At +210 ms (530 ms total): flush is at peak (1.0 -> venous), bleed has settled (> 180 ms).
         let _ = body.advance_motion(530_000_000u64)
@@ -2984,7 +2926,7 @@ test "motion = calm keeps systole only and disables bleed, flush, and clamp moti
         assert std.f32.abs(body.cursor_alpha() - 0.68f32) < 1e-4f32
 
         // Bleed and Flush stay inactive even on new output and Palpitation.
-        body.veins[0].terminal.feed_str("\x07fresh text")
+        body.panes[0].vein.terminal.feed_str("\x07fresh text")
         on(mut body, Signal.Pump, mut cmds)
         assert body.palpitation_count == 1u64
         assert !body.has_active_bleed()
@@ -3028,7 +2970,7 @@ test "motion = still produces genuinely static output and zero idle work" {
             selection_bg: ichor.perfuse.rgb_to_ui(ser.selection_bg),
             selection_fg: ichor.perfuse.rgb_to_ui(ser.selection_fg),
         }
-        let stamp0: u64 = ichor.perfuse.frame_stamp(body.vein_caches[0], body.veins[0].terminal, opts0)
+        let stamp0: u64 = ichor.perfuse.frame_stamp(body.panes[0].cache, body.panes[0].vein.terminal, opts0)
 
         assert body.advance_motion(90_000_000u64) == false
         assert body.advance_motion(320_000_000u64) == false
@@ -3039,7 +2981,7 @@ test "motion = still produces genuinely static output and zero idle work" {
         // Idle Pump does zero cache rebuild work and leaves needs_redraw false.
         on(mut body, Signal.Pump, mut cmds)
         assert !body.needs_redraw
-        assert body.vein_caches[0].last_rebuilt_rows == 0u64
+        assert body.panes[0].cache.last_rebuilt_rows == 0u64
 
         let opts1: ichor.perfuse.PerfusionOptions = ichor.perfuse.PerfusionOptions {
             metrics: body.metrics,
@@ -3049,11 +2991,11 @@ test "motion = still produces genuinely static output and zero idle work" {
             selection_bg: ichor.perfuse.rgb_to_ui(ser.selection_bg),
             selection_fg: ichor.perfuse.rgb_to_ui(ser.selection_fg),
         }
-        let stamp1: u64 = ichor.perfuse.frame_stamp(body.vein_caches[0], body.veins[0].terminal, opts1)
+        let stamp1: u64 = ichor.perfuse.frame_stamp(body.panes[0].cache, body.panes[0].vein.terminal, opts1)
         assert stamp0 == stamp1
 
         // Bell and new text trigger neither Flush nor Bleed; switching veins snaps immediately.
-        body.veins[0].terminal.feed_str("\x07static output")
+        body.panes[0].vein.terminal.feed_str("\x07static output")
         on(mut body, Signal.Pump, mut cmds)
         assert body.palpitation_count == 1u64
         assert !body.has_active_bleed()
@@ -3094,10 +3036,10 @@ priv fn BodyFakeImageSink.new() -> BodyFakeImageSink {
 
 priv fn sync_body_images_fake(mut b: Body, mut sink: BodyFakeImageSink) {
     let i: u64 = 0u64
-    while i < b.veins.len() && i < b.vein_ids.len() {
+    while i < b.panes.len() {
         let actions: Vec<ichor.perfuse.ImageAction> = b.image_cache.sync_plan(
-            b.vein_ids[i],
-            b.veins[i].terminal,
+            b.panes[i].id,
+            b.panes[i].vein.terminal,
         )
         apply_fake_actions(mut b.image_cache, move actions, mut sink)
         i += 1u64
@@ -3159,8 +3101,8 @@ test "Body image cache isolates veins, releases GPU images when veins clamp, and
         assert sink.releases == 0u64
         assert body.image_cache.live_count() == 2u64
 
-        let v0_ui: ui.ImageId = body.image_cache.lookup(body.vein_ids[0], 1u32)
-        let v1_ui: ui.ImageId = body.image_cache.lookup(body.vein_ids[1], 1u32)
+        let v0_ui: ui.ImageId = body.image_cache.lookup(body.panes[0].id, 1u32)
+        let v1_ui: ui.ImageId = body.image_cache.lookup(body.panes[1].id, 1u32)
         assert !v0_ui.is_none() && !v1_ui.is_none() && v0_ui != v1_ui
 
         // Idle frames with images on screen do zero uploads, zero row rebuilds, and no redraws.
@@ -3169,19 +3111,19 @@ test "Body image cache isolates veins, releases GPU images when veins clamp, and
         on(mut body, Signal.Pump, mut cmds)
         sync_body_images_fake(mut body, mut sink)
         assert !body.needs_redraw
-        assert body.vein_caches[0].last_rebuilt_rows == 0u64
+        assert body.panes[0].cache.last_rebuilt_rows == 0u64
         assert sink.uploads == 2u64
         assert sink.releases == 0u64
 
         // Clamping vein 0 queues ONLY vein 0's GPU image for release; vein 1's stays live.
         on(mut body, Signal.ClampVeinAt(0u64), mut cmds)
-        assert body.veins.len() == 1u64
+        assert body.panes.len() == 1u64
         assert body.image_cache.pending_release_count() == 1u64
         assert body.image_cache.live_count() == 1u64
         sync_body_images_fake(mut body, mut sink)
         assert sink.releases == 1u64
         assert sink.released_ids[0] == v0_ui
-        assert body.image_cache.lookup(body.vein_ids[0], 1u32) == v1_ui
+        assert body.image_cache.lookup(body.panes[0].id, 1u32) == v1_ui
 
         // Clamping the last vein queues vein 1's GPU image for release and sets should_quit.
         on(mut body, Signal.Reflex(.Clamp), mut cmds)
@@ -3217,34 +3159,34 @@ test "OSC 133 prompt jumping and select-last-output reflexes work end-to-end via
         let body: Body = Body.from_veins(move veins, m, ser)
         let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
 
-        let sb: u64 = body.veins[0].terminal.scrollback_len()
+        let sb: u64 = body.panes[0].vein.terminal.scrollback_len()
         assert sb > 0u64
 
         // Cmd+Up / Cmd+Down dispatch PrevPrompt / NextPrompt through pulse -> Body.
         let cmd: ui.Mods = ui.Mods { cmd: true }
         on(mut body, Signal.KeyDown { key: .Up, mods: cmd, repeat: false }, mut cmds)
-        assert sb - body.veins[0].terminal.viewport_offset() == 8u64
+        assert sb - body.panes[0].vein.terminal.viewport_offset() == 8u64
         on(mut body, Signal.KeyDown { key: .Up, mods: cmd, repeat: true }, mut cmds)
-        assert sb - body.veins[0].terminal.viewport_offset() == 4u64
+        assert sb - body.panes[0].vein.terminal.viewport_offset() == 4u64
         on(mut body, Signal.KeyDown { key: .Up, mods: cmd, repeat: false }, mut cmds)
-        assert sb - body.veins[0].terminal.viewport_offset() == 0u64
+        assert sb - body.panes[0].vein.terminal.viewport_offset() == 0u64
         // Clamped at top prompt: another PrevPrompt leaves offset unchanged.
         body.needs_redraw = false
         on(mut body, Signal.KeyDown { key: .Up, mods: cmd, repeat: false }, mut cmds)
-        assert sb - body.veins[0].terminal.viewport_offset() == 0u64
+        assert sb - body.panes[0].vein.terminal.viewport_offset() == 0u64
         assert !body.needs_redraw
 
         on(mut body, Signal.KeyDown { key: .Down, mods: cmd, repeat: false }, mut cmds)
-        assert sb - body.veins[0].terminal.viewport_offset() == 4u64
+        assert sb - body.panes[0].vein.terminal.viewport_offset() == 4u64
         on(mut body, Signal.KeyDown { key: .Down, mods: cmd, repeat: false }, mut cmds)
-        assert sb - body.veins[0].terminal.viewport_offset() == 8u64
+        assert sb - body.panes[0].vein.terminal.viewport_offset() == 8u64
         on(mut body, Signal.KeyDown { key: .Down, mods: cmd, repeat: false }, mut cmds)
-        assert body.veins[0].terminal.viewport_offset() == 0u64
+        assert body.panes[0].vein.terminal.viewport_offset() == 0u64
 
         // Cmd+Shift+A selects last finished command's output and copies via Aspirate path.
         let cmd_shift: ui.Mods = ui.Mods { cmd: true, shift: true }
         on(mut body, Signal.KeyDown { key: .Char { ch: 97u32 }, mods: cmd_shift, repeat: false }, mut cmds)
-        assert body.veins[0].terminal.selected_text() == "three-a\nthree-b\nthree-c\nthree-d"
+        assert body.panes[0].vein.terminal.selected_text() == "three-a\nthree-b\nthree-c\nthree-d"
         assert body.clipboard == "three-a\nthree-b\nthree-c\nthree-d"
         assert body.pending_clipboard_write == .Some("three-a\nthree-b\nthree-c\nthree-d")
 
@@ -3264,8 +3206,8 @@ test "OSC 133 prompt jumping and select-last-output reflexes work end-to-end via
         on(mut body, Signal.Reflex(.PrevPrompt), mut cmds)
         on(mut body, Signal.Reflex(.NextPrompt), mut cmds)
         on(mut body, Signal.Reflex(.SelectLastOutput), mut cmds)
-        assert body.veins[1].terminal.viewport_offset() == 4u64
-        assert body.veins[1].terminal.selection().is_none()
+        assert body.panes[1].vein.terminal.viewport_offset() == 4u64
+        assert body.panes[1].vein.terminal.selection().is_none()
         assert body.clipboard == "unchanged"
         assert body.pending_clipboard_write.is_none()
         assert !body.needs_redraw
@@ -3299,7 +3241,7 @@ test "OSC 133 non-zero exit triggers 600 ms flatline under motion = full and ven
         assert body.cursor_color() == ser.cursor
 
         // Command fails with exit code 1, followed immediately by next prompt A + B.
-        body.veins[0].terminal.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+        body.panes[0].vein.terminal.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07")
         on(mut body, Signal.Pump, mut cmds)
 
         // Immediately at t0 = 100 ms: venous tint is active and flatline holds 0.35.
@@ -3345,14 +3287,14 @@ test "OSC 133 non-zero exit triggers 600 ms flatline under motion = full and ven
         assert body.cursor_color() == venous_rgb
 
         // Next command begins (OSC 133;C): venous tint clears immediately.
-        body.veins[0].terminal.feed_str("echo ok\r\n\x1b]133;C\x07")
+        body.panes[0].vein.terminal.feed_str("echo ok\r\n\x1b]133;C\x07")
         on(mut body, Signal.Pump, mut cmds)
         assert !body.cursor_failed()
         assert body.cursor_color() == ser.cursor
         assert body.cursor_color_override().is_none()
 
         // Zero exit code (OSC 133;D;0) does NOT trigger flatline or venous tint.
-        body.veins[0].terminal.feed_str("ok\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+        body.panes[0].vein.terminal.feed_str("ok\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07")
         on(mut body, Signal.Pump, mut cmds)
         assert !body.cursor_failed()
         assert !body.flatline_active()
@@ -3378,7 +3320,7 @@ test "motion = still and motion = calm still tint cursor venous on non-zero exit
         let still_body: Body = Body.from_veins(move vs, m_still, ser)
         let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
 
-        still_body.veins[0].terminal.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07bad\r\n\x1b]133;C\x07\x1b]133;D;2\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+        still_body.panes[0].vein.terminal.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07bad\r\n\x1b]133;C\x07\x1b]133;D;2\x07\x1b]133;A\x07$ \x1b]133;B\x07")
         on(mut still_body, Signal.Pump, mut cmds)
 
         assert still_body.cursor_failed()
@@ -3399,10 +3341,10 @@ test "motion = still and motion = calm still tint cursor venous on non-zero exit
         // Idle pump rebuilds zero rows and leaves needs_redraw false.
         on(mut still_body, Signal.Pump, mut cmds)
         assert !still_body.needs_redraw
-        assert still_body.vein_caches[0].last_rebuilt_rows == 0u64
+        assert still_body.panes[0].cache.last_rebuilt_rows == 0u64
 
         // Next command (OSC 133;C) clears venous tint and requests one redraw.
-        still_body.veins[0].terminal.feed_str("ok\r\n\x1b]133;C\x07")
+        still_body.panes[0].vein.terminal.feed_str("ok\r\n\x1b]133;C\x07")
         on(mut still_body, Signal.Pump, mut cmds)
         assert !still_body.cursor_failed()
         assert still_body.cursor_color() == ser.cursor
@@ -3419,7 +3361,7 @@ test "motion = still and motion = calm still tint cursor venous on non-zero exit
         vc.push(ichor.vein.Vein.new(move tc, .None))
         let calm_body: Body = Body.from_veins(move vc, m_calm, ser)
 
-        calm_body.veins[0].terminal.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07bad\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+        calm_body.panes[0].vein.terminal.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07bad\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07")
         on(mut calm_body, Signal.Pump, mut cmds)
         assert calm_body.cursor_failed()
         assert calm_body.cursor_color() == venous_rgb

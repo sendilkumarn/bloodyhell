@@ -213,21 +213,21 @@ namespace ichor.heart
 /// including where the visible text says something else. Failing that the row
 /// is read for a URL, which is how most output carries one.
 priv fn link_at_point(b: Body, x: f32, y: f32) -> Option<str> {
-    if b.active_vein >= b.veins.len() { return .None }
+    if b.active_vein >= b.panes.len() { return .None }
     let .Some(pt) = point_to_abs_cell(b, x, y) else { return .None }
-    let top: u64 = ichor.perfuse.viewport_top_abs_row(b.veins[b.active_vein].terminal)
+    let top: u64 = ichor.perfuse.viewport_top_abs_row(b.panes[b.active_vein].vein.terminal)
     if pt.abs_row < top { return .None }
     let row: u64 = pt.abs_row - top
-    if b.veins[b.active_vein].terminal.size().rows <= row { return .None }
+    if b.panes[b.active_vein].vein.terminal.size().rows <= row { return .None }
 
-    if b.veins[b.active_vein].terminal.hyperlink_at(row, pt.col) is .Some(link) {
+    if b.panes[b.active_vein].vein.terminal.hyperlink_at(row, pt.col) is .Some(link) {
         if ichor.links.is_openable(link.uri) { return .Some(link.uri.clone()) }
         // A declared link we will not open is still a link: reading the row
         // for one underneath it would open something the program did not mean.
         return .None
     }
 
-    let line: str = b.veins[b.active_vein].terminal.row_text(row)
+    let line: str = b.panes[b.active_vein].vein.terminal.row_text(row)
     ichor.links.url_at(line, ichor.links.byte_at_col(line, pt.col))
 }
 
