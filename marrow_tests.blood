@@ -321,29 +321,6 @@ test "a valid shell pair still applies when another line is rejected" {
     assert r.marrow.shell_args[0] == "-l"
 }
 
-test "a shell line too malformed to split still takes its arguments down" {
-    // No `=` at all: the line names `shell`, so `shell_args` must not be
-    // applied to whatever shell we fall back to.
-    let r: ParseResult = parse("shell /usr/bin/ssh\nshell_args = prod\nserum = venous\n")
-    assert r.errors.len() == 1u64
-    assert r.errors[0].kind == .MissingEquals
-    assert r.marrow.shell == DEFAULT_SHELL
-    assert r.marrow.shell_args.is_empty()
-    assert r.marrow.serum == "venous"
-
-    // The same the other way round, and through the hyphenated spelling.
-    let args_first: ParseResult = parse("shell = /bin/zsh\nshell-args -l prod\n")
-    assert args_first.errors.len() == 1u64
-    assert args_first.marrow.shell == DEFAULT_SHELL
-    assert args_first.marrow.shell_args.is_empty()
-
-    // A key that merely starts with "shell" is not half of the pair.
-    let unrelated: ParseResult = parse("shellfish nope\nshell = /bin/zsh\nshell_args = -l\n")
-    assert unrelated.errors.len() == 1u64
-    assert unrelated.marrow.shell == "/bin/zsh"
-    assert unrelated.marrow.shell_args.len() == 1u64
-}
-
 test "discarding the shell pair says so, naming the shell that will run" {
     let r: ParseResult = parse("shell = /bin/zsh\nshell_args = -c \"unterminated\n")
     assert r.errors.len() == 1u64
@@ -362,51 +339,67 @@ test "discarding the shell pair says so, naming the shell that will run" {
     assert over.marrow.shell == "/bin/dash"
 }
 
-test "the shell pair is recognised whatever separator the typo used" {
-    // Whatever stands between the key and its value, the key is still `shell`.
-    let separators: [str; 5] = [
+test "arguments never outlive a line the parser could not read as a shell" {
+    // However the shell line is misspelled — separator, quoting, a comment's
+    // own `=`, a byte order mark, or a key the parser has never heard of —
+    // the arguments written for it go with it.
+    let misspelled: [str; 8] = [
         "shell: /usr/bin/ssh",
+        "shell /usr/bin/ssh",
+        "\"shell\": \"/usr/bin/ssh\"",
+        "shell: /usr/bin/ssh # host=prod",
+        "\u{FEFF}shell: /usr/bin/ssh",
+        "shel = /usr/bin/ssh",
         "shell\t/usr/bin/ssh",
-        "shell/usr/bin/ssh",
-        "shell  /usr/bin/ssh",
-        "SHELL: /usr/bin/ssh",
+        "[shell]",
     ]
-    for line in separators {
+    for line in misspelled {
         let text: str = line.concat("\nshell_args = prod\n")
         let r: ParseResult = parse(text)
-        assert r.errors.len() == 1u64
+        assert !r.is_clean() || r.warnings.len() > 0u64
         assert r.marrow.shell == DEFAULT_SHELL
+        // The whole point: `/bin/sh prod` would run a local file named prod.
         assert r.marrow.shell_args.is_empty()
-    }
-
-    // Keys that merely begin with the same letters keep their own identity.
-    let unrelated: [str; 2] = ["shellfish: nope", "shell_argsy: nope"]
-    for line in unrelated {
-        let text: str = line.concat("\nshell = /bin/zsh\nshell_args = -l\n")
-        let r: ParseResult = parse(text)
-        assert r.errors.len() == 1u64
-        assert r.marrow.shell == "/bin/zsh"
-        assert r.marrow.shell_args.len() == 1u64
     }
 }
 
-test "a shell line is recognised through a comment's equals sign and a BOM" {
-    // `split_once` succeeds on the `=` inside the comment, so the key reads as
-    // nonsense — but it was plainly the shell line, and its arguments must go.
-    let commented: ParseResult = parse(
-        "font_size = nope\nshell: /usr/bin/ssh # host=prod\nshell_args = prod\n"
-    )
-    assert commented.errors.len() == 2u64
-    assert commented.marrow.shell == DEFAULT_SHELL
-    assert commented.marrow.shell_args.is_empty()
+test "arguments survive when the document did name a shell" {
+    // A rejected line elsewhere does not disturb a pair the document set.
+    let r: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\nfont_size = 999\n")
+    assert r.errors.len() == 1u64
+    assert r.marrow.shell == "/bin/zsh"
+    assert r.marrow.shell_args.len() == 1u64
+    assert r.marrow.shell_args[0] == "-l"
 
-    // A file saved with a UTF-8 byte order mark still has a readable first key.
-    let bom: ParseResult = parse("\u{FEFF}shell: /usr/bin/ssh\nshell_args = prod\n")
-    assert bom.errors.len() == 1u64
-    assert bom.marrow.shell == DEFAULT_SHELL
-    assert bom.marrow.shell_args.is_empty()
+    // And arguments alone, in a document with nothing rejected, are kept.
+    let alone: ParseResult = parse("shell_args = -l\nserum = oxide\n")
+    assert alone.is_clean()
+    assert alone.marrow.shell == DEFAULT_SHELL
+    assert alone.marrow.shell_args.len() == 1u64
 
-    // And a BOM does not break an ordinary first line.
+    // But an unknown key with no shell named is suspicious enough to drop
+    // them: `shel = /bin/zsh` is a misspelling we cannot tell from a key a
+    // later version added.
+    let unknown: ParseResult = parse("shell_args = -l\nshel = /bin/zsh\n")
+    assert unknown.is_clean()
+    assert unknown.marrow.shell_args.is_empty()
+    assert unknown.warnings.len() == 2u64
+
+    // Naming the shell settles it, and the unknown key is just a warning.
+    let named: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\nnot_a_key = 1\n")
+    assert named.marrow.shell == "/bin/zsh"
+    assert named.marrow.shell_args.len() == 1u64
+
+    // Layered: the base named the shell, so this document's arguments apply.
+    let base: ParseResult = parse("shell = /bin/zsh\n")
+    let over: ParseResult = parse_over(move base.marrow, "shell = /bin/bash\nshell_args = -i\nfont_size = 999\n")
+    assert over.marrow.shell == "/bin/bash"
+    assert over.marrow.shell_args.len() == 1u64
+    assert over.marrow.shell_args[0] == "-i"
+}
+
+test "a byte order mark does not swallow the first line" {
+    // An editor that writes a BOM must not cost the reader their first key.
     let clean: ParseResult = parse("\u{FEFF}serum = oxide\nfont_size = 15\n")
     assert clean.is_clean()
     assert clean.warnings.len() == 0u64

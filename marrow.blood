@@ -150,12 +150,21 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
     let raw_lines: Vec<str> = std.text.lines(strip_bom(input))
 
     // `shell` and `shell_args` are one setting wearing two keys: arguments
-    // written for one program must never be handed to another. If either line
-    // is rejected, both go back to what they were, together.
+    // written for one program must never be handed to another.
+    //
+    // Two things revert the pair to what it was, whatever else the document
+    // does: either half being rejected, and arguments surviving a document
+    // that had a line rejected without ever naming a shell successfully. The
+    // second covers every way a shell line can fail to be understood —
+    // `shell: sh`, `"shell": sh`, an `=` inside a comment, a key the parser
+    // has never heard of — without having to guess which rejected line meant
+    // to be the shell.
     let base_shell: str = m.shell.clone()
     let base_shell_args: Vec<str> = m.shell_args.clone()
     let shell_pair_rejected: bool = false
     let shell_pair_line: u64 = 0u64
+    let shell_applied: bool = false
+    let args_applied: bool = false
     let idx: u64 = 0u64
 
     while idx < raw_lines.len() {
@@ -173,12 +182,6 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
             NotFound => .None,
         }
         let .Some(pair) = move split else {
-            // A line with no `=` still names a key, and if that key is half of
-            // the shell pair the other half must not be applied on its own.
-            if is_shell_key(leading_key(trimmed)) && !shell_pair_rejected {
-                shell_pair_rejected = true
-                shell_pair_line = line_no
-            }
             errors.push(ParseError {
                 line: line_no,
                 key: "",
@@ -241,7 +244,7 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
             }
         } else if norm_key == "shell" {
             match try setting_text(val_raw, line_no, key_raw, "shell") {
-                .Ok(v) => { m.shell = move v },
+                .Ok(v) => { m.shell = move v; shell_applied = true },
                 .Err(e) => {
                     errors.push(e)
                     if !shell_pair_rejected { shell_pair_line = line_no }
@@ -250,7 +253,7 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
             }
         } else if norm_key == "shell_args" {
             match try parse_shell_args(val_raw, line_no, key_raw) {
-                .Ok(v) => { m.shell_args = move v },
+                .Ok(v) => { m.shell_args = move v; args_applied = true },
                 .Err(e) => {
                     errors.push(e)
                     if !shell_pair_rejected { shell_pair_line = line_no }
@@ -282,20 +285,6 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
                 .Ok(v) => { m.motion = v },
                 .Err(e) => { errors.push(e) },
             }
-        } else if is_shell_key(leading_key(key_raw)) {
-            // The key is nonsense, but it plainly meant to be the shell:
-            // `shell: /usr/bin/ssh # host=prod` splits on the `=` in its
-            // comment. Treat it as a rejected shell line, not an unknown key,
-            // so that `shell_args` does not survive it.
-            if !shell_pair_rejected { shell_pair_line = line_no }
-            shell_pair_rejected = true
-            errors.push(ParseError {
-                line: line_no,
-                key: key_raw.clone(),
-                value: val_raw.clone(),
-                kind: .MissingEquals,
-                detail: "expected 'key = value'; the '=' found belongs to the value",
-            })
         } else {
             warnings.push(MarrowWarning {
                 line: line_no,
@@ -305,7 +294,17 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
         }
     }
 
-    if shell_pair_rejected {
+    // Arguments apply only when the shell they were written for is certain:
+    // either this document named one, or the document was understood whole.
+    // A line we rejected, or a key we did not recognise, may well have been
+    // the shell line misspelled — `shel = /usr/bin/ssh`, `"shell": "..."`,
+    // `shell: sh # host=prod` — and `/bin/sh prod` would run a local file.
+    let document_understood: bool = errors.is_empty() && warnings.is_empty()
+    let args_orphaned: bool = args_applied && !shell_applied && !document_understood
+    if shell_pair_rejected || args_orphaned {
+        if shell_pair_line == 0u64 {
+            shell_pair_line = if !errors.is_empty() { errors[0].line } else { warnings[0].line }
+        }
         // Say so plainly: a person who set a shell here is about to get a
         // different one, and that is worth more than a line number.
         let kept: str = base_shell
@@ -411,33 +410,6 @@ priv fn strip_bom(input: str) -> str {
     } else {
         input.clone()
     }
-}
-
-/// The key a line names, even when the line is too malformed to split on `=`.
-///
-/// Reads the leading identifier and stops at the first byte that cannot be part
-/// of a key, whatever that byte is: `shell: /bin/sh`, `shell /bin/sh` and
-/// `shell/bin/sh` all name `shell`, while `shellfish` names itself.
-priv fn leading_key(line: str) -> str {
-    let i: u64 = 0u64
-    while i < line.len() && is_key_byte(line.byte(i)) {
-        i += 1u64
-    }
-    normalize_key(line[0..i].clone())
-}
-
-/// True for a byte a marrow key may contain: ASCII letters, digits, `_` and `-`.
-priv fn is_key_byte(b: u8) -> bool {
-    (b >= 0x41u8 && b <= 0x5Au8)
-        || (b >= 0x61u8 && b <= 0x7Au8)
-        || (b >= 0x30u8 && b <= 0x39u8)
-        || b == 0x5Fu8
-        || b == 0x2Du8
-}
-
-/// True for either half of the `shell` / `shell_args` pair.
-priv fn is_shell_key(norm_key: str) -> bool {
-    norm_key == "shell" || norm_key == "shell_args"
 }
 
 priv fn normalize_key(key: str) -> str {

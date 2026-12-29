@@ -234,9 +234,14 @@ quietly.
 - Unknown keys are logged as warnings to `stderr` without failing.
 - A malformed line or an invalid value costs you that line and nothing else: it
   is logged to `stderr`, the setting it names keeps the value it already had,
-  and every other line in the file still applies. The one exception is the pair
-  `shell` and `shell_args`, which recover together: arguments written for one
-  program are never handed to another.
+  and every other line in the file still applies.
+- `shell` and `shell_args` are one setting in two keys, because arguments
+  written for one program must never be handed to another. They recover
+  together: if either line is rejected, or if the file sets arguments without
+  successfully naming a shell and any of its lines was rejected or unrecognised,
+  both go back to what they were and a warning on `stderr` names the shell that
+  will actually run.
+- A leading UTF-8 byte order mark is ignored.
 - A marrow file that cannot be read, or that is not valid UTF-8, is logged to
   `stderr` and `ichor` starts from defaults.
 
