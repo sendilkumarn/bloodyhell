@@ -41,11 +41,11 @@ priv fn tab_label(b: Body, tab: u64) -> str {
 }
 
 priv fn split_active(mut b: Body, side: bool, mut cmds: ui.Cmds<Signal>)
-    needs { pty.PtySys, std.sys.Stdio } {
+    needs { pty.PtySys, std.sys.Stdio, std.os.Libc } {
     if b.active_vein >= b.veins.len() { return }
     let next = b.next_vein_id
     let grid = b.veins[b.active_vein].terminal.size()
-    let cwd = b.origin.start_directory(b.vein_cwds[b.active_vein])
+    let cwd = b.origin.openable_start_directory(b.vein_cwds[b.active_vein])
     match try ichor.circulation.spawn_tab(b.marrow, grid, cwd, next, false) {
         .Ok(v) => {
             append_vein(mut b, move v, .Some(side))

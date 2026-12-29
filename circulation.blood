@@ -49,6 +49,45 @@ pub fn Origin.start_directory(o: Origin, known: str) -> str {
     ""
 }
 
+/// `start_directory`, but every candidate must be a directory we can still
+/// open. A shell told to start in a directory that has been deleted or
+/// unmounted does not start at all, so a stale OSC 7 report must not be the
+/// end of the ladder.
+pub fn Origin.openable_start_directory(o: Origin, known: str) -> str
+    needs { std.os.Libc } {
+    let k: str = local_directory(known)
+    if usable_start(k) && is_open_dir(k) { return k }
+    if usable_start(o.launch_dir) && is_open_dir(o.launch_dir) { return o.launch_dir.clone() }
+    if usable_start(o.home) && is_open_dir(o.home) { return o.home.clone() }
+    ""
+}
+
+/// True when `path` names a directory this process can open right now.
+pub fn is_open_dir(path: str) -> bool needs { std.os.Libc } {
+    match try std.os.DirFd.open_dir(path) {
+        .Ok(dir) => { dir.close_quiet(); true },
+        .Err(_) => false,
+    }
+}
+
+/// A shell path that survives being run from another directory.
+///
+/// A relative program with a slash in it — `./my-shell`, `bin/sh` — means
+/// "relative to where ichor was started", not to whichever directory the pane
+/// that opened the tab happens to be in. A bare name stays a `PATH` lookup.
+pub fn anchored_shell(shell: str, launch_dir: str) -> str {
+    if shell.is_empty() || shell.starts_with("/") { return shell.clone() }
+    if !shell.contains("/") || launch_dir.is_empty() { return shell.clone() }
+    let rel: str = if shell.starts_with("./") { shell[2..shell.len()].clone() } else { shell.clone() }
+    if rel.is_empty() { return shell.clone() }
+    let base: str = if launch_dir.ends_with("/") {
+        launch_dir[0..launch_dir.len() - 1u64].clone()
+    } else {
+        launch_dir.clone()
+    }
+    "$base/$rel"
+}
+
 pub fn local_directory(raw: str) -> str {
     if raw.starts_with("/") && !raw.contains("\x00") { return raw.clone() }
     let path: str = if raw.starts_with("file://localhost/") {

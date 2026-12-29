@@ -160,7 +160,7 @@ pub fn Body.new(
         metrics,
     )
     let first: ichor.vein.Vein =
-        ichor.circulation.spawn_tab(marrow, grid, origin.start_directory(""), 1u64, false)?
+        ichor.circulation.spawn_tab(marrow, grid, origin.openable_start_directory(""), 1u64, false)?
     let veins: Vec<ichor.vein.Vein> = Vec.with_capacity(1u64)
     veins.push(move first)
     let body: Body = Body.from_veins(move veins, marrow, serum)
@@ -216,13 +216,7 @@ pub fn restore(
     for tab in saved.tabs {
         // A saved directory that has since been deleted or unmounted must not
         // sink the tab: fall back to where a fresh shell would have opened.
-        let cwd: str = origin.start_directory(tab.cwd)
-        if !cwd.is_empty() {
-            match try std.os.DirFd.open_dir(cwd) {
-                .Ok(dir) => dir.close_quiet(),
-                .Err(_) => { cwd = origin.start_directory("") },
-            }
-        }
+        let cwd: str = origin.openable_start_directory(tab.cwd)
         let id: u64 = if i < live.len() { live[i] } else { i + 1u64 }
         let result: Result<ichor.vein.Vein, std.sys.IoError> = try {
             ichor.circulation.spawn_tab(m, grid, cwd, id, i < live.len())?
@@ -1813,7 +1807,7 @@ priv fn draw_new_vein(
     // A new tab opens where the pane it was drawn from is, exactly as a split
     // does, and where a fresh shell would open when that is unknown.
     let known = if b.active_vein < b.vein_cwds.len() { b.vein_cwds[b.active_vein].clone() } else { "" }
-    let cwd = b.origin.start_directory(known)
+    let cwd = b.origin.openable_start_directory(known)
     let spawned: Result<ichor.vein.Vein, std.sys.IoError> = try {
         ichor.circulation.spawn_tab(b.marrow, grid, cwd, b.next_vein_id, false)?
     }

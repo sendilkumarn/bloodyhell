@@ -189,7 +189,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
                 if ichor.circulation.query(m, version).is_none() {
                     std.sys.Stdio.eprintln("ichor: tmux unavailable, opening an independent shell")
                     m.tmux_path = ""
-                    return launch(m, ser, "", name)
+                    return launch(mut m, ser, "", name)
                 }
             }
             if !home.is_empty() {
@@ -206,7 +206,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
                 match try ichor.circulation.acquire(dir) {
                     .Ok(lock) => {
                         defer std.os.close_quiet(move lock)
-                        return launch(m, ser, dir, name)
+                        return launch(mut m, ser, dir, name)
                     },
                     .Err(error) => {
                         if !name.is_empty() {
@@ -220,11 +220,11 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
             }
         }
         m.tmux_path = ""
-        launch(m, ser, "", name)
+        launch(mut m, ser, "", name)
     }
 }
 
-priv fn launch(m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, name: str) -> u8
+priv fn launch(mut m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, name: str) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, pty.PtySys, std.os.Libc, ui.WindowHost } {
     // Where a shell opens when ichor cannot tell from the session: the
     // directory ichor was started in, else $HOME. A Dock or Finder start
@@ -233,6 +233,9 @@ priv fn launch(m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, name: s
         launch_dir: std.sys.Fs.resolve(".") ?? "",
         home: std.sys.Env.var_non_empty("HOME") ?? "",
     }
+    // Panes open in their own directories now, so a relative shell path has to
+    // be pinned to where ichor was started before any of them do.
+    m.shell = ichor.circulation.anchored_shell(m.shell, origin.launch_dir)
     let live: Vec<u64> = ichor.circulation.live_ids(m)
     let saved: Option<ichor.circulation.Snapshot> = if !dir.is_empty() {
         ichor.circulation.load(dir)

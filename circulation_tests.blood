@@ -180,3 +180,38 @@ test "a fresh shell opens where we know, then where ichor started, then $HOME" {
     assert (Origin { launch_dir: "/", home: "/" }).start_directory("").is_empty()
     assert (Origin {}).start_directory("/srv") == "/srv"
 }
+
+test "a directory that has gone is not the end of the ladder" {
+    provide { std.os.Libc } {
+        let origin: Origin = Origin { launch_dir: "/usr/lib", home: "/usr/share" }
+        // A directory that exists is used as it stands.
+        assert origin.openable_start_directory("/etc") == "/etc"
+        // One that does not falls through to the next candidate, as a stale
+        // OSC 7 report does after the directory is deleted or unmounted.
+        assert origin.openable_start_directory("/no-such-ichor-directory") == "/usr/lib"
+        // And on down the ladder when the launch directory has gone too.
+        let gone: Origin = Origin { launch_dir: "/no-such-ichor-directory", home: "/usr/share" }
+        assert gone.openable_start_directory("/also-not-here") == "/usr/share"
+        // Nothing openable anywhere means "inherit", not a doomed chdir.
+        let nowhere: Origin = Origin { launch_dir: "/nope-a", home: "/nope-b" }
+        assert nowhere.openable_start_directory("/nope-c").is_empty()
+        // A file is not a directory.
+        assert (Origin {}).openable_start_directory("/etc/hosts").is_empty()
+    }
+}
+
+test "a relative shell is pinned to where ichor was started" {
+    // A pane's own directory must not change which program `./my-shell` names.
+    assert anchored_shell("./my-shell", "/home/me/project") == "/home/me/project/my-shell"
+    assert anchored_shell("bin/sh", "/home/me/project") == "/home/me/project/bin/sh"
+    assert anchored_shell("bin/sh", "/") == "/bin/sh"
+
+    // A bare name stays a PATH lookup, which is what it means.
+    assert anchored_shell("zsh", "/home/me") == "zsh"
+    // An absolute path is already pinned.
+    assert anchored_shell("/bin/zsh", "/home/me") == "/bin/zsh"
+    // Nothing to pin it to, or nothing to pin.
+    assert anchored_shell("./my-shell", "") == "./my-shell"
+    assert anchored_shell("", "/home/me") == ""
+    assert anchored_shell("./", "/home/me") == "./"
+}
