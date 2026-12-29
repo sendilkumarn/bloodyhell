@@ -57,7 +57,10 @@ else
     echo "appimage: no objdump on PATH; bundling no libraries" >&2
     needed=
 fi
+bundled=0
+total=0
 for lib in $needed; do
+    total=$((total + 1))
     case "$lib" in
         libc.so.* | libm.so.* | libdl.so.* | libpthread.so.* | librt.so.* | ld-linux*)
             continue ;;
@@ -71,11 +74,13 @@ for lib in $needed; do
     path=$(ldd ichor | awk -v want="$lib" '$1 == want { print $3 }' | head -1)
     if [ -n "$path" ] && [ -f "$path" ]; then
         cp -L "$path" "$appdir/usr/lib/"
-        echo "appimage: bundled $lib"
+        echo "appimage: bundled $lib" >&2
+        bundled=$((bundled + 1))
     else
         echo "appimage: could not resolve $lib; leaving it to the host" >&2
     fi
 done
+echo "appimage: bundled $bundled of $total NEEDED libraries; the rest come from the host" >&2
 
 cp packaging/ichor.desktop "$appdir/ichor.desktop"
 cp packaging/ichor.desktop "$appdir/usr/share/applications/ichor.desktop"

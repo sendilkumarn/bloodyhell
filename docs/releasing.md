@@ -46,6 +46,13 @@ unless the rehearsal is run.
 | `ubuntu-24.04` | `linux-x86_64` | `.tar.gz`, `.AppImage` |
 | `ubuntu-24.04-arm` | `linux-arm64` | `.tar.gz`, `.AppImage` |
 
+GitHub's macOS arm64 runners are capacity constrained, and a job can fail
+without ever starting: *"The job was not acquired by Runner of type hosted even
+after multiple attempts."* That has already happened on this repository. It is
+not a problem with the build — re-run the failed job from the Actions tab. The
+other platforms are unaffected, and `publish` will not run until every build
+job succeeds, so a release is never published half-built.
+
 Locally, `./scripts/dist.sh` builds whatever the host can build, into `dist/`.
 
 **There is no Intel Mac artifact and there cannot be one.** Blood publishes no
