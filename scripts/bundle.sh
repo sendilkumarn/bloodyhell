@@ -4,27 +4,29 @@
 #   ./scripts/bundle.sh            -> ./Ichor.app
 #   ./scripts/bundle.sh /Applications
 #
-# The bundle is unsigned: macOS Gatekeeper will refuse it on first launch.
-# Right-click the app and choose Open, or clear the quarantine attribute:
+# The bundle carries an ad-hoc signature, which is what lets it run on Apple
+# silicon, but it is not signed with a Developer ID and not notarized. macOS
+# Gatekeeper therefore refuses it on first launch when it arrives quarantined
+# (a browser download, or the DMG). Right-click the app and choose Open, or:
 #   xattr -dr com.apple.quarantine Ichor.app
+# A `brew install` of the formula does not quarantine, so that route is clean.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/scripts/lib.sh"
+
 dest=${1:-$root}
 app="$dest/Ichor.app"
+version=$(ichor_version "$root")
 
+ichor_build "$root"
 cd "$root"
-./build.sh build >/dev/null
-[ -f ichor ] || { echo "bundle: build produced no ichor binary" >&2; exit 1; }
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp ichor "$app/Contents/MacOS/ichor"
 chmod +x "$app/Contents/MacOS/ichor"
 [ -f docs/Ichor.icns ] && cp docs/Ichor.icns "$app/Contents/Resources/Ichor.icns"
-
-version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -1)
-version=${version:-0.1.0}
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -45,6 +47,21 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# Seal the bundle so Contents/ is covered, not just the linker's ad-hoc
+# signature on the inner executable. Without a Developer ID this is the most a
+# build can do; CODESIGN_IDENTITY overrides it once a certificate exists.
+identity=${CODESIGN_IDENTITY:--}
+if command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign "$identity" --identifier lol.bloodyhell.ichor \
+        --options runtime --timestamp=none "$app" >/dev/null 2>&1 ||
+        codesign --force --sign "$identity" --identifier lol.bloodyhell.ichor "$app" >/dev/null 2>&1 ||
+        echo "bundle: codesign failed; the bundle stays unsigned" >&2
+    codesign --verify --deep --strict "$app" >/dev/null 2>&1 ||
+        echo "bundle: codesign --verify did not pass" >&2
+else
+    echo "bundle: no codesign on PATH; the bundle stays unsigned" >&2
+fi
 
 touch "$app"
 echo "built $app"

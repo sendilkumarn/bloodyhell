@@ -1,5 +1,31 @@
 namespace ichor
 
+/// Ichor's released version. `scripts/lib.sh` refuses to package a tree where
+/// this and `package.blood`'s `version` disagree, so bump the two together.
+pub const VERSION: str = "0.1.0"
+
+/// One screen of usage, printed by `--help`.
+priv const USAGE: str = "ichor $VERSION \u{2014} a terminal emulator written in Blood
+
+usage: ichor [OPTIONS]
+
+options:
+  --workspace NAME   open or focus the named workspace (1-40 chars of a-z, 0-9, - or _)
+  --quick            open the floating quick workspace (macOS)
+  --list-workspaces  print the names of saved workspaces, one per line
+  --version, -V      print the version and exit
+  --help, -h         print this message and exit
+
+environment:
+  ICHOR_WORKSPACE    the workspace to open, when --workspace is absent
+  ICHOR_MARROW       path to the marrow settings file, before ICHOR_CONFIG
+
+exit codes:
+  0  clean exit
+  1  failed to spawn the initial shell vein
+  2  failed to open the native desktop window
+"
+
 /// Resolve the primary marrow file path from environment variables:
 /// 1. `$ICHOR_MARROW`
 /// 2. `$ICHOR_CONFIG`
@@ -103,13 +129,25 @@ pub fn resolve_serum(m: ichor.marrow.Marrow) -> ichor.serum.Serum needs { std.sy
     }
 }
 
+/// Write `text` to stdout, answering with the exit code the caller should use.
+priv fn print_out(text: str) -> u8 needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str(text)) {
+        .Err(_) => 1u8,
+        .Ok(_) => 0u8,
+    }
+}
+
 /// Entry point: load marrow, resolve serum, draw the initial terminal vein,
 /// and run the native desktop window.
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let home: str = std.sys.Env.var_non_empty("HOME") ?? ""
     let name: str = std.sys.Env.var_non_empty("ICHOR_WORKSPACE") ?? ""
     if std.sys.Env.arg(0u64) is .Some(arg) {
-        if arg == "--list-workspaces" {
+        if arg == "--version" || arg == "-V" {
+            return print_out("ichor $VERSION\n")
+        } else if arg == "--help" || arg == "-h" {
+            return print_out(USAGE)
+        } else if arg == "--list-workspaces" {
             if home.is_empty() { return 1u8 }
             for item in ichor.workspace.names(home) {
                 match try std.sys.Stdio.write_out(std.bytes.of_str("$item\n")) {

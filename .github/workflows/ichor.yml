@@ -3,7 +3,10 @@ name: Test Ichor
 on:
   pull_request:
   push:
-    branches: [main]
+    # release/** is here because a pull request opened by GITHUB_TOKEN does not
+    # start pull_request workflows, and the version bump arrives that way. The
+    # branch push is what gets the release candidate tested.
+    branches: [main, 'release/**']
   workflow_dispatch:
 
 permissions:
@@ -23,50 +26,57 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux build and test dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            clang lld tmux libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
-            libharfbuzz-dev libfontconfig1-dev libfreetype-dev libdbus-1-dev
-
-      - name: Install Blood
-        env:
-          VERSION: 0.0.25
-          SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
-        run: |
-          cd "$RUNNER_TEMP"
-          curl --fail --silent --show-error --location --retry 3 --output blood.tar.gz \
-            "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz"
-          echo "$SHA256  blood.tar.gz" | sha256sum --check -
-          mkdir -p "$HOME/.blood/bin"
-          tar -xzf blood.tar.gz -C "$HOME/.blood/bin"
+      - uses: ./.github/actions/setup-blood
 
       - name: Prepare locked dependencies
         run: |
-          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
-          test "$(command -v clang)" = /usr/bin/clang
-          blood version
           blood pkg fetch
           git diff --exit-code -- package.lock
           blood load . --frozen
 
       - name: Check
-        run: |
-          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
-          blood check --frozen
+        run: blood check --frozen
 
       - name: Run uncached tests with tmux
         env:
           BLOOD_NO_VERDICT_CACHE: "1"
         run: |
-          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
           tmux -V
-          export ICHOR_TEST_TMUX="$(command -v tmux)"
+          ICHOR_TEST_TMUX="$(command -v tmux)"
+          export ICHOR_TEST_TMUX
           blood test --frozen
 
       - name: Build native executable
         run: |
-          export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
           blood build --frozen
           test -x ./ichor
+          ./ichor --version
+
+  package:
+    name: Package (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Prepare locked dependencies
+        run: |
+          blood pkg fetch
+          blood load . --frozen
+
+      # The release pipeline is only as good as the last time it ran, so the
+      # real artifacts get built on every change rather than first at a tag.
+      # Linux only: this workflow runs exclusively on Ubuntu, so the macOS
+      # bundle, signature and disk image are not covered here. Rehearse those
+      # with a workflow_dispatch of "Release Ichor" with publish left off.
+      - name: Build the release artifacts
+        env:
+          ICHOR_BUILD_FLAGS: --frozen
+        run: ./scripts/dist.sh
+
+      - name: Show what was built
+        run: cat dist/SHA256SUMS-linux-x86_64.txt

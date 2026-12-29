@@ -1,0 +1,80 @@
+name: Set up Blood
+description: >-
+  Install the pinned Blood toolchain for the runner's platform, verify its
+  checksum, and put /usr/bin ahead of it on PATH so clang resolves correctly.
+
+inputs:
+  deps:
+    description: >-
+      Install the apt packages pkg/ui and the test suite need. Linux only; a
+      no-op on macOS, where the frameworks ship with the OS.
+    required: false
+    default: 'true'
+
+outputs:
+  version:
+    description: The Blood version that was installed.
+    value: ${{ steps.install.outputs.version }}
+  platform:
+    description: Ichor's platform slug for this runner, e.g. linux-x86_64.
+    value: ${{ steps.install.outputs.platform }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux build and test dependencies
+      if: runner.os == 'Linux' && inputs.deps == 'true'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends \
+          clang lld tmux binutils libwayland-dev libxkbcommon-dev libxcb1-dev \
+          libxcb-randr0-dev libharfbuzz-dev libfontconfig1-dev libfreetype-dev \
+          libdbus-1-dev
+
+    - name: Install Blood
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        . "$GITHUB_WORKSPACE/.github/blood-toolchain.env"
+
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64)   slug=linux-x86_64;  sha=$BLOOD_SHA256_LINUX_X86_64; platform=linux-x86_64 ;;
+          Linux/ARM64) slug=linux-arm64;   sha=$BLOOD_SHA256_LINUX_ARM64;  platform=linux-arm64 ;;
+          macOS/ARM64) slug=macos-arm64;   sha=$BLOOD_SHA256_MACOS_ARM64;  platform=macos-arm64 ;;
+          macOS/X64)
+            echo "::error::Blood publishes no macos-x86_64 toolchain; use an Apple silicon runner"
+            exit 1 ;;
+          *)
+            echo "::error::unsupported runner: $RUNNER_OS/$RUNNER_ARCH"
+            exit 1 ;;
+        esac
+
+        cd "$RUNNER_TEMP"
+        curl --fail --silent --show-error --location --retry 3 \
+          --output blood.tar.gz \
+          "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-$slug.tar.gz"
+        echo "$sha  blood.tar.gz" | shasum -a 256 --check -
+        mkdir -p "$HOME/.blood/bin"
+        tar -xzf blood.tar.gz -C "$HOME/.blood/bin"
+
+        # /usr/bin first, so clang is the system clang. GITHUB_PATH prepends
+        # these in file order; the next step asserts the result rather than
+        # trusting that.
+        printf '%s\n' /usr/bin "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+        echo "version=$BLOOD_VERSION" >> "$GITHUB_OUTPUT"
+        echo "platform=$platform" >> "$GITHUB_OUTPUT"
+
+    - name: Verify the toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        clang_path=$(command -v clang)
+        if [ "$clang_path" != /usr/bin/clang ]; then
+          echo "::error::clang resolves to $clang_path, not /usr/bin/clang;"
+          echo "::error::pkg/ui's C sources are refused by the store sandbox when it does"
+          exit 1
+        fi
+        blood version

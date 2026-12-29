@@ -38,6 +38,48 @@ are open specifications that every terminal implements.
 
 Ghostty is MIT licensed; none of it is vendored, copied or translated here.
 
+## Install
+
+Homebrew, on Apple silicon macOS and on Linux:
+
+```sh
+brew install sendilkumarn/tap/ichor
+ichor --version
+```
+
+Or take an artifact from the [latest release](https://github.com/sendilkumarn/bloodyhell/releases/latest):
+
+| Platform | File |
+|---|---|
+| macOS (Apple silicon) | `Ichor-<version>-macos-arm64.dmg` — drag to Applications |
+| Linux x86_64 | `ichor-<version>-linux-x86_64.AppImage` or the `.tar.gz` |
+| Linux arm64 | `ichor-<version>-linux-arm64.AppImage` or the `.tar.gz` |
+
+**There is no Intel Mac build.** Blood publishes no `macos-x86_64` toolchain and
+`blood build --target` offers no such triple, so one cannot be produced.
+
+On macOS, the app is ad-hoc signed but not notarized, so a copy that arrives
+quarantined — from the DMG, or a browser download — is refused on first launch.
+Right-click it and choose Open, or:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Ichor.app
+```
+
+Installing through Homebrew sets no quarantine flag, so that route needs none of
+this. Ichor ships as a formula rather than a cask because Homebrew stopped
+accepting casks that fail Gatekeeper checks on 2026-09-01.
+
+On Linux, the binary links the host's windowing and text stack:
+
+```sh
+sudo apt install libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 \
+  libharfbuzz0b libfontconfig1 libfreetype6 libdbus-1-3
+```
+
+Mark a downloaded AppImage executable first (`chmod +x`); GitHub release
+downloads never carry the bit.
+
 ## Architecture
 
 | Layer | Package | Role |
@@ -146,7 +188,7 @@ On macOS, run `./ichor --quick` to start the floating `quick` workspace.
 Press `Control+Option+Space` to hide or summon it while Ichor runs.
 See [Quick Terminal](docs/quick-terminal.md) for setup and shortcut conflicts.
 
-## macOS app bundle
+## Building the distributable artifacts
 
 To get a double-clickable app with the icon, in the Dock and in Spotlight:
 
@@ -155,12 +197,17 @@ To get a double-clickable app with the icon, in the Dock and in Spotlight:
 ./scripts/bundle.sh /Applications # or install it
 ```
 
-The bundle is **unsigned**, so Gatekeeper blocks it on first launch. Right-click
-the app and choose Open, or clear the quarantine flag:
+To build everything a release ships for the host platform — on macOS the disk
+image and the zip, on Linux the tarball and the AppImage — plus their checksums:
 
 ```sh
-xattr -dr com.apple.quarantine Ichor.app
+./scripts/dist.sh                 # -> dist/
 ```
+
+Releases themselves go through pull requests: run the **Prepare a release**
+workflow, edit the changelog on the branch it opens, and merging it tags the
+version and publishes. See [docs/releasing.md](docs/releasing.md) for the whole
+pipeline, the Homebrew tap setup, and what it would take to notarize.
 
 ## Marrow (Configuration)
 
