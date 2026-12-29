@@ -226,16 +226,17 @@ test "wide CJK and emoji in run coalescing, style boundaries, line wrap, mid-cel
     assert w1.len() == 1u64
     assert w1[0].start_col == 0u64 && w1[0].end_col == 2u64 && w1[0].text == "日"
 
-    // Colored bg: the WideHead spacer at col 4 does NOT inherit the active SGR
-    // background - vt gives it the default style (verified: style_at(2,4).bg is
-    // PackedColor 0 while col 0 is the blue). coalesce_row therefore trims it as a
-    // no-op blank and the run spans [0, 4), not [0, 5).
+    // Colored bg: the WideHead spacer at col 4 carries the active SGR
+    // background, as vt has given it since 0.0.26 (before that it was left at
+    // the default style). So the run spans [0, 5) and the blue reaches the
+    // edge of the row — the alternative is a one-cell notch of the wrong
+    // colour wherever a coloured line ends in a wide glyph that had to wrap.
     narrow.feed_str("\x1b[3;1H\x1b[44mabcd🚀\x1b[0m")
     let w2: Vec<StyledRun> = coalesce_row(narrow, 2u64, pal, false)
     assert w2.len() == 1u64
-    assert w2[0].start_col == 0u64 && w2[0].end_col == 4u64
+    assert w2[0].start_col == 0u64 && w2[0].end_col == 5u64
     assert w2[0].style.bg == rgb_to_ui(ser.ansi[4])
-    assert narrow.style_at(2u64, 4u64).bg != narrow.style_at(2u64, 0u64).bg
+    assert narrow.style_at(2u64, 4u64).bg == narrow.style_at(2u64, 0u64).bg
     let w3: Vec<StyledRun> = coalesce_row(narrow, 3u64, pal, false)
     assert w3.len() == 1u64
     assert w3[0].start_col == 0u64 && w3[0].end_col == 2u64 && w3[0].text == "🚀"

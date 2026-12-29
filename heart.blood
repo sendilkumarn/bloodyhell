@@ -1266,9 +1266,9 @@ pub fn shell(b: Body, mut sh: ui.app.Shell<ui.app.Main, Signal>) {
     }
     let spec: ui.app.WindowSpec = ui.app.WindowSpec {
         kind: ui.app.WindowKind.Standard {
-            initial_size: ui.app.Size.new(b.window_w, b.window_h),
+            initial_size: ui.Size.new(b.window_w, b.window_h),
             visible: b.quick_visible,
-            min: .Some(ui.app.Size.new(240.0f32, 160.0f32)),
+            min: .Some(ui.Size.new(240.0f32, 160.0f32)),
         },
         theme: ui_theme,
     }
