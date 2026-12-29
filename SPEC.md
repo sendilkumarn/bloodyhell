@@ -64,9 +64,9 @@ PTY on one side of it and a window on the other.
 6. `confirm.blood` — `ichor.confirm`
    The close confirmation behind `marrow.confirm_on_close`: `PaneWork` folding
    the OSC 133 prompt/command lifecycle per pane, the `work_to_lose` predicate
-   (exact under shell integration, the alternate screen as its only fallback),
-   and the in-window panel — serum colours, `motion`-aware fade, `Enter` closes
-   and `Esc` cancels, and nothing underneath it is live.
+   (a running command, or the alternate screen), and the in-window panel — serum
+   colours, `motion`-aware fade, `Enter` closes and `Esc` cancels, and nothing
+   underneath it is live, keyboard included.
 
 7. `heart.blood` — `ichor.heart`
    `ui.app` wiring: `Body` (veins, active vein, marrow, palette, font size),

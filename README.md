@@ -442,19 +442,29 @@ With `confirm_on_close = true` (the default), closing the focused pane
 they would interrupt work. Nothing is asked when there is nothing to lose: a
 shell sitting at its prompt closes as quietly as it always did.
 
-**What counts as work.** One pane at a time:
+**What counts as work.** One pane at a time, on either of two pieces of positive
+evidence:
 
-- With [shell integration](#shell-integration-osc-133), the answer is exact: the
-  pane is busy from `OSC 133;C` (a command started running) until the next `A`,
-  `B` or `D` (a new prompt, a line being read, or the command finishing). A
-  missing `D` is not fatal — the next prompt ends the command too.
-- Without shell integration, `ichor` cannot see the process table from inside the
-  emulator, so it asks only on the one piece of positive evidence it does hold:
-  **the alternate screen**, which `vim`, `less`, `htop` and friends switch to and
-  a shell at its prompt never does. A pane on the primary screen that has never
-  reported an OSC 133 mark is taken to be idle, so a `make` running under a shell
-  without integration closes without a question. Install shell integration if you
-  want the exact rule; `ichor` would rather close quietly than ask every time.
+- **A command is running**, exactly as [shell
+  integration](#shell-integration-osc-133) reports it: from `OSC 133;C` (a
+  command started running) until the next `A`, `B` or `D` (a new prompt, a line
+  being read, or the command finishing). A missing `D` is not fatal — the next
+  prompt ends the command too. This is the only signal that sees a command which
+  prints nothing and leaves the screen alone.
+- **The alternate screen is active**, which `vim`, `less`, `htop` and friends
+  switch to and a shell at its prompt never does. This is all `ichor` has to go
+  on with no shell integration at all, and it still catches a full-screen program
+  whose `C` was lost to a flood of other output.
+
+Nothing else counts. `ichor` cannot see the process table from inside the
+emulator, so a pane on the primary screen with no shell integration is taken to
+be idle: a `make` running under a shell without integration closes without a
+question. Install shell integration if you want the exact rule; `ichor` would
+rather close quietly than ask every time.
+
+The decision is made on what the panes are doing at that instant: a close drains
+every pane's pending output first, so a command that has only just started still
+stops the close.
 
 Closing a tab or the window asks once, counting every busy pane in what would
 close. [With tmux enabled](#circulation), closing the window only detaches and
@@ -521,12 +531,12 @@ command finished), `ichor` enables four features:
   resuming its normal beat.
 - **Exact close confirmation**: a pane is known to be busy between `C` and the
   next `A`, `B` or `D`, so
-  [closing something that is busy](#closing-something-that-is-busy) asks exactly
-  when it should.
+  [closing something that is busy](#closing-something-that-is-busy) also sees a
+  command that prints nothing, not only a program that takes over the screen.
 
 Shells without OSC 133 integration keep working: prompt jumping and
 select-last-output degrade to strict no-ops, the cursor behaves normally, and the
-close confirmation falls back to the alternate screen as described above.
+close confirmation is left with the alternate screen as its only evidence.
 
 Mouse and vein bar interactions:
 
@@ -625,8 +635,8 @@ The core modules live in the package root.
     PNG reader behind `f=100`.
 - [`confirm.blood`](confirm.blood) (`ichor.confirm`) — the close confirmation:
   `PaneWork` tracking the OSC 133 prompt/command lifecycle per pane, the
-  `work_to_lose` predicate and its no-integration fallback, the `Confirm` panel
-  state and its text, plus the panel's own drawing and key handling.
+  `work_to_lose` predicate, the `Confirm` panel state and its text, plus the
+  panel's own drawing, focus trapping and key handling.
 - [`heart.blood`](heart.blood) (`ichor.heart`) — `Body`, `Signal`, `draw`, `on`,
   `shell`, and `run` integrating `ui.app.Runner`, multi-vein lifecycle, vein
   bar, host font metrics, clipboard sync and the `OSC 52` clipboard policy,

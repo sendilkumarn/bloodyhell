@@ -1,18 +1,19 @@
 namespace ichor.confirm
 
-test "work to lose follows the OSC 133 lifecycle, and the alternate screen when there is none" {
-    // No shell integration: a prompt is not work, but a full-screen program is.
+test "work to lose follows the OSC 133 lifecycle, or the alternate screen" {
+    // With no shell integration at all, a prompt is not work and a full-screen
+    // program is: the alternate screen is the only evidence there is.
     let bare: PaneWork = PaneWork {}
     assert !work_to_lose(bare, false)
     assert work_to_lose(bare, true)
 
-    // With integration the marks decide and the alternate screen stops counting,
-    // because a command that owns the screen has already announced itself.
+    // The alternate screen keeps counting even with integration, so a `C` lost
+    // to a saturated VT event queue still leaves a full-screen program safe.
     let w: PaneWork = PaneWork {}
     w.observe(.PromptStart)
-    assert w.integrated && !w.running
+    assert !w.running
     assert !work_to_lose(w, false)
-    assert !work_to_lose(w, true)
+    assert work_to_lose(w, true)
     w.observe(.CommandStart)
     assert !work_to_lose(w, false)
     w.observe(.CommandExecuted)
@@ -402,7 +403,7 @@ test "only a bare, fresh key press answers the question" {
     }
 }
 
-test "the key that answered the question is held until its release" {
+test "the keys the question swallowed are held until their release" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
         let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
@@ -420,11 +421,11 @@ test "the key that answered the question is held until its release" {
 
         // Held Enter: its repeats and its release belong to the question, not to
         // the pane that just took the focus.
-        assert b.answered_key == Option.Some(ui.KeyIn.Enter)
+        assert held_index(b, .Enter).is_some()
         on(mut b, Signal.KeyDown { key: .Enter, mods: ui.Mods {}, repeat: true }, mut cmds)
-        assert b.answered_key == Option.Some(ui.KeyIn.Enter)
+        assert held_index(b, .Enter).is_some()
         on(mut b, Signal.KeyUp { key: .Enter, mods: ui.Mods {} }, mut cmds)
-        assert b.answered_key == Option.None<ui.KeyIn>
+        assert held_index(b, .Enter).is_none()
 
         // Nothing of it reached the surviving shell.
         let tries: u64 = 0u64
@@ -590,7 +591,7 @@ test "the running count stays live under the question" {
     }
 }
 
-test "the answering key stays held while another key is pressed under it" {
+test "a key the question swallowed stays held while another is pressed under it" {
     provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
         let b: Body = body_running_a_command(m, 3u64)
@@ -598,14 +599,14 @@ test "the answering key stays held while another key is pressed under it" {
         on(mut b, Signal.Reflex(.Clamp), mut cmds)
         on(mut b, Signal.KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
         assert !b.confirm.open && b.veins.len() == 2u64
-        assert b.answered_key == Option.Some(ui.KeyIn.Enter)
+        assert held_index(b, .Enter).is_some()
 
         // An unrelated key under a still-held Enter must not release the hold,
         // or Enter's key-up would reach the pane that took the focus.
         on(mut b, Signal.KeyDown { key: .Left, mods: ui.Mods {}, repeat: false }, mut cmds)
-        assert b.answered_key == Option.Some(ui.KeyIn.Enter)
+        assert held_index(b, .Enter).is_some()
         on(mut b, Signal.KeyUp { key: .Enter, mods: ui.Mods {} }, mut cmds)
-        assert b.answered_key == Option.None<ui.KeyIn>
+        assert held_index(b, .Enter).is_none()
 
         // A fresh press of that key, with no release in between, is the user's
         // own again: a lost key-up can never leave Enter dead.
@@ -614,9 +615,119 @@ test "the answering key stays held while another key is pressed under it" {
         on(mut b, Signal.Reflex(.Clamp), mut cmds)
         assert b.confirm.open
         on(mut b, Signal.KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
-        assert b.answered_key == Option.Some(ui.KeyIn.Enter)
+        assert held_index(b, .Enter).is_some()
         on(mut b, Signal.KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
-        assert b.answered_key == Option.None<ui.KeyIn>
+        assert held_index(b, .Enter).is_none()
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a close decides on output that is only readable now" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let args: Vec<str> = Vec.new<str>()
+        args.push("-c")
+        args.push("printf '\\033]133;A\\007\\033]133;C\\007'; exec cat")
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/sh",
+            shell_args: move args,
+            motion: .Still,
+            ..ichor.marrow.Marrow.default()
+        }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // The child has written its marks but nothing has pumped them in yet, so
+        // the cached lifecycle still says the pane is idle.
+        let waited: u64 = 0u64
+        while waited < 50u64 && !b.vein_has_work(0u64) {
+            let _ = b.veins[0].pump_within(std.time.millis(20i64))
+            waited += 1u64
+            if waited == 50u64 { break }
+            // Deliberately do not drain: `request_close` must do that itself.
+            if b.veins[0].terminal.prompt_marks_len() > 0u64 { break }
+        }
+        assert b.veins[0].terminal.prompt_marks_len() > 0u64
+        assert !b.vein_has_work(0u64)
+
+        // Closing drains first, so it sees the command and asks.
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.vein_has_work(0u64)
+        assert b.confirm.open && b.veins.len() == 1u64
+        on(mut b, Signal.KeyDown { key: .Escape, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert !b.confirm.open && b.veins.len() == 1u64
+        b.clamp_all()
+    }
+}
+
+test "a paste asked for in the same turn never lands behind the question" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let b: Body = body_running_a_command(m, 2u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // `Cmd+V` only asks for the clipboard; the read happens later against the
+        // live window, which is long after the question is up.
+        on(mut b, Signal.Reflex(.Transfuse), mut cmds)
+        assert b.pending_transfuse_request
+        b.search.pending_paste = true
+
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.confirm.open
+        assert !b.pending_transfuse_request
+        assert !b.search.pending_paste
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a hidden Quick Terminal shows itself rather than appear to ignore a quit" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let b: Body = body_running_a_command(m, 1u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        b.quick = true
+        b.quick_visible = false
+
+        on(mut b, Signal.WindowCloseRequested, mut cmds)
+        assert b.confirm.open
+        assert b.quick_visible
+        assert !b.should_quit && !cmds_has_quit(mut cmds)
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "every key the question swallowed is held, not only the one that answered" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let b: Body = body_running_a_command(m, 2u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.confirm.open
+
+        // Hold an arrow key under the question, then cancel.
+        on(mut b, Signal.KeyDown { key: .Left, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert held_index(b, .Left).is_some()
+        on(mut b, Signal.KeyDown { key: .Escape, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert !b.confirm.open
+
+        // The arrow's repeats and its release belong to the question that ate its
+        // press, not to the shell that is live again.
+        assert held_index(b, .Left).is_some()
+        assert confirm_key(mut b, .Left, ui.Mods {}, true, mut cmds)
+        on(mut b, Signal.KeyUp { key: .Left, mods: ui.Mods {} }, mut cmds)
+        assert held_index(b, .Left).is_none()
+
+        // The hold is bounded: holding ten keys does not grow it without limit.
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.confirm.open
+        let f: u64 = 1u64
+        while f <= 10u64 {
+            on(mut b, Signal.KeyDown { key: .F { n: f.to_u8() }, mods: ui.Mods {}, repeat: false }, mut cmds)
+            f += 1u64
+        }
+        assert b.held_keys.len() == 8u64
         b.clamp_all()
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }

@@ -188,9 +188,9 @@ pub struct Body {
     priv drain_moving: bool = true,
     priv write_denial_reported: bool = false,
     priv read_denial_reported: bool = false,
-    /// The bare key that answered the last close question, held until its
-    /// release so neither its repeats nor its key-up reach the child.
-    priv answered_key: Option<ui.KeyIn> = .None,
+    /// Keys whose press the close question swallowed, each held until its own
+    /// release so neither its repeats nor its key-up reach the child afterwards.
+    priv held_keys: Vec<ui.KeyIn> = Vec.new<ui.KeyIn>(),
 }
 
 /// Construct initial organism state and draw the first terminal vein.
@@ -852,6 +852,13 @@ pub fn Body.pump_all(
 
     b.drain_moving = drained > 0u64
     refresh_confirm_busy(mut b)
+    if b.confirm.open {
+        // A click on chrome that sends no signal at all still moves `ui` focus
+        // off the viewport, and the viewport's handler is the only one that
+        // feeds the panel. Taking the keyboard back every pump traps it there
+        // for as long as the question is up, whatever the click was.
+        cmds.focus(terminal_view_id())
+    }
 
     if any_bytes || any_visual {
         b.needs_redraw = true
@@ -2525,6 +2532,13 @@ priv fn flush_host_clipboard(
 ) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if !r.is_open(ui.app.MAIN) {
         return
+    }
+    // A paste reads the host clipboard here and writes it straight to the child,
+    // which is exactly what the question is holding back. A write the child
+    // asked for earlier is fine: it is not input.
+    if b.confirm.open {
+        b.pending_transfuse_request = false
+        b.search.pending_paste = false
     }
     let write_opt: Option<str> = std.mem.replace(mut b.pending_clipboard_write, .None)
     if move write_opt is .Some(text) {

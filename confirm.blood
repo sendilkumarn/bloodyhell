@@ -24,10 +24,6 @@ pub enum Intent {
 /// evicts) to find out whether the pane is between `OSC 133;C` and its `D`.
 @derive(Copy, Eq, Show)
 pub struct PaneWork {
-    /// True once the pane has reported any OSC 133 mark. Sticky: a shell that
-    /// has shown ichor one mark will show it the rest, so losing the marks to
-    /// clot eviction must not quietly drop the pane back to the fallback rule.
-    pub integrated: bool = false,
     /// True between `OSC 133;C` (a command started running) and the next `A`,
     /// `B` or `D` (a fresh prompt, user input, or the command finishing).
     pub running: bool = false,
@@ -35,7 +31,6 @@ pub struct PaneWork {
 
 /// Fold one prompt lifecycle mark into the pane's record.
 pub fn PaneWork.observe(mut w: PaneWork, pe: vt.PromptEvent) {
-    w.integrated = true
     match pe {
         // `C` is the only mark that means a command now owns the terminal.
         .CommandExecuted => { w.running = true },
@@ -47,19 +42,22 @@ pub fn PaneWork.observe(mut w: PaneWork, pe: vt.PromptEvent) {
 
 /// Whether closing a pane would take work with it.
 ///
-/// With shell integration this is exact: a command is running, or it is not.
-/// Without it ichor cannot see the process table from inside the emulator, so it
-/// asks only on the one piece of positive evidence the emulator does hold — the
-/// alternate screen, which a full-screen program such as `vim`, `less` or `htop`
-/// switches to and a shell at its prompt never does. A pane on the primary
-/// screen that has never reported an OSC 133 mark is taken to be idle; ichor
-/// would rather close quietly than ask on every close.
+/// Two pieces of positive evidence, either of which is enough:
+///
+/// - Shell integration says a command is running (`OSC 133;C` without its `D`).
+///   This is the exact signal, and the only one that sees a command that prints
+///   nothing and leaves the screen alone.
+/// - The alternate screen is active: a full-screen program such as `vim`,
+///   `less` or `htop` owns the terminal, and a shell at its prompt never does.
+///   This is what ichor has to go on with no integration at all, and it is also
+///   what still catches a full-screen program whose `C` was lost — the VT event
+///   queue is bounded, and a pane that floods it between drains can drop one.
+///
+/// Nothing else counts. ichor cannot see the process table from inside the
+/// emulator, so a pane on the primary screen with no shell integration is taken
+/// to be idle: it would rather close quietly than ask on every close.
 pub fn work_to_lose(w: PaneWork, alt_screen: bool) -> bool {
-    if w.integrated {
-        w.running
-    } else {
-        alt_screen
-    }
+    w.running || alt_screen
 }
 
 /// A close waiting on the user's answer.
@@ -214,6 +212,12 @@ priv fn request_close(
     intent: ichor.confirm.Intent,
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    // Decide on what the panes are doing now, not on what they were doing when
+    // the last frame was routed: the runner defers FD wakes until routing ends,
+    // so an `OSC 133;C` that is already readable can otherwise arrive after the
+    // close that it should have stopped. Panes that exited meanwhile close
+    // themselves here, which is why `intent` names veins by id.
+    let _ = b.pump_all(mut cmds)
     let busy: u64 = if takes_work_with_it(b, intent) { b.busy_pane_count(intent) } else { 0u64 }
     if !b.marrow.confirm_on_close || busy == 0u64 {
         b.confirm = ichor.confirm.Confirm {}
@@ -235,6 +239,16 @@ priv fn request_close(
     b.dragging = .None
     b.selecting = false
     b.pointer.reset()
+    // A paste asked for in the same turn is flushed against the live window
+    // later, straight into the child, which would walk right past the question.
+    b.pending_transfuse_request = false
+    b.search.pending_paste = false
+    // A quit asked for while the Quick Terminal is hidden has to show itself:
+    // an invisible window cannot be answered, and quitting would look dead.
+    if b.quick && !b.quick_visible {
+        b.quick_visible = true
+        b.needs_focus = true
+    }
     b.needs_redraw = true
 }
 
@@ -370,45 +384,60 @@ priv fn confirm_key(
     repeat: bool,
     mut cmds: ui.Cmds<Signal>,
 ) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    if b.answered_key is .Some(answered) {
-        if key == answered {
-            // Swallow the auto-repeats of the press that answered the last
-            // question. A fresh press of that same key is the user's own again,
-            // so it releases the hold rather than risk a key that never works
-            // again after a lost key-up.
-            if repeat { return true }
-            b.answered_key = .None
-        }
-        // Any other key leaves the hold in place: the answering key is still
-        // down, and its release is still not the child's business.
+    if held_index(b, key) is .Some(at) {
+        // Swallow the auto-repeats of a press the panel already ate. A fresh
+        // press is the user's own again, so it releases the hold rather than
+        // risk a key that never works again after a lost key-up.
+        if repeat { return true }
+        let _ = b.held_keys.remove(at) ?? key
     }
     if !b.confirm.open { return false }
+    hold_key(mut b, key)
     if repeat || any_modifier(mods) { return true }
     if key is .Enter {
-        b.answered_key = .Some(key)
         confirm_close(mut b, mut cmds)
     } else if key is .Escape {
-        b.answered_key = .Some(key)
         cancel_close(mut b, mut cmds)
     }
     true
 }
 
-/// Handle one key release, swallowing the release of the key that answered the
-/// question. Returns `true` when the release must not reach the child.
+/// Where `key` sits in the list of presses the panel swallowed, if it is there.
+priv fn held_index(b: Body, key: ui.KeyIn) -> Option<u64> {
+    for i in 0u64..b.held_keys.len() {
+        if b.held_keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Remember that the panel swallowed this press, so its repeats and its release
+/// are swallowed too, however long the user holds it.
+///
+/// Bounded, because the list only ever holds keys that are physically down: past
+/// `MAX_HELD_KEYS` the oldest is forgotten rather than grown without limit.
+priv fn hold_key(mut b: Body, key: ui.KeyIn) {
+    if held_index(b, key).is_some() { return }
+    if b.held_keys.len() >= MAX_HELD_KEYS {
+        let _ = b.held_keys.remove(0u64) ?? key
+    }
+    b.held_keys.push(key)
+}
+
+/// How many simultaneously held keys the panel tracks. Nobody holds nine.
+priv const MAX_HELD_KEYS: u64 = 8u64
+
+/// Handle one key release, swallowing the release of any key whose press the
+/// panel swallowed. Returns `true` when the release must not reach the child.
 ///
 /// A shell in the Kitty keyboard protocol's event-reporting mode sees releases,
-/// and an Enter release with no matching press — in another pane, after the
-/// question closed one — is a keyboard state the child cannot make sense of.
+/// and a release with no matching press — in another pane, after the question
+/// closed one — is a keyboard state the child cannot make sense of.
 priv fn confirm_key_up(mut b: Body, key: ui.KeyIn) -> bool {
-    if b.confirm.open { return true }
-    if b.answered_key is .Some(answered) {
-        if key == answered {
-            b.answered_key = .None
-            return true
-        }
+    if held_index(b, key) is .Some(at) {
+        let _ = b.held_keys.remove(at) ?? key
+        return true
     }
-    false
+    b.confirm.open
 }
 
 /// Label of the tab a pending `.Tab` question would close, or `""` when the
