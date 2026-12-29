@@ -25,6 +25,21 @@ pub struct Origin {
     pub launch_dir: str = "",
     /// `$HOME`, or `""` when unset.
     pub home: str = "",
+    /// When set, no directory is chosen for a pane and the child inherits
+    /// ichor's own, as every build before directories were chosen did.
+    ///
+    /// The configured command is then something other than a plain
+    /// interactive shell — `shell_args = -c "cd src && make"`, or a relative
+    /// program we had no launch directory to anchor — and such a command can
+    /// mean a different file in a different directory. Moving it is not ours
+    /// to do.
+    pub inherit_only: bool = false,
+}
+
+/// True when the configured arguments are those of a plain interactive shell,
+/// which is the only command whose meaning does not depend on where it runs.
+pub fn is_plain_interactive(shell_args: [str]) -> bool {
+    shell_args.is_empty() || (shell_args.len() == 1u64 && shell_args[0] == "-l")
 }
 
 /// A path that is a working directory worth starting a shell in.
@@ -42,6 +57,7 @@ priv fn usable_start(path: str) -> bool {
 /// `$HOME`. An empty answer means "inherit ichor's own working directory",
 /// which is only reached when ichor knows nothing at all.
 pub fn Origin.start_directory(o: Origin, known: str) -> str {
+    if o.inherit_only { return "" }
     let k: str = local_directory(known)
     if usable_start(k) { return k }
     if usable_start(o.launch_dir) { return o.launch_dir.clone() }
@@ -55,6 +71,7 @@ pub fn Origin.start_directory(o: Origin, known: str) -> str {
 /// end of the ladder.
 pub fn Origin.openable_start_directory(o: Origin, known: str) -> str
     needs { std.os.Libc } {
+    if o.inherit_only { return "" }
     let k: str = local_directory(known)
     if usable_start(k) && is_open_dir(k) { return k }
     if usable_start(o.launch_dir) && is_open_dir(o.launch_dir) { return o.launch_dir.clone() }
@@ -105,29 +122,18 @@ pub fn anchored_path(word: str, launch_dir: str) -> str {
     "$base/$rel"
 }
 
-/// True when the configured command names a relative path that `launch_dir`
-/// cannot anchor — the one case where moving a pane into another directory
-/// would change which file the command means.
-pub fn command_is_adrift(shell: str, shell_args: [str], launch_dir: str) -> bool {
-    if !launch_dir.is_empty() { return false }
-    if is_relative_path(shell) { return true }
-    for arg in shell_args {
-        if is_relative_path(arg) { return true }
-    }
-    false
-}
-
-/// The configured command with every relative path in it anchored to the
-/// directory ichor was started in: the program, and arguments such as
-/// `./startup.sh` that the child would otherwise resolve against its own
-/// working directory. Flags and bare words are left alone.
-pub fn anchor_command(mut m: ichor.marrow.Marrow, launch_dir: str) {
-    m.shell = anchored_path(m.shell, launch_dir)
-    let anchored: Vec<str> = Vec.with_capacity(m.shell_args.len())
-    for arg in m.shell_args {
-        anchored.push(anchored_path(arg, launch_dir))
-    }
-    m.shell_args = move anchored
+/// Pin the configured command to where ichor was started, and say whether
+/// panes may be given directories of their own at all.
+///
+/// The program is anchored when it is a relative path, because argv[0] is
+/// unambiguously one. Arguments are left exactly as written — `-c "exec zsh"`
+/// is a command, not a path, and rewriting it would break the shell. Instead,
+/// anything but a plain interactive shell keeps ichor's working directory, so
+/// an argument like `startup.sh` goes on meaning the same file it always did.
+pub fn anchor_command(mut m: ichor.marrow.Marrow, mut o: Origin) {
+    m.shell = anchored_path(m.shell, o.launch_dir)
+    o.inherit_only = !is_plain_interactive(m.shell_args.view_of())
+        || is_relative_path(m.shell)
 }
 
 pub fn local_directory(raw: str) -> str {

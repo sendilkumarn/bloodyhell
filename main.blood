@@ -179,7 +179,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
 
     provide { pty.PtySys, std.os.Libc, ui.WindowHost } {
         let enabled: bool = !name.is_empty() || m.save_session || !m.tmux_path.is_empty()
-        let interactive: bool = m.shell_args.is_empty() || (m.shell_args.len() == 1u64 && m.shell_args[0] == "-l")
+        let interactive: bool = ichor.circulation.is_plain_interactive(m.shell_args.view_of())
         if enabled && !interactive {
             std.sys.Stdio.eprintln("ichor: session recovery requires empty shell_args or -l")
         }
@@ -233,16 +233,10 @@ priv fn launch(mut m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, nam
         launch_dir: std.sys.Fs.resolve(".") ?? "",
         home: std.sys.Env.var_non_empty("HOME") ?? "",
     }
-    // Panes open in their own directories now, so every relative path in the
-    // configured command has to be pinned to where ichor was started before
-    // any of them do.
-    ichor.circulation.anchor_command(mut m, origin.launch_dir)
-    // If there was no launch directory to anchor them to, moving a pane
-    // elsewhere would change which file the command names. Keep inheriting
-    // ichor's own working directory instead, as this build always used to.
-    if ichor.circulation.command_is_adrift(m.shell, m.shell_args.view_of(), origin.launch_dir) {
-        origin = ichor.circulation.Origin {}
-    }
+    // Panes open in their own directories now, so a relative program has to be
+    // pinned to where ichor was started before any of them do — and a command
+    // that is not a plain interactive shell keeps ichor's directory entirely.
+    ichor.circulation.anchor_command(mut m, mut origin)
     let live: Vec<u64> = ichor.circulation.live_ids(m)
     let saved: Option<ichor.circulation.Snapshot> = if !dir.is_empty() {
         ichor.circulation.load(dir)

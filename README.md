@@ -165,11 +165,15 @@ startup, or with a shell that emits no OSC 7 — it starts in the directory
 `ichor` itself was started from, and failing that in `$HOME`. Each candidate
 has to be a directory that can still be opened *and* entered, so a pane whose
 directory has since been deleted, unmounted or made unsearchable still opens a
-tab. Relative paths in the configured command — `shell = ./my-shell`,
-`shell_args = ./startup.sh` — are resolved against the directory `ichor` was
-started from rather than the pane's; flags and bare words are left alone. If
-there is no launch directory to resolve them against, panes keep inheriting
-`ichor`'s own working directory, so the command never changes meaning. A Dock, Finder or
+tab. A relative `shell` path (`./my-shell`) is resolved against the directory
+`ichor` was started from rather than the pane's.
+
+Only a plain interactive shell is moved this way. If `shell_args` is anything
+but empty or `-l` — `-c "cd src && make"`, `startup.sh` — the configured
+command may mean a different file in a different directory, so panes keep
+inheriting `ichor`'s own working directory and the arguments are passed exactly
+as written. The same applies when there is no launch directory to resolve a
+relative `shell` against. A Dock, Finder or
 `launchd` start reports `/` as its working directory; `ichor` discards that and
 uses `$HOME`, so a double-clicked Ichor opens at home rather than at the root of
 the disk.

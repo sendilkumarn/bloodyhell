@@ -218,35 +218,80 @@ test "a relative path in the command is pinned to where ichor was started" {
     assert anchored_path("./", "/home/me") == "./"
 }
 
-test "interpreter arguments are pinned too, and flags are left alone" {
-    let args: Vec<str> = Vec.new<str>()
-    args.push("-l")
-    args.push("./startup.sh")
-    args.push("prod")
+priv fn command_origin(shell: str, move args: Vec<str>, launch_dir: str) -> (ichor.marrow.Marrow, Origin) {
     let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
-        shell: "./my-shell",
+        shell: shell.clone(),
         shell_args: move args,
         ..ichor.marrow.Marrow.default()
     }
-    anchor_command(mut m, "/home/me/project")
-    assert m.shell == "/home/me/project/my-shell"
-    assert m.shell_args.len() == 3u64
-    assert m.shell_args[0] == "-l"
-    assert m.shell_args[1] == "/home/me/project/startup.sh"
-    assert m.shell_args[2] == "prod"
+    let o: Origin = Origin { launch_dir: launch_dir.clone(), home: "/home/me" }
+    anchor_command(mut m, mut o)
+    (move m, move o)
 }
 
-test "a command we cannot anchor keeps ichor's own working directory" {
-    let args: Vec<str> = Vec.new<str>()
-    args.push("./startup.sh")
-    let empty: Vec<str> = Vec.new<str>()
+priv fn words(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items { out.push(item.clone()) }
+    out
+}
 
-    // No launch directory to anchor to: moving the pane would change which
-    // file the command names, so the directory must not move.
-    assert command_is_adrift("./my-shell", empty.view_of(), "")
-    assert command_is_adrift("/bin/sh", args.view_of(), "")
-    // Anchored, or nothing relative in it at all: the pane may move freely.
-    assert !command_is_adrift("./my-shell", empty.view_of(), "/home/me")
-    assert !command_is_adrift("/bin/sh", empty.view_of(), "")
-    assert !command_is_adrift("zsh", empty.view_of(), "")
+test "arguments are never rewritten, because they are not all paths" {
+    provide { std.os.Libc } {
+    // `-c` takes a command, not a path. Rewriting it would break the shell.
+    let argv: [str; 2] = ["-c", "exec /bin/zsh -l"]
+    let (m, o) = command_origin("/bin/sh", words(argv), "/home/me/project")
+    assert m.shell == "/bin/sh"
+    assert m.shell_args[0] == "-c"
+    assert m.shell_args[1] == "exec /bin/zsh -l"
+    // Instead, a command that is not a plain interactive shell keeps ichor's
+    // own working directory, so nothing in it can change meaning.
+    assert o.inherit_only
+    assert o.openable_start_directory("/usr/share").is_empty()
+    assert o.start_directory("/usr/share").is_empty()
+    // $HOME survives for workspace cycling even then.
+    assert o.home == "/home/me"
+    }
+}
+
+test "a plain interactive shell is the one command panes may move" {
+    provide { std.os.Libc } {
+    let none: [str; 0] = []
+    let (m, o) = command_origin("/bin/zsh", words(none), "/home/me/project")
+    assert !o.inherit_only
+    assert m.shell == "/bin/zsh"
+    assert o.start_directory("/usr/share") == "/usr/share"
+
+    let login: [str; 1] = ["-l"]
+    let (_, with_login) = command_origin("/bin/zsh", words(login), "/home/me/project")
+    assert !with_login.inherit_only
+
+    // A relative program is pinned, and then panes may move after all.
+    let (rel, rel_origin) = command_origin("./my-shell", words(none), "/home/me/project")
+    assert rel.shell == "/home/me/project/my-shell"
+    assert !rel_origin.inherit_only
+
+    // With no launch directory to pin it to, the pane stays where ichor is.
+    let (adrift, adrift_origin) = command_origin("./my-shell", words(none), "")
+    assert adrift.shell == "./my-shell"
+    assert adrift_origin.inherit_only
+    assert adrift_origin.openable_start_directory("/usr/share").is_empty()
+
+    // A bare program name is a PATH lookup, which no directory changes.
+    let (bare, bare_origin) = command_origin("zsh", words(none), "")
+    assert bare.shell == "zsh"
+    assert !bare_origin.inherit_only
+    }
+}
+
+test "a script operand keeps the directory it was written against" {
+    provide { std.os.Libc } {
+    // `startup.sh` has no slash, so there is nothing to pin — but it is still
+    // resolved by the child, and `-c`-less arguments mean this is not a plain
+    // interactive shell, so the directory never moves underneath it.
+    let argv: [str; 1] = ["startup.sh"]
+    let (m, o) = command_origin("/bin/sh", words(argv), "/home/me/project")
+    assert m.shell_args[0] == "startup.sh"
+    assert o.inherit_only
+    assert o.openable_start_directory("/usr/share").is_empty()
+    }
 }
