@@ -119,6 +119,10 @@ pub struct Search {
     /// have to guess a direction, and guessing forward sends Shift+Enter the
     /// wrong way.
     pub pending_mark: Option<Mark> = .None,
+    /// The pane order as it was when `pending_mark` was taken. Rebuilt from
+    /// the surviving groups it would no longer contain the pane that closed,
+    /// which is the one thing it is needed for.
+    pub pending_prior: Vec<u64> = Vec.new<u64>(),
 }
 
 pub fn Search.insert(mut s: Search, text: str) {
@@ -314,10 +318,24 @@ priv fn locate_in(g: Results, m: Mark) -> Placement {
     if at < g.matches.len()
         && g.lifetime_row(at) == m.lifetime_row
         && g.matches[at].start_col == m.start_col {
-        .Exact(g.first + at)
-    } else {
-        .After(g.first + lo)
+        return .Exact(g.first + at)
     }
+    // That occurrence is gone. The ones still on the cell came before it, so
+    // its place is after them — falling back to the start of the run would
+    // send Enter to an occurrence the user has already seen.
+    let run_end: u64 = lo + same_cell_run(g, lo, m)
+    .After(g.first + run_end)
+}
+
+/// How many matches starting at `from` share the mark's cell.
+priv fn same_cell_run(g: Results, from: u64, m: Mark) -> u64 {
+    let n: u64 = 0u64
+    while from + n < g.matches.len()
+        && g.lifetime_row(from + n) == m.lifetime_row
+        && g.matches[from + n].start_col == m.start_col {
+        n += 1u64
+    }
+    n
 }
 
 priv fn pattern_rows(m: regex.Matcher, mut t: vt.Terminal) -> Vec<vt.SearchMatch> {
@@ -557,6 +575,7 @@ priv fn refresh_search(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySy
     // A different query, scope, case or regex setting is a different search:
     // a mark left over from the old one names a match nobody is looking for.
     b.search.pending_mark = .None
+    b.search.pending_prior = Vec.new<u64>()
     b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
     show_search_result(mut b, mut cmds)
 }
@@ -627,19 +646,40 @@ priv fn rebuild_keeping_place(mut b: Body, reverse: bool) -> bool {
     // way to. Taking a fresh mark here would take it from the provisional
     // place that rescan left the selection, and the match they asked for
     // would be skipped.
+    let pending: bool = b.search.pending_mark.is_some()
     let mark: Option<ichor.search.Mark> = match b.search.pending_mark {
         .Some(m) => .Some(m),
         .None => b.search.mark(),
     }
-    let prior: Vec<u64> = b.search.group_ids()
+    // The order that goes with the mark: the one captured when it was taken
+    // if it is a pending mark, since the pane it names may already be gone
+    // from the groups and only that older order says where it sat.
+    let prior: Vec<u64> = if pending {
+        b.search.pending_prior.clone()
+    } else {
+        b.search.group_ids()
+    }
     b.search.rescan_stale(mut b.veins, b.vein_ids, b.active_vein)
     match move mark {
         .Some(m) => {
             let exact: bool = b.search.restore(m, reverse, prior.view_of())
-            b.search.pending_mark = if exact { .None } else { .Some(m) }
+            if exact {
+                b.search.pending_mark = .None
+                b.search.pending_prior = Vec.new<u64>()
+            } else {
+                b.search.pending_mark = .Some(m)
+                b.search.pending_prior = move prior
+            }
             exact
         },
-        .None => { b.search.pending_mark = .None; true },
+        // Nothing was selected before — an empty result set that output has
+        // just filled, most likely. The scan has already chosen where to
+        // start, so advancing from it would step over that first match.
+        .None => {
+            b.search.pending_mark = .None
+            b.search.pending_prior = Vec.new<u64>()
+            false
+        },
     }
 }
 
@@ -694,13 +734,14 @@ priv fn search_key(mut b: Body, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<
             // left the mark for this moment, when the direction is known.
             match b.search.pending_mark {
                 .Some(m) => {
-                    let prior: Vec<u64> = b.search.group_ids()
+                    let prior: Vec<u64> = b.search.pending_prior.clone()
                     b.search.restore(m, reverse, prior.view_of())
                 },
                 .None => true,
             }
         }
         b.search.pending_mark = .None
+        b.search.pending_prior = Vec.new<u64>()
         // When the selected match is gone, the selection now sits where it
         // was, in the direction asked for; advancing would step over it.
         if exact { b.search.advance(reverse) }

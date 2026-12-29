@@ -217,6 +217,81 @@ test "a reset or a rewrap makes old row numbers meaningless" {
     assert !s.restore(m, false, prior.view_of())
 }
 
+test "a pane that closed is still placed after a later rescan" {
+    let s = Search {}
+    let ids: [u64; 3] = [1u64, 2u64, 3u64]
+    for id in ids {
+        let g = one_group(id, 1u64, 0u64, 80u64, [0u64])
+        g.first = s.count
+        s.groups.push(move g)
+        s.count += 1u64
+    }
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+
+    // Pane B closes. A rescan happens before any navigation, so the order
+    // that knew where B sat has to be kept with the mark; rebuilding it from
+    // what is left would no longer mention B at all.
+    s.groups.clear()
+    s.count = 0u64
+    let survivors: [u64; 2] = [1u64, 3u64]
+    for id in survivors {
+        let g = one_group(id, 2u64, 0u64, 80u64, [0u64])
+        g.first = s.count
+        s.groups.push(move g)
+        s.count += 1u64
+    }
+    s.pending_mark = .Some(m)
+    s.pending_prior = prior.clone()
+
+    // Resolved with the kept order, forward reaches C and back reaches A.
+    assert !s.restore(m, false, s.pending_prior.view_of())
+    assert s.current == 1u64
+    assert !s.restore(m, true, s.pending_prior.view_of())
+    assert s.current == 0u64
+
+    // Resolved with the order as it is now, B is nowhere and both answers
+    // fall off the end — which is the bug this keeps away.
+    let shortened: Vec<u64> = s.group_ids()
+    assert !s.restore(m, false, shortened.view_of())
+    assert s.current == 0u64
+}
+
+test "a vanished occurrence on a shared cell is placed after the survivors" {
+    let s = Search {}
+    // Two matches on one cell, as a grapheme that repeats a scalar gives.
+    let matches = Vec.new<vt.SearchMatch>()
+    matches.push(vt.SearchMatch { abs_row: 3u64, start_col: 5u64, end_col: 7u64 })
+    matches.push(vt.SearchMatch { abs_row: 3u64, start_col: 5u64, end_col: 7u64 })
+    matches.push(vt.SearchMatch { abs_row: 8u64, start_col: 0u64, end_col: 2u64 })
+    s.groups.push(Results {
+        id: 4u64, generation: 1u64, first: 0u64, evicted: 0u64,
+        cols: 80u64, alt: false, reflow: 0u64, matches: move matches,
+    })
+    s.count = 3u64
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.dup == 1u64
+
+    // The cell is rewritten and only one occurrence is left there. The
+    // second one's place is after the survivor, not on it.
+    let after = Vec.new<vt.SearchMatch>()
+    after.push(vt.SearchMatch { abs_row: 3u64, start_col: 5u64, end_col: 7u64 })
+    after.push(vt.SearchMatch { abs_row: 8u64, start_col: 0u64, end_col: 2u64 })
+    s.groups.clear()
+    s.groups.push(Results {
+        id: 4u64, generation: 2u64, first: 0u64, evicted: 0u64,
+        cols: 80u64, alt: false, reflow: 0u64, matches: move after,
+    })
+    s.count = 2u64
+    assert !s.restore(m, false, prior.view_of())
+    assert s.current == 1u64
+    assert !s.restore(m, true, prior.view_of())
+    assert s.current == 0u64
+}
+
 namespace ichor.heart
 
 test "search captures input, reveals history, navigates veins and toggles regex and case" {

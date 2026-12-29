@@ -130,6 +130,30 @@ that `cell_width` and `cell_height` match the advance the font actually
 renders at, which is the other way selection could drift, and which needs
 measuring on screen.
 
+## 6. Search marks and rows pinned below a scrolling region
+
+**Status:** open, narrow, understood. Not a correctness risk outside the case
+described.
+
+The selected search match is remembered as a *lifetime row* — rows the clot has
+already evicted, plus the row the match sits on — which is stable across
+eviction, and compared only within one reflow generation, which makes it stable
+across resets and rewraps.
+
+It is not stable for a row pinned below a partial scrolling region. A program
+that sets a region from the top of the screen to just above a status line makes
+`vt.screen_scroll_up_ext` append to the clot and copy the pinned rows to higher
+absolute rows, so a match on that status line gets a new lifetime row without
+moving on screen. A rescan then reads it as "the selected match is gone", places
+the selection after it, and under continuous output Enter can keep landing on it
+instead of moving on.
+
+What it would take: a row identity that survives being copied. `vt` has
+`RowId`, but `Terminal.row_id` addresses the viewport, not an absolute row, so
+there is no way to ask for the identity of a match sitting in the clot. Closing
+this properly means a `vt` API that answers that, after which the mark should
+carry a row id rather than a row number.
+
 ## 5. Unverified on screen
 
 Rendering, not logic. `vt` handles these and `perfuse` has coalescing tests for
