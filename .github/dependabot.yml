@@ -1,0 +1,16 @@
+# Pinned action SHAs do not update themselves, and an unmaintained pin is how a
+# workflow quietly keeps running a version with a known problem. Blood's own
+# toolchain pin lives in .github/blood-toolchain.env and is bumped by hand,
+# because its three checksums have to move together.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: sunday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+    labels:
+      - dependencies

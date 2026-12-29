@@ -1,0 +1,54 @@
+name: Lint CI
+
+# The workflows and the packaging scripts are the one part of this repository
+# that `blood check` and `blood test` say nothing about, and the part whose
+# mistakes only surface during a release. Lint them like code.
+on:
+  pull_request:
+  push:
+    branches: [main, 'release/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: actionlint and shellcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v$VERSION/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  actionlint.tar.gz" | sha256sum --check -
+          tar -xzf actionlint.tar.gz actionlint
+          install -m 0755 actionlint /usr/local/bin/actionlint
+          actionlint --version
+
+      - name: Check shellcheck is present
+        run: shellcheck --version
+
+      # actionlint runs shellcheck over every `run:` block; passing it
+      # explicitly means a missing shellcheck is an error rather than a silent
+      # downgrade to YAML-only checking.
+      - name: actionlint
+        run: actionlint -no-color -oneline -shellcheck "$(command -v shellcheck)"
+
+      - name: shellcheck the packaging scripts
+        run: shellcheck --shell=sh --severity=style scripts/*.sh build.sh
