@@ -32,7 +32,7 @@ PTY on one side of it and a window on the other.
 
 2. `serum.blood` — `ichor.serum`
    Named serums to a `vt.Palette`: 16 ANSI colors + fg, bg, cursor, selection.
-   Ships `"bloodyhell"` (the current default), plus `"mono"` light and dark.
+   Ships `"arterial"` (the default), `"venous"`, `"plasma"` and `"oxide"`.
    Lookup by name returns `Option`.
 
 3. `vein.blood` — `ichor.vein`

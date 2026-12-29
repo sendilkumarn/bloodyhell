@@ -242,19 +242,20 @@ quietly.
 
 | Key | Aliases | Default | Accepted Values |
 |---|---|---|---|
-| `font_family` | — | `"monospace"` | Any non-empty font family name (`"monospace"` uses built-in `ui.FACE_MONO`; other names register regular and bold faces with the host) |
+| `font_family` | — | `"Menlo"` | Any non-empty font family name (the literal `"monospace"` selects the built-in `ui.FACE_MONO` face; any other name registers regular and bold faces with the host) |
 | `font_size` | — | `14.0` | Float in `4.0..=256.0` (points) |
-| `serum` | `theme` | `"bloodyhell"` | Non-empty serum name (case-insensitive; unknown names warn on `stderr` with available serums and fall back to `"bloodyhell"`) |
+| `serum` | `theme` | `"arterial"` | `arterial`, `venous`, `plasma`, `oxide` (case-insensitive; unknown names warn on `stderr` with the available serums and fall back to `"arterial"`) |
 | `clot_lines` | `clot`, `scrollback_lines` | `10000` | Integer in `0..=10000000` (`0` disables the clot) |
 | `cursor_shape` | — | `block` | `block`, `underline`, `bar` (alias: `beam`) |
 | `cursor_blink` | — | `true` | Boolean: `true`/`yes`/`on`/`1` or `false`/`no`/`off`/`0` |
-| `window_padding` | — | `8.0` | Float in `0.0..=256.0` (points, applied on all four sides) |
+| `window_padding` | — | `12.0` | Float in `0.0..=256.0` (points, applied on all four sides) |
 | `shell` | — | `"/bin/sh"` | Non-empty path or program name to spawn |
 | `shell_args` | — | *(empty)* | Whitespace-separated arguments (supports `'...'` and `"..."` with `\"` and `\\` escapes) |
 | `option_as_alt` | — | `none` | `none` (`false`), `left`, `right`, `both` (`true`) |
 | `tmux_path` | — | *(empty)* | Absolute path to a tmux executable for live sessions |
 | `save_session` | — | `false` | Save a local transcript and tab layout on clean window close |
 | `confirm_on_close` | `confirm_on_clamp` | `true` | Boolean: `true`/`yes`/`on`/`1` or `false`/`no`/`off`/`0` *(parsed and stored in `Marrow`; clamping a vein or closing a window currently completes immediately)* |
+| `motion` | — | `full` | `full` (systole, bleed, flush and clamp), `calm` (systole cursor beat only), `still` (no animation at all) |
 
 Example marrow file:
 
@@ -262,14 +263,15 @@ Example marrow file:
 # ~/.config/ichor/marrow
 font_family = "JetBrains Mono"
 font_size = 15
-serum = bloodyhell
+serum = arterial
 clot_lines = 25000
 cursor_shape = bar
 cursor_blink = true
-window_padding = 8
+window_padding = 12
 shell = /bin/zsh
 shell_args = -l
 option_as_alt = left
+motion = full
 ```
 
 ## The mark
@@ -287,15 +289,23 @@ are committed so that building Ichor needs no SVG renderer.
 ## Built-in Serums
 
 Each serum provides 16 ANSI palette entries, foreground, background, cursor,
-selection foreground/background, and a light/dark `vt.ColorScheme`:
+selection foreground/background, the chrome tokens the window itself is drawn
+with (`packed_deep`, `buffy`, `venous`, `arterial`), and a light/dark
+`vt.ColorScheme`:
 
-| Name | Aliases | Scheme | Background | Foreground | Cursor | Selection BG / FG |
-|---|---|---|---|---|---|---|
-| `bloodyhell` *(default)* | — | Dark | `#141214` | `#e8dfdc` | `#e03a3e` | `#521b22` / `#f5ece9` |
-| `mono-dark` | `mono`, `mono_dark`, `mono dark` | Dark | `#121212` | `#e0e0e0` | `#f5f5f5` | `#3d3d3d` / `#ffffff` |
-| `mono-light` | `mono_light`, `mono light` | Light | `#f5f5f5` | `#1a1a1a` | `#121212` | `#cccccc` / `#0a0a0a` |
+| Name | Scheme | Background | Foreground | Cursor | Selection BG / FG |
+|---|---|---|---|---|---|
+| `arterial` *(default)* | Dark | `#2A0A12` | `#E3D9B0` | `#F0434F` | `#5A1020` / `#F2EBD8` |
+| `venous` | Dark | `#1B0914` | `#D8D2B8` | `#E84660` | `#441530` / `#ECE6D8` |
+| `plasma` | Light | `#F2EBD4` | `#260910` | `#D22A3A` | `#DFB8BC` / `#1E070D` |
+| `oxide` | Dark | `#241818` | `#D4CAB4` | `#C45056` | `#4A2B2E` / `#E6DFCE` |
 
-Serum lookup trims whitespace and is case-insensitive.
+`arterial` is the centrifuged sample itself: straw plasma on packed-cell
+maroon. `venous` is the same blood deoxygenated — cooler and darker. `plasma`
+inverts it into daylight, and `oxide` is the dried, muted iron-oxide version.
+
+Serum lookup trims whitespace and is case-insensitive. There are no aliases; a
+name outside the four above warns on `stderr` and falls back to `arterial`.
 
 ## Circulation
 
@@ -436,8 +446,8 @@ The core modules live in the package root.
   `key = value` parser (`parse`, `parse_over`, `load_file`), warning collection,
   and typed `ParseError`.
 - [`serum.blood`](serum.blood) (`ichor.serum`) — `Serum` definition,
-  `vt.Palette` conversion, built-in serums (`bloodyhell`, `mono_dark`,
-  `mono_light`), `names`, and `lookup`.
+  `vt.Palette` conversion, built-in serums (`arterial`, `venous`, `plasma`,
+  `oxide`), `names`, and `lookup`.
 - [`vein.blood`](vein.blood) (`ichor.vein`) — `Vein` combining a `pty.Pty` and
   `vt.Terminal`: spawning, non-blocking/timed `pump`, safe `write`,
   `resize_with_pixels` / `resize_terminal`, `drain` / `drain_terminal_events`
