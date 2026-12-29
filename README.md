@@ -222,6 +222,18 @@ shell_args = -l
 option_as_alt = left
 ```
 
+## The mark
+
+The icon is the same centrifuged vial the palette is named for. Spin a sample
+and it separates into three bands, and the icon shows them in their real order
+and roughly their real proportions: straw plasma on top at about 55% of the
+volume, the thin pale buffy coat between, and packed red cells sunk to the
+bottom. Arterial red is spent in one place, as the palette asks.
+
+`docs/images/ichor-icon.svg` is the source. After editing it, run
+`./scripts/icons.sh` to regenerate the PNGs and `docs/Ichor.icns`; the rasters
+are committed so that building Ichor needs no SVG renderer.
+
 ## Built-in Serums
 
 Each serum provides 16 ANSI palette entries, foreground, background, cursor,
