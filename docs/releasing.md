@@ -42,7 +42,7 @@ unless the rehearsal is run.
 
 | Runner | Platform | Artifacts |
 |---|---|---|
-| `macos-15` | `macos-arm64` | `.dmg`, `.zip` |
+| `macos-26` | `macos-arm64` | `.dmg`, `.zip` |
 | `ubuntu-24.04` | `linux-x86_64` | `.tar.gz`, `.AppImage` |
 | `ubuntu-24.04-arm` | `linux-arm64` | `.tar.gz`, `.AppImage` |
 

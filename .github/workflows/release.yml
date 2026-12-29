@@ -90,9 +90,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-15 and macos-latest are the Apple silicon labels; the Intel
-          # ones cannot be used, because Blood has no macos-x86_64 toolchain.
-          - runner: macos-15
+          # Apple silicon only: Blood has no macos-x86_64 toolchain, so the
+          # Intel labels cannot be used at all. macos-26 rather than macos-15
+          # because runner capacity is per image, and macos-15 twice failed to
+          # acquire a runner at all while releasing 0.1.0.
+          - runner: macos-26
             platform: macos-arm64
           - runner: ubuntu-24.04
             platform: linux-x86_64
