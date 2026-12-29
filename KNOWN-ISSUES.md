@@ -68,16 +68,30 @@ will be refused, so instrument by bisecting branches instead.
 
 ## 3. Flaky PTY spawn tests under sanitizers
 
-**Status:** real, low impact.
+**Status:** addressed. The cause is removed; the original flake was never
+reproduced, so this is not proof it is gone.
 
-The three tests that spawn a real child (`/bin/echo`, `/bin/cat`) are
-timing-dependent: they pump a PTY with a bounded number of attempts. Under the
-slower `--asan` / `--ubsan` builds one of them failed once in four runs, then
-passed in the next three. The plain suite has not been seen to flake.
+The three tests that drive a real child (`/bin/echo`, `/bin/cat`) waited on a
+fixed count of 100 pump attempts. That is a bet on how fast the machine is:
+under the slower `--asan` / `--ubsan` builds one of them failed once in four
+runs, having run out of attempts while the child was merely slow, not wrong.
+Sanitizers reported no diagnostic.
 
-Not undefined behaviour - sanitizers reported no diagnostic, the test simply ran
-out of pump attempts. Fix properly by making those tests wait on a deadline rather
-than an attempt count.
+They now wait on a ten-second wall-clock deadline taken from
+`std.perf.now_ns()`, which needs no service and so works in the `/bin/cat`
+test that provides no clock. A deadline fails only when the work genuinely did
+not happen; ten seconds is far longer than any of these children need even
+under a sanitizer, so a failure now means something is actually wrong.
+
+Evidence: 13 sanitizer runs after the change (6 x `--asan -k spawn`,
+4 x `--ubsan -k pumping`, 3 x `--asan -k pumping`) all passed. The honest
+caveat is that the flake was not reproduced beforehand, so these runs show the
+tests are stable, not that the specific failure is impossible.
+
+Still open, and separate: `blood lint` reports `sleep_in_test` on the 2 ms
+yield inside these loops. The lint suggests `std.sys.Clock.Fixed`, but these
+tests wait on a real `waitpid` — a fake clock cannot make a real child exit
+sooner. Removing the sleep means waiting on the process event itself.
 
 ## 4. Unverified on screen
 

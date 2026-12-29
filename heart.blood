@@ -2442,6 +2442,14 @@ test "window title updates from OSC title symptoms and reflexes control font, cl
     }
 }
 
+/// How long a test that drives a real child process waits for that child. A
+/// fixed number of pump attempts is a bet on how fast the machine is: under
+/// `--asan` one of these loops ran out of attempts once in four runs while the
+/// child was merely slow, not wrong. A deadline fails only when the work
+/// genuinely did not happen, and ten seconds is far longer than any of these
+/// children need even under a sanitizer.
+priv const CHILD_DEADLINE_NS: u64 = 10u64 * 1000u64 * 1000u64 * 1000u64
+
 test "pumping a live vein requests redraw when bytes arrive and clamps flatlined last vein" {
     provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let args: Vec<str> = Vec.new<str>()
@@ -2457,9 +2465,9 @@ test "pumping a live vein requests redraw when bytes arrive and clamps flatlined
 
         let saw_redraw: bool = false
         let saw_quit: bool = false
-        let attempts: u64 = 0u64
+        let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
 
-        while attempts < 100u64 && !body.should_quit {
+        while !body.should_quit && std.perf.now_ns() < deadline {
             if body.veins.len() > 0u64 {
                 let n: u64 = body.veins[0].pump_within(std.time.millis(20i64))
                 if n > 0u64 {
@@ -2478,7 +2486,6 @@ test "pumping a live vein requests redraw when bytes arrive and clamps flatlined
             // EOF can arrive before waitpid reports exit. Once the PTY stops
             // blocking, yield between pumps as the window timer would.
             if !body.should_quit { std.time.sleep(std.time.millis(2i64)) }
-            attempts += 1u64
         }
 
         assert saw_redraw
