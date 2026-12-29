@@ -21,6 +21,13 @@ priv const VEIN_SLOT_MIN_WIDTH: f32 = 84.0f32
 priv const VEIN_SLOT_MAX_WIDTH: f32 = 180.0f32
 priv const VEIN_UNDERLINE_HEIGHT: f32 = 2.0f32
 
+/// Type size of everything in the vein bar, pills and notices alike.
+priv const VEIN_BAR_FONT_PT: f32 = 12.0f32
+
+/// Where a notice sits in the vein bar: a 16pt line centred in the 44pt strip.
+priv const NOTICE_TEXT_HEIGHT: f32 = 16.0f32
+priv const NOTICE_BASELINE_Y: f32 = (VEIN_BAR_HEIGHT - NOTICE_TEXT_HEIGHT) / 2.0f32
+
 /// Font size increment/decrement step in points for `Dilate` / `Constrict`.
 pub const FONT_SIZE_STEP: f32 = 1.0f32
 
@@ -731,6 +738,12 @@ pub fn Body.pump_all(
         }
 
         let symptoms: Vec<ichor.vein.Symptom> = b.veins[i].drain()
+        // `drain` answers the child's own queries. A refused reply leaves the
+        // program that asked waiting, so say so rather than let it look like a
+        // hang with no cause.
+        if b.veins[i].take_reply_failure() is .Some(e) {
+            report_write(mut b, "terminal reply", .Err(e))
+        }
         let flatlined: bool = false
         for sym in move symptoms {
             match move sym {
@@ -1477,7 +1490,7 @@ priv fn draw_vein_bar(
     let active_bg: ui.Color = bg_ui
     let inactive_bg: ui.Color = bar_bg
     let hover_bg: ui.Color = ui.Color.mix_srgb(bar_bg, venous_ui, 0.45f32)
-    let bar_font: ui.Font = ui.Font.sized(12.0f32, ui.FACE_REGULAR)
+    let bar_font: ui.Font = ui.Font.sized(VEIN_BAR_FONT_PT, ui.FACE_REGULAR)
 
     let bar_style: ui.StyleId = v.style(ui.Style.plain().with_bg(bar_bg))
     let active_style: ui.StyleId = v.style(
@@ -1570,19 +1583,35 @@ priv fn draw_vein_bar(
 
         // A notice sits at the right end of the bar, painted over the row rather
         // than laid out in it so it cannot push the vein pills around while it
-        // comes and goes.
+        // comes and goes. It needs its own group: `View.paint_text` reaches the
+        // open group only before that group's first child, and the vein pills
+        // are already in this stack — painting straight into the stack here
+        // silently draws nothing, which is how a notice about lost input would
+        // itself get lost.
         if b.notice_text() is .Some(text) {
-            let text_w: f32 = v.measure_text(text, bar_font)
-            let _ = v.paint_text(text, ui.PaintText {
-                at: ui.Rect {
-                    x: std.f32.max(WINDOW_BUTTON_INSET_X, b.window_w - VEIN_BAR_PAD_X - text_w),
-                    y: 14.0f32,
-                    w: text_w,
-                    h: 16.0f32,
-                },
-                color: fg_ui,
-                font: bar_font,
-            })
+            // A measurement of zero means the host has not resolved this face
+            // yet, and `paint_text` drops a zero-width mark, so fall back to an
+            // estimate rather than let the notice go missing on the frame it is
+            // raised. The pill widths guard the same way, through
+            // `clamp_vein_slot_width`.
+            let measured: f32 = v.measure_text(text, bar_font)
+            let text_w: f32 = if measured > 1.0f32 {
+                measured
+            } else {
+                text.len().to_f32() * VEIN_BAR_FONT_PT * 0.6f32
+            }
+            v.col("ichor_veinbar_notice", ui.Box.fill()) { mut v =>
+                let _ = v.paint_text(text, ui.PaintText {
+                    at: ui.Rect {
+                        x: std.f32.max(WINDOW_BUTTON_INSET_X, b.window_w - VEIN_BAR_PAD_X - text_w),
+                        y: NOTICE_BASELINE_Y,
+                        w: text_w,
+                        h: NOTICE_TEXT_HEIGHT,
+                    },
+                    color: fg_ui,
+                    font: bar_font,
+                })
+            }
         }
 
         // Vein bar bottom border (venous chrome) and sliding active vein underline (Clamp).
