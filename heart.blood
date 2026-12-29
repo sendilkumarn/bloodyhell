@@ -74,6 +74,10 @@ pub enum Signal {
     WindowChanged(ui.WindowInfo),
     /// The user requested to close the window.
     WindowCloseRequested,
+    /// Answer close confirmation `seq` with yes and carry the close out.
+    ConfirmClose(u64),
+    /// Answer close confirmation `seq` with no and leave everything running.
+    CancelClose(u64),
     ToggleQuick,
     CloseTab(u64),
     /// Execute a high-level reflex from `ichor.pulse`.
@@ -121,6 +125,7 @@ priv struct Notice {
 /// consume cleanly with `Body.clamp_all(move b)` on shutdown.
 pub struct Body {
     pub search: ichor.search.Search = ichor.search.Search {},
+    pub confirm: ichor.confirm.Confirm = ichor.confirm.Confirm {},
     pub veins: Vec<ichor.vein.Vein>,
     pub active_vein: u64,
     pub quick: bool = false,
@@ -186,6 +191,12 @@ pub struct Body {
     priv drain_moving: bool = true,
     priv write_denial_reported: bool = false,
     priv read_denial_reported: bool = false,
+    /// Keys whose press the close question swallowed, each held until its own
+    /// release so neither its repeats nor its key-up reach the child afterwards.
+    priv held_keys: Vec<ui.KeyIn> = Vec.new<ui.KeyIn>(),
+    /// Serial number of the last close question raised, so an answer aimed at a
+    /// question that has been replaced cannot answer the one replacing it.
+    priv next_confirm_seq: u64 = 0u64,
 }
 
 /// Construct initial organism state and draw the first terminal vein.
@@ -584,6 +595,9 @@ pub fn Body.has_active_motion(b: Body) -> bool {
     if !b.marrow.motion.allows_effects() {
         return false
     }
+    if b.confirm.fading(b.now_ns) {
+        return true
+    }
     b.flush_start_ns.is_some() || b.clamp_start_ns.is_some() || b.has_active_bleed() || b.flatline_active()
 }
 
@@ -601,6 +615,9 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
     let changed: bool = false
 
     if b.marrow.motion.allows_effects() {
+        if b.confirm.fading(b.now_ns) {
+            changed = true
+        }
         if b.flush_start_ns is .Some(t0) {
             changed = true
             if ichor.perfuse.elapsed_ns_since(b.now_ns, t0) >= ichor.perfuse.FLUSH_DURATION_NS {
@@ -836,6 +853,14 @@ pub fn Body.pump_all(
     }
 
     b.drain_moving = drained > 0u64
+    refresh_confirm_busy(mut b)
+    if b.confirm.open {
+        // A click on chrome that sends no signal at all still moves `ui` focus
+        // off the viewport, and the viewport's handler is the only one that
+        // feeds the panel. Taking the keyboard back every pump traps it there
+        // for as long as the question is up, whatever the click was.
+        cmds.focus(terminal_view_id())
+    }
 
     if any_bytes || any_visual {
         b.needs_redraw = true
@@ -1048,6 +1073,9 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                     }
                 }
             }
+            // Last child of the stack, so the question covers every pane, the
+            // dividers and the find bar alike.
+            draw_confirm(b, mut v)
         }
         if b.quick { v.key(ichor.quick.key(), ui.Mods {}, Signal.ToggleQuick) }
         v.on_input(|move ev| input_event_to_reply(move ev))
@@ -1108,34 +1136,36 @@ pub fn on(
             }
         },
         .CloseTab(id) => {
-            let tab = b.layout.tab(id)
-            let members = Vec.new<u64>()
-            for vid in b.vein_ids {
-                if b.layout.tab(vid) == tab { members.push(vid) }
-            }
-            for vid in members {
-                let idx = vein_index(b, vid)
-                if idx < b.veins.len() { clamp_vein_at(mut b, idx, true, mut cmds) }
-            }
+            if swallow_while_open(mut b, mut cmds) { return }
+            request_close(mut b, .Tab(id), mut cmds)
         },
         .WindowCloseRequested => {
-            b.should_quit = true
-            cmds.quit()
+            request_close(mut b, .Window, mut cmds)
+        },
+        .ConfirmClose(seq) => {
+            confirm_close_seq(mut b, seq, mut cmds)
+        },
+        .CancelClose(seq) => {
+            cancel_close_seq(mut b, seq, mut cmds)
         },
         .Reflex(reflex) => {
+            if swallow_while_open(mut b, mut cmds) { return }
             handle_reflex(mut b, reflex, mut cmds)
         },
         .SwitchVein(idx) => {
+            if swallow_while_open(mut b, mut cmds) { return }
             if idx < b.veins.len() && idx != b.active_vein {
                 switch_active_vein(mut b, idx, mut cmds)
             }
         },
         .ClampVeinAt(idx) => {
-            if idx < b.veins.len() {
-                clamp_vein_at(mut b, idx, true, mut cmds)
+            if swallow_while_open(mut b, mut cmds) { return }
+            if idx < b.vein_ids.len() {
+                request_close(mut b, .Pane(b.vein_ids[idx]), mut cmds)
             }
         },
         .TransfuseText(text) => {
+            if b.confirm.open { return }
             if b.search.open {
                 b.search.insert(text)
                 refresh_search(mut b, mut cmds)
@@ -1144,6 +1174,7 @@ pub fn on(
             transfuse_text_into_active(mut b, text)
         },
         .KeyDown { key, mods, repeat } => {
+            if confirm_key(mut b, key, mods, repeat, mut cmds) { return }
             if workspace_key(b, key, mods) {
                 if !repeat { b.cycle_backwards = .Some(key is .Left) }
                 return
@@ -1156,7 +1187,7 @@ pub fn on(
             )
         },
         .KeyUp { key, mods } => {
-            if b.search.open || workspace_key(b, key, mods) { return }
+            if confirm_key_up(mut b, key) || b.search.open || workspace_key(b, key, mods) { return }
             dispatch_pulse(
                 mut b,
                 make_input_event(.KeyUp { key }, 0.0f32, 0.0f32, mods),
@@ -1164,6 +1195,7 @@ pub fn on(
             )
         },
         .TextInput(text) => {
+            if confirm_text(mut b, text) { return }
             if b.search.open {
                 b.search.insert(text)
                 refresh_search(mut b, mut cmds)
@@ -1176,6 +1208,9 @@ pub fn on(
             )
         },
         .PointerDown { button, clicks, x, y, mods } => {
+            // Nothing beneath the panel is live, including the terminal: a click
+            // on the scrim is not a click in the shell.
+            if swallow_while_open(mut b, mut cmds) { return }
             cmds.focus(terminal_view_id())
             let frame = pane_frame(b, b.active_vein_id())
             if button is .Left && frame.divider(x, y) is .Some(d) {
@@ -1188,6 +1223,7 @@ pub fn on(
             dispatch_pointer_down(mut b, button, clicks, x, y, mods, mut cmds)
         },
         .PointerUp { button, x, y, mods } => {
+            if swallow_while_open(mut b, mut cmds) { return }
             if b.dragging.is_some() {
                 b.dragging = .None
                 return
@@ -1195,6 +1231,7 @@ pub fn on(
             dispatch_pointer_up(mut b, button, x, y, mods, mut cmds)
         },
         .PointerMove { x, y, mods } => {
+            if b.confirm.open { return }
             if b.dragging is .Some(d) {
                 b.layout.drag(d, x, y)
                 resize_all_veins(mut b)
@@ -1204,6 +1241,7 @@ pub fn on(
             dispatch_pointer_move(mut b, x, y, mods, mut cmds)
         },
         .Wheel { dx, dy, precise, x, y, mods } => {
+            if swallow_while_open(mut b, mut cmds) { return }
             let frame = pane_frame(b, b.active_vein_id())
             focus_id(mut b, frame.hit(x, y), mut cmds)
             dispatch_wheel(mut b, dx, dy, precise, x, y, mods, mut cmds)
@@ -1898,7 +1936,7 @@ priv fn handle_reflex(
         },
         .Clamp => {
             if b.active_vein < b.veins.len() {
-                clamp_vein_at(mut b, b.active_vein, true, mut cmds)
+                request_close(mut b, .Pane(b.active_vein_id()), mut cmds)
             } else {
                 b.should_quit = true
                 cmds.quit()
@@ -2064,6 +2102,7 @@ priv fn clamp_vein_at(
     if idx >= b.veins.len() {
         return
     }
+    retarget_confirm_before_close(mut b, idx)
     let was_split = b.layout.count() < b.veins.len()
     let closing_active = idx == b.active_vein
     let fallback = b.layout.close(b.vein_ids[idx])
@@ -2492,6 +2531,13 @@ priv fn flush_host_clipboard(
 ) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if !r.is_open(ui.app.MAIN) {
         return
+    }
+    // A paste reads the host clipboard here and writes it straight to the child,
+    // which is exactly what the question is holding back. A write the child
+    // asked for earlier is fine: it is not input.
+    if b.confirm.open {
+        b.pending_transfuse_request = false
+        b.search.pending_paste = false
     }
     let write_opt: Option<str> = std.mem.replace(mut b.pending_clipboard_write, .None)
     if move write_opt is .Some(text) {
