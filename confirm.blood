@@ -97,17 +97,28 @@ pub fn Confirm.alpha(c: Confirm, now_ns: u64, motion: ichor.marrow.Motion) -> f3
 }
 
 /// Headline naming exactly what is about to close.
-pub fn Confirm.title(c: Confirm) -> str {
+///
+/// A tab is named by its label, because the `×` of a tab that is not the active
+/// one closes work the user cannot see: the panel covers the active tab, so
+/// "Close this tab?" over somebody else's screen would be a trick question.
+pub fn Confirm.title(c: Confirm, tab_label: str) -> str {
     match c.intent {
         .Pane(_) => "Close this pane?",
-        .Tab(_) => "Close this tab?",
+        .Tab(_) => if tab_label.is_empty() { "Close this tab?" } else { "Close the tab “$tab_label”?" },
         .Window => "Quit ichor?",
     }
 }
 
 /// The reason ichor is asking, in the user's terms rather than in OSC 133's.
+///
+/// The count is live, so a command that finishes while the question is up says
+/// so. The question still waits to be answered: a panel that closed itself
+/// would hand the next keystroke to the shell the user was not looking at.
 pub fn Confirm.detail(c: Confirm) -> str {
-    if c.busy <= 1u64 {
+    if c.busy == 0u64 {
+        return "Nothing is running here any more."
+    }
+    if c.busy == 1u64 {
         return "A command is still running. Closing stops it."
     }
     "${c.busy} commands are still running. Closing stops them."
@@ -165,6 +176,32 @@ priv fn Body.busy_pane_count(b: Body, intent: ichor.confirm.Intent) -> u64 {
         if b.vein_has_work(idx) { busy += 1u64 }
     }
     busy
+}
+
+/// Bring an open question's running-command count up to date.
+///
+/// Panes keep pumping underneath the panel, so a count frozen at the moment the
+/// question went up would go on claiming work that has since finished.
+priv fn refresh_confirm_busy(mut b: Body) {
+    if !b.confirm.open { return }
+    let busy: u64 = b.busy_pane_count(b.confirm.intent)
+    if busy != b.confirm.busy {
+        b.confirm.busy = busy
+        b.needs_redraw = true
+    }
+}
+
+/// Swallow one interaction that arrived while the question is up, and take the
+/// keyboard back.
+///
+/// Returns `true` whenever the question is up. Clicking a vein-bar control moves
+/// `ui` focus onto that control before `on` ever sees the signal, and the only
+/// handler that feeds `confirm_key` is the terminal viewport's, so without this
+/// a single click on the bar would leave the question unanswerable by keyboard.
+priv fn swallow_while_open(mut b: Body, mut cmds: ui.Cmds<Signal>) -> bool {
+    if !b.confirm.open { return false }
+    cmds.focus(terminal_view_id())
+    true
 }
 
 /// Begin closing `intent`: put the question up when `confirm_on_close` is on and
@@ -261,6 +298,7 @@ priv fn retarget_confirm_before_close(mut b: Body, idx: u64) {
             for vid in b.vein_ids {
                 if vid != gone && b.layout.tab(vid) == tab {
                     b.confirm.intent = .Tab(vid)
+                    b.needs_redraw = true
                     return
                 }
             }
@@ -333,11 +371,16 @@ priv fn confirm_key(
     mut cmds: ui.Cmds<Signal>,
 ) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if b.answered_key is .Some(answered) {
-        // Swallow the auto-repeats of the press that answered the last question;
-        // a fresh press of the same key is the user's own again, so release the
-        // hold rather than risk a key that never works after a lost key-up.
-        if key == answered && repeat { return true }
-        b.answered_key = .None
+        if key == answered {
+            // Swallow the auto-repeats of the press that answered the last
+            // question. A fresh press of that same key is the user's own again,
+            // so it releases the hold rather than risk a key that never works
+            // again after a lost key-up.
+            if repeat { return true }
+            b.answered_key = .None
+        }
+        // Any other key leaves the hold in place: the answering key is still
+        // down, and its release is still not the child's business.
     }
     if !b.confirm.open { return false }
     if repeat || any_modifier(mods) { return true }
@@ -366,6 +409,15 @@ priv fn confirm_key_up(mut b: Body, key: ui.KeyIn) -> bool {
         }
     }
     false
+}
+
+/// Label of the tab a pending `.Tab` question would close, or `""` when the
+/// question is about something else or the tab has already gone.
+priv fn confirm_tab_label(b: Body) -> str {
+    let .Tab(id) = b.confirm.intent else { return "" }
+    let tab: u64 = b.layout.tab(id)
+    if tab >= b.layout.count() { return "" }
+    tab_label(b, tab)
 }
 
 /// Draw the pending close confirmation over the terminal: a scrim in the
@@ -432,7 +484,7 @@ priv fn draw_confirm(b: Body, mut v: ui.View<Signal>) {
             v.col("panel", ui.Box {
                 style: panel_style, w: .Hug, h: .Hug, gap: 8.0f32, max_w: 420.0f32,
             }) { mut v =>
-                v.text("title", b.confirm.title(), title_style)
+                v.text("title", b.confirm.title(confirm_tab_label(b)), title_style)
                 v.text("detail", b.confirm.detail(), detail_style)
                 v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0f32, justify: .End, align: .Center }) { mut v =>
                     v.button_styled("cancel", "Cancel", cancel_style, Signal.CancelClose)

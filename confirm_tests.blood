@@ -50,20 +50,27 @@ test "the panel fades in under full motion and is simply there under calm and st
 
 test "the question names what closes and how many commands it would stop" {
     let one: Confirm = Confirm { open: true, intent: .Pane(3u64), busy: 1u64 }
-    assert one.title() == "Close this pane?"
+    assert one.title("") == "Close this pane?"
     assert one.verb() == "Close"
     assert one.detail() == "A command is still running. Closing stops it."
     assert one.hint() == "↵  Close        Esc  Cancel"
 
+    // A tab is named, so the `×` of a tab the panel covers is not a trick.
     let tab: Confirm = Confirm { open: true, intent: .Tab(7u64), busy: 2u64 }
-    assert tab.title() == "Close this tab?"
+    assert tab.title("build") == "Close the tab “build”?"
+    assert tab.title("") == "Close this tab?"
     assert tab.detail() == "2 commands are still running. Closing stops them."
 
     let all: Confirm = Confirm { open: true, intent: .Window, busy: 4u64 }
-    assert all.title() == "Quit ichor?"
+    assert all.title("ignored") == "Quit ichor?"
     assert all.verb() == "Quit"
     assert all.detail() == "4 commands are still running. Closing stops them."
     assert all.hint() == "↵  Quit        Esc  Cancel"
+
+    // The count is live, so a question that outlives the work says so instead of
+    // going on claiming a command that has finished.
+    let done: Confirm = Confirm { open: true, intent: .Pane(3u64), busy: 0u64 }
+    assert done.detail() == "Nothing is running here any more."
 }
 
 namespace ichor.heart
@@ -499,6 +506,117 @@ test "under tmux, closing the window detaches and asks nothing" {
         on(mut b, Signal.WindowCloseRequested, mut cmds)
         assert !b.confirm.open
         assert b.should_quit && cmds_has_quit(mut cmds)
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a click on the chrome does nothing and hands the keyboard back to the question" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let b: Body = body_running_a_command(m, 2u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.confirm.open
+        let _ = cmds_focuses(mut cmds, terminal_view_id())
+
+        // `ui` focus follows a click on a vein-bar control before `on` sees the
+        // signal, so every swallowed interaction takes the keyboard back.
+        on(mut b, Signal.CloseTab(b.vein_ids[1]), mut cmds)
+        assert b.confirm.open && b.veins.len() == 2u64
+        assert cmds_focuses(mut cmds, terminal_view_id())
+
+        on(mut b, Signal.Reflex(.Draw), mut cmds)
+        assert b.veins.len() == 2u64
+        assert cmds_focuses(mut cmds, terminal_view_id())
+
+        on(mut b, Signal.SwitchVein(1u64), mut cmds)
+        assert b.active_vein == 0u64
+        assert cmds_focuses(mut cmds, terminal_view_id())
+
+        on(mut b, Signal.ClampVeinAt(1u64), mut cmds)
+        assert b.veins.len() == 2u64
+        assert cmds_focuses(mut cmds, terminal_view_id())
+
+        on(mut b, Signal.PointerDown {
+            button: .Left, clicks: 1u32, x: 20.0f32, y: 200.0f32, mods: ui.Mods {},
+        }, mut cmds)
+        assert cmds_focuses(mut cmds, terminal_view_id())
+
+        on(mut b, Signal.Wheel {
+            dx: 0.0f32, dy: 3.0f32, precise: false, x: 20.0f32, y: 200.0f32, mods: ui.Mods {},
+        }, mut cmds)
+        assert b.veins[0].terminal.viewport_offset() == 0u64
+        assert cmds_focuses(mut cmds, terminal_view_id())
+
+        // And the question is still answerable from the keyboard afterwards.
+        on(mut b, Signal.KeyDown { key: .Escape, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert !b.confirm.open && b.veins.len() == 2u64
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "the running count stays live under the question" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let b: Body = body_running_a_command(m, 2u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // Both panes are running something when the window question goes up.
+        b.veins[1].terminal.feed_str("\x1b]133;A\x07\x1b]133;C\x07")
+        on(mut b, Signal.Pump, mut cmds)
+        on(mut b, Signal.WindowCloseRequested, mut cmds)
+        assert b.confirm.open && b.confirm.busy == 2u64
+        assert b.confirm.detail() == "2 commands are still running. Closing stops them."
+
+        // One finishes: the panel stops claiming it.
+        b.veins[1].terminal.feed_str("\x1b]133;D;0\x07")
+        on(mut b, Signal.Pump, mut cmds)
+        assert b.confirm.open && b.confirm.busy == 1u64
+
+        // Both finish: the question waits to be answered rather than closing
+        // itself and handing the next keystroke to a shell.
+        b.veins[0].terminal.feed_str("\x1b]133;D;0\x07")
+        on(mut b, Signal.Pump, mut cmds)
+        assert b.confirm.open && b.confirm.busy == 0u64
+        assert b.confirm.detail() == "Nothing is running here any more."
+        assert !b.should_quit && !cmds_has_quit(mut cmds)
+
+        on(mut b, Signal.KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.should_quit && cmds_has_quit(mut cmds)
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "the answering key stays held while another key is pressed under it" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let b: Body = body_running_a_command(m, 3u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        on(mut b, Signal.KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert !b.confirm.open && b.veins.len() == 2u64
+        assert b.answered_key == Option.Some(ui.KeyIn.Enter)
+
+        // An unrelated key under a still-held Enter must not release the hold,
+        // or Enter's key-up would reach the pane that took the focus.
+        on(mut b, Signal.KeyDown { key: .Left, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.answered_key == Option.Some(ui.KeyIn.Enter)
+        on(mut b, Signal.KeyUp { key: .Enter, mods: ui.Mods {} }, mut cmds)
+        assert b.answered_key == Option.None<ui.KeyIn>
+
+        // A fresh press of that key, with no release in between, is the user's
+        // own again: a lost key-up can never leave Enter dead.
+        b.veins[b.active_vein].terminal.feed_str("\x1b]133;A\x07\x1b]133;C\x07")
+        on(mut b, Signal.Pump, mut cmds)
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.confirm.open
+        on(mut b, Signal.KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.answered_key == Option.Some(ui.KeyIn.Enter)
+        on(mut b, Signal.KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.answered_key == Option.None<ui.KeyIn>
         b.clamp_all()
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }

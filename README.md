@@ -461,7 +461,11 @@ close. [With tmux enabled](#circulation), closing the window only detaches and
 every shell keeps running, so nothing is lost and nothing is asked; closing a
 pane or a tab stops its shell for real and still asks.
 
-The question stays up until you answer it:
+A tab is named in the question, because the `×` of a tab you are not looking at
+closes work the panel is covering. The running count stays live: a command that
+finishes while the question is up stops being claimed. The question still waits
+until you answer it, even once nothing is running — a panel that closed itself
+would hand your next keystroke to a shell you were not looking at.
 
 | Key | Action |
 |---|---|
@@ -472,7 +476,8 @@ Only a bare, fresh press counts: `Cmd+Shift+Enter` is the zoom shortcut, and an
 auto-repeat from a key you were already holding when the question appeared is
 not an answer. `Cancel` and `Close` buttons do the same with the pointer. While
 the question is up, no keystroke, paste or click reaches the shell underneath
-it — not even the release of the key that answered it; output keeps arriving and
+it — not even the release of the key that answered it, and a click on the vein
+bar hands the keyboard straight back to the question; output keeps arriving and
 keeps scrolling behind the panel. The panel is drawn in the active serum's
 colours, and under `motion = full` it fades in over `140 ms`; under `calm` and
 `still` it is simply there.

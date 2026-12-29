@@ -851,6 +851,7 @@ pub fn Body.pump_all(
     }
 
     b.drain_moving = drained > 0u64
+    refresh_confirm_busy(mut b)
 
     if any_bytes || any_visual {
         b.needs_redraw = true
@@ -1126,7 +1127,7 @@ pub fn on(
             }
         },
         .CloseTab(id) => {
-            if b.confirm.open { return }
+            if swallow_while_open(mut b, mut cmds) { return }
             request_close(mut b, .Tab(id), mut cmds)
         },
         .WindowCloseRequested => {
@@ -1139,17 +1140,17 @@ pub fn on(
             cancel_close(mut b, mut cmds)
         },
         .Reflex(reflex) => {
-            if b.confirm.open { return }
+            if swallow_while_open(mut b, mut cmds) { return }
             handle_reflex(mut b, reflex, mut cmds)
         },
         .SwitchVein(idx) => {
-            if b.confirm.open { return }
+            if swallow_while_open(mut b, mut cmds) { return }
             if idx < b.veins.len() && idx != b.active_vein {
                 switch_active_vein(mut b, idx, mut cmds)
             }
         },
         .ClampVeinAt(idx) => {
-            if b.confirm.open { return }
+            if swallow_while_open(mut b, mut cmds) { return }
             if idx < b.vein_ids.len() {
                 request_close(mut b, .Pane(b.vein_ids[idx]), mut cmds)
             }
@@ -1200,7 +1201,7 @@ pub fn on(
         .PointerDown { button, clicks, x, y, mods } => {
             // Nothing beneath the panel is live, including the terminal: a click
             // on the scrim is not a click in the shell.
-            if b.confirm.open { return }
+            if swallow_while_open(mut b, mut cmds) { return }
             cmds.focus(terminal_view_id())
             let frame = pane_frame(b, b.active_vein_id())
             if button is .Left && frame.divider(x, y) is .Some(d) {
@@ -1213,7 +1214,7 @@ pub fn on(
             dispatch_pointer_down(mut b, button, clicks, x, y, mods, mut cmds)
         },
         .PointerUp { button, x, y, mods } => {
-            if b.confirm.open { return }
+            if swallow_while_open(mut b, mut cmds) { return }
             if b.dragging.is_some() {
                 b.dragging = .None
                 return
@@ -1231,7 +1232,7 @@ pub fn on(
             dispatch_pointer_move(mut b, x, y, mods, mut cmds)
         },
         .Wheel { dx, dy, precise, x, y, mods } => {
-            if b.confirm.open { return }
+            if swallow_while_open(mut b, mut cmds) { return }
             let frame = pane_frame(b, b.active_vein_id())
             focus_id(mut b, frame.hit(x, y), mut cmds)
             dispatch_wheel(mut b, dx, dy, precise, x, y, mods, mut cmds)
