@@ -261,12 +261,15 @@ jobs:
           mkdir -p Formula
           cp ../ichor.rb Formula/ichor.rb
 
-          if git diff --quiet -- Formula/ichor.rb; then
+          # Stage first, then compare the index. `git diff` ignores untracked
+          # files, so on a tap that has no formula yet it reports no change and
+          # this guard would skip the very first release's pull request.
+          git add Formula/ichor.rb
+          if git diff --cached --quiet -- Formula/ichor.rb; then
             echo "The tap already carries this formula; nothing to open."
             exit 0
           fi
 
-          git add Formula/ichor.rb
           git commit -m "ichor $version"
           git push -u origin "$branch"
 
