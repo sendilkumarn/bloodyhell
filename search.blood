@@ -5,7 +5,114 @@ pub struct Results {
     pub id: u64,
     pub generation: u64,
     pub first: u64,
+    /// Rows this pane had already dropped from the clot when it was scanned.
+    /// Absolute rows shift down as the clot evicts, so a match is only
+    /// comparable across scans once this is added back in.
+    pub evicted: u64,
+    /// The pane's width when it was scanned. A different width means the rows
+    /// were reflowed underneath, and a row number from before names other
+    /// text now — so coordinates across a width change are not comparable.
+    pub cols: u64,
+    /// Whether this was the alternate screen. The two screens number their
+    /// rows independently, so the same row and column in the other one is
+    /// different text entirely.
+    pub alt: bool,
+    /// The screen's reflow generation when it was scanned. A reset or a
+    /// rewrap moves every row, and neither changes the width.
+    pub reflow: u64,
     pub matches: Vec<vt.SearchMatch>,
+}
+
+/// The row a match sits on counted from the pane's first ever row, which no
+/// eviction changes.
+pub fn Results.lifetime_row(g: Results, i: u64) -> u64 {
+    g.evicted.wrapping_add(g.matches[i].abs_row)
+}
+
+/// How many earlier matches sit on exactly the same cell as match `i`.
+///
+/// Searching for one scalar of a grapheme cluster can match it twice in the
+/// same cell — `👨` inside `👨‍👨‍👧‍👧` — and then nothing but the order
+/// distinguishes the two.
+pub fn Results.duplicates_before(g: Results, i: u64) -> u64 {
+    let n: u64 = 0u64
+    let j: u64 = i
+    while j > 0u64 {
+        let k: u64 = j - 1u64
+        if g.matches[k].abs_row != g.matches[i].abs_row
+            || g.matches[k].start_col != g.matches[i].start_col {
+            break
+        }
+        n += 1u64
+        j = k
+    }
+    n
+}
+
+/// How many times the pane's active screen has been reflowed or replaced.
+///
+/// `vt` advances this on a hard reset and on a resize that rewraps rows —
+/// exactly the operations that leave row numbers describing other text while
+/// the width and the eviction count may both look unchanged.
+pub fn reflow_gen(t: vt.Terminal) -> u64 {
+    if t.is_alt_screen() { t.alt.reflow_gen } else { t.primary.reflow_gen }
+}
+
+/// Rows the pane's active screen has dropped off the top.
+///
+/// The alternate screen has no scrollback, but shrinking the window still
+/// discards populated rows from the top of it and counts them — so a match
+/// there moves up by exactly as much, and its own counter is the one to use.
+pub fn evicted_rows(t: vt.Terminal) -> u64 {
+    if t.is_alt_screen() { t.alt.evicted_rows } else { t.primary.evicted_rows }
+}
+
+/// True when the results held for pane `id` were scanned at the shape the
+/// pane has now: same width, same screen, same reflow generation.
+///
+/// Scrolling does not change any of these, which is the point: a scroll may
+/// be carried across, a rewrap may not.
+pub fn group_matches_shape(s: Search, id: u64, t: vt.Terminal) -> bool {
+    for g in s.groups {
+        if g.id == id {
+            return g.cols == t.size().cols && g.alt == t.is_alt_screen() && g.reflow == reflow_gen(t)
+        }
+    }
+    true
+}
+
+/// True when a group's coordinates still describe what `generation` shows.
+///
+/// Matches are stored as absolute rows and columns taken at the moment of the
+/// scan. The moment the pane's generation moves on, they describe a screen
+/// that no longer exists, and painting them would highlight whatever text has
+/// since taken those cells.
+pub fn Results.is_current(g: Results, generation: u64) -> bool {
+    g.generation == generation
+}
+
+/// Where the user is, in terms that survive a rebuild.
+///
+/// The selected match cannot be remembered as an index into the result list:
+/// output in an earlier pane inserts matches ahead of it and every later index
+/// shifts by one, which walks the selection backwards on each rescan.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub id: u64,
+    /// Counted from the pane's first ever row, so eviction cannot move it.
+    pub lifetime_row: u64,
+    pub start_col: u64,
+    /// The pane's width when the match was found. Rows reflow when that
+    /// changes, so a row number from another width is not the same place.
+    pub cols: u64,
+    /// Whether the match was on the alternate screen.
+    pub alt: bool,
+    /// The screen's reflow generation when the mark was taken.
+    pub reflow: u64,
+    /// Which occurrence this was among matches sharing its row and column.
+    /// A grapheme can hold the same scalar more than once, so two matches
+    /// can land on one cell and only their order tells them apart.
+    pub dup: u64,
 }
 
 pub struct Search {
@@ -21,6 +128,20 @@ pub struct Search {
     pub current: u64 = 0u64,
     pub pending_paste: bool = false,
     pub bar_above: bool = false,
+    /// A match that went away while nobody was navigating, kept until the
+    /// next navigation says which way to resolve it. Resolving it early would
+    /// have to guess a direction, and guessing forward sends Shift+Enter the
+    /// wrong way.
+    pub pending_mark: Option<Mark> = .None,
+    /// The pane order as it was when `pending_mark` was taken. Rebuilt from
+    /// the surviving groups it would no longer contain the pane that closed,
+    /// which is the one thing it is needed for.
+    pub pending_prior: Vec<u64> = Vec.new<u64>(),
+    /// A selection a rescan made that nobody has been shown yet, because it
+    /// happened on a timer rather than because anyone pressed a key. The
+    /// next navigation shows it instead of stepping over it, so what Enter
+    /// does cannot depend on whether a pump landed first.
+    pub pending_fresh: bool = false,
 }
 
 pub fn Search.insert(mut s: Search, text: str) {
@@ -83,6 +204,159 @@ pub fn Search.advance(mut s: Search, reverse: bool) {
     }
 }
 
+/// The match the selection is on, or `.None` when there is none.
+pub fn Search.mark(s: Search) -> Option<Mark> {
+    for g in s.groups {
+        if s.current >= g.first && s.current - g.first < g.matches.len() {
+            let i: u64 = s.current - g.first
+            return .Some(Mark {
+                id: g.id,
+                lifetime_row: g.lifetime_row(i),
+                start_col: g.matches[i].start_col,
+                cols: g.cols,
+                alt: g.alt,
+                reflow: g.reflow,
+                dup: g.duplicates_before(i),
+            })
+        }
+    }
+    .None
+}
+
+/// The panes that have results, in the order their matches are listed.
+///
+/// Taken before a rescan, this is what says where a pane that closes used to
+/// sit — which neither an index into the shorter list nor the ids of its
+/// immediate neighbours can answer, since a tab closing takes several panes
+/// at once.
+pub fn Search.group_ids(s: Search) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(s.groups.len())
+    for g in s.groups { out.push(g.id) }
+    out
+}
+
+/// Put the selection back on the match `m` names, after the results were
+/// rebuilt underneath it.
+///
+/// Put the selection back on the match `m` names, after the results were
+/// rebuilt underneath it.
+///
+/// Exactly that match if it is still there. Otherwise the selection goes to
+/// where the match used to be, resolved in the direction the user is about to
+/// travel: the next match for a forward step, the previous one for a reverse
+/// step, wrapping through the whole result list either way. Answering a
+/// vanished match by always stepping forward would send Shift+Enter the wrong
+/// way and would never wrap off the end.
+///
+/// Answers `true` only when the match itself was found. A caller about to
+/// advance must not: the selection already sits where the user was going.
+pub fn Search.restore(mut s: Search, m: Mark, reverse: bool, prior_ids: [u64]) -> bool {
+    if s.count == 0u64 {
+        s.current = 0u64
+        return false
+    }
+    match s.locate(m, prior_ids) {
+        .Exact(i) => { s.current = i; true },
+        .After(i) => {
+            // `i` is where the match would have been: the next one forward,
+            // and the one before it going back.
+            s.current = if reverse {
+                if i == 0u64 { s.count - 1u64 } else { i - 1u64 }
+            } else {
+                if i >= s.count { 0u64 } else { i }
+            }
+            false
+        },
+    }
+}
+
+/// Where a mark sits in the current results.
+@derive(Copy, Eq, Show)
+priv enum Placement {
+    /// The match itself, at this index.
+    Exact(u64),
+    /// The match is gone; this is the index of the first result after where
+    /// it was, which may be `count` when it was the last.
+    After(u64),
+}
+
+/// Find `m` among the current results, or where it would belong.
+///
+/// Coordinates only mean the same thing at the same width: a reflow moves
+/// every wrapped row, so a mark from another width is placed at the start of
+/// its pane rather than matched against rows it cannot be compared with.
+priv fn Search.locate(s: Search, m: Mark, prior_ids: [u64]) -> Placement {
+    for g in s.groups {
+        if g.id != m.id { continue }
+        // The same row and column on the other screen, at another width, or
+        // after the screen was replaced, is different text: placed, never
+        // matched. Eviction only grows while a screen lives, so a count that
+        // has gone backwards is a hard reset.
+        if g.cols != m.cols || g.alt != m.alt || g.reflow != m.reflow {
+            return .After(g.first)
+        }
+        return locate_in(g, m)
+    }
+    // The pane itself has gone. Its matches used to sit between the panes
+    // either side of it in the old order, and that is where the selection
+    // belongs: treating a closed pane as the last one sends both Enter and
+    // Shift+Enter to the wrong end of the list. A tab closing takes several
+    // panes at once, so the whole previous order is what answers this, not
+    // an index into the shorter list.
+    let past: bool = false
+    for prior in prior_ids {
+        if prior == m.id { past = true; continue }
+        if !past { continue }
+        for g in s.groups {
+            if g.id == prior { return .After(g.first) }
+        }
+    }
+    .After(s.count)
+}
+
+/// Find `m` among `g`'s matches, which are ordered by row and then column.
+///
+/// A lower-bound search rather than a walk: a quiet pane with a large clot
+/// and a one-character query holds a great many matches, and the selection is
+/// often near the end of them.
+priv fn locate_in(g: Results, m: Mark) -> Placement {
+    let lo: u64 = 0u64
+    let hi: u64 = g.matches.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let row: u64 = g.lifetime_row(mid)
+        let col: u64 = g.matches[mid].start_col
+        if row < m.lifetime_row || (row == m.lifetime_row && col < m.start_col) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    // Among matches on the same cell, the one the mark counted to.
+    let at: u64 = lo + m.dup
+    if at < g.matches.len()
+        && g.lifetime_row(at) == m.lifetime_row
+        && g.matches[at].start_col == m.start_col {
+        return .Exact(g.first + at)
+    }
+    // That occurrence is gone. The ones still on the cell came before it, so
+    // its place is after them — falling back to the start of the run would
+    // send Enter to an occurrence the user has already seen.
+    let run_end: u64 = lo + same_cell_run(g, lo, m)
+    .After(g.first + run_end)
+}
+
+/// How many matches starting at `from` share the mark's cell.
+priv fn same_cell_run(g: Results, from: u64, m: Mark) -> u64 {
+    let n: u64 = 0u64
+    while from + n < g.matches.len()
+        && g.lifetime_row(from + n) == m.lifetime_row
+        && g.matches[from + n].start_col == m.start_col {
+        n += 1u64
+    }
+    n
+}
+
 priv fn pattern_rows(m: regex.Matcher, mut t: vt.Terminal) -> Vec<vt.SearchMatch> {
     let out: Vec<vt.SearchMatch> = Vec.new<vt.SearchMatch>()
     // row_text addresses the viewport, so temporarily expose the live rows too.
@@ -114,8 +388,43 @@ priv fn pattern_rows(m: regex.Matcher, mut t: vt.Terminal) -> Vec<vt.SearchMatch
     out
 }
 
+/// Scan every pane in scope from scratch, as a new or edited query must.
 pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u64>, active: u64) {
-    s.groups.clear()
+    s.scan(mut veins, ids, active, false)
+}
+
+/// Scan only the panes that have changed since the last scan, keeping the
+/// results of the ones that have not.
+///
+/// A periodic refresh exists for the pane that is printing; searching every
+/// other pane's whole clot again on its account would cost the UI thread the
+/// same work sixty times a minute, and under a regex it would scroll each of
+/// their viewports to the bottom and back, throwing away render caches that
+/// were perfectly good.
+pub fn Search.rescan_stale(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u64>, active: u64) {
+    s.scan(mut veins, ids, active, true)
+}
+
+/// True when `g` still describes `t` exactly, so its matches can be kept.
+priv fn Results.describes(g: Results, t: vt.Terminal) -> bool {
+    g.generation == t.generation
+        && g.cols == t.size().cols
+        && g.alt == t.is_alt_screen()
+        && g.evicted == evicted_rows(t)
+        && g.reflow == reflow_gen(t)
+}
+
+priv fn Search.scan(
+    mut s: Search,
+    mut veins: Vec<ichor.vein.Vein>,
+    ids: Vec<u64>,
+    active: u64,
+    reuse: bool,
+) {
+    // A fresh scan keeps nothing, so let the old results go before the new
+    // ones are built rather than holding both at once.
+    let previous: Vec<Results> = if reuse { move s.groups } else { Vec.new<Results>() }
+    s.groups = Vec.new<Results>()
     s.count = 0u64
     s.current = 0u64
     s.invalid = false
@@ -126,32 +435,69 @@ pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u
         let matcher: regex.Matcher = try {
             regex.Matcher.compile(pattern, regex.CompileOptions {})?
         } catch {
-            _ => { s.invalid = true; return },
+            // A pattern still being typed is refused on nearly every keystroke;
+            // that is the bar saying "Invalid regex", not an error to report.
+            regex.Refused { .. } => { s.invalid = true; return },
         }
         compiled = .Some(move matcher)
     }
     let i: u64 = 0u64
     while i < veins.len() {
         if i == active || s.all {
-            let matches: Vec<vt.SearchMatch> = if compiled is .Some(m) {
-                pattern_rows(m, mut veins[i].terminal)
-            } else if s.exact {
-                veins[i].terminal.find_all(s.query)
-            } else if veins[i].terminal.is_alt_screen() {
-                vt.search_find_all_icase(veins[i].terminal.alt, s.query)
+            let kept: Option<Vec<vt.SearchMatch>> = if reuse {
+                take_reusable_matches(mut previous, ids[i], veins[i].terminal)
             } else {
-                vt.search_find_all_icase(veins[i].terminal.primary, s.query)
+                .None
+            }
+            let matches: Vec<vt.SearchMatch> = match move kept {
+                .Some(m) => move m,
+                .None => {
+                    if compiled is .Some(m) {
+                        pattern_rows(m, mut veins[i].terminal)
+                    } else if s.exact {
+                        veins[i].terminal.find_all(s.query)
+                    } else if veins[i].terminal.is_alt_screen() {
+                        vt.search_find_all_icase(veins[i].terminal.alt, s.query)
+                    } else {
+                        vt.search_find_all_icase(veins[i].terminal.primary, s.query)
+                    }
+                },
             }
             let first: u64 = s.count
             s.count += matches.len()
             if i == active && matches.len() > 0u64 { s.current = s.count - 1u64 }
             s.groups.push(Results {
                 id: ids[i], generation: veins[i].terminal.generation,
-                first, matches: move matches,
+                first, evicted: evicted_rows(veins[i].terminal),
+                cols: veins[i].terminal.size().cols,
+                alt: veins[i].terminal.is_alt_screen(),
+                reflow: reflow_gen(veins[i].terminal), matches: move matches,
             })
         }
         i += 1u64
     }
+}
+
+/// Take the matches already held for pane `id`, when they still describe it.
+///
+/// Taken rather than copied: under Find All with a one-character query a
+/// quiet pane can hold a great many matches, and duplicating all of them on
+/// every refresh — on the UI thread, for panes that did not change — is the
+/// cost this reuse exists to avoid.
+priv fn take_reusable_matches(
+    mut previous: Vec<Results>,
+    id: u64,
+    t: vt.Terminal,
+) -> Option<Vec<vt.SearchMatch>> {
+    for i in 0u64..previous.len() {
+        if previous[i].id != id { continue }
+        // Taken either way: a stale group is dropped here rather than held
+        // alongside the replacement being scanned for it.
+        let keep: bool = previous[i].describes(t)
+        let taken: Results = previous.remove(i) ?? return .None
+        return if keep { .Some(move taken.matches) } else { .None }
+    }
+    .None
 }
 
 pub fn Search.target(s: Search) -> Option<(u64, u64)> {
@@ -181,6 +527,9 @@ pub fn highlight<S>(mut v: ui.View<S>, s: Search, id: u64, t: vt.Terminal, opts:
     let m: ichor.perfuse.CellMetrics = opts.metrics
     for g in s.groups {
         if g.id != id { continue }
+        // Never paint a highlight over text that has since changed: the rows
+        // these coordinates name belong to a screen this pane has moved past.
+        if !g.is_current(t.generation) { continue }
         // Skip history without walking every match on each animation frame.
         let lo: u64 = 0u64
         let hi: u64 = g.matches.len()
@@ -242,8 +591,55 @@ pub fn bar<S>(mut v: ui.View<S>, s: Search, width: f32, height: f32, m: ichor.pe
 namespace ichor.heart
 
 priv fn refresh_search(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySys, std.os.Libc } {
+    // A different query, scope, case or regex setting is a different search:
+    // a mark left over from the old one names a match nobody is looking for.
+    b.search.pending_mark = .None
+    b.search.pending_prior = Vec.new<u64>()
+    b.search.pending_fresh = false
     b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
     show_search_result(mut b, mut cmds)
+}
+
+/// Rescan without a direction, for a change nobody navigated into.
+priv fn rebuild_keeping_place_forward(mut b: Body) {
+    let _ = rebuild_keeping_place(mut b, false)
+    b.needs_redraw = true
+}
+
+/// True when the open search's results still describe pane `idx` as it is.
+priv fn search_group_current(b: Body, idx: u64) -> bool {
+    if !b.search.open || idx >= b.veins.len() { return false }
+    let id: u64 = b.vein_ids[idx]
+    for g in b.search.groups {
+        if g.id == id { return g.is_current(b.veins[idx].terminal.generation) }
+    }
+    false
+}
+
+/// Record that pane `idx`'s results describe it as it is now.
+priv fn restamp_search_group(mut b: Body, idx: u64) {
+    if idx >= b.veins.len() { return }
+    let id: u64 = b.vein_ids[idx]
+    for j in 0u64..b.search.groups.len() {
+        if b.search.groups[j].id == id {
+            b.search.groups[j].generation = b.veins[idx].terminal.generation
+        }
+    }
+}
+
+/// Scroll the active pane's viewport, keeping an open search's highlights.
+///
+/// Scrolling moves the viewport, not the rows the matches sit on — but it
+/// moves the terminal's generation all the same, and results are only painted
+/// while their generation matches. Carry a group that was describing the pane
+/// correctly across the move; one that was already stale stays stale.
+priv fn scroll_active(mut b: Body, to: vt.ScrollTarget) {
+    if b.active_vein >= b.veins.len() { return }
+    let idx: u64 = b.active_vein
+    let was_current: bool = search_group_current(b, idx)
+    b.veins[idx].terminal.scroll(to)
+    sync_active_cache(mut b)
+    if was_current { restamp_search_group(mut b, idx) }
 }
 
 priv fn show_search_result(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySys, std.os.Libc } {
@@ -254,12 +650,91 @@ priv fn show_search_result(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.P
     focus_id(mut b, id, mut cmds)
     b.search.bar_above = ichor.search.reveal(mut b.veins[i].terminal, row)
     sync_active_cache(mut b)
-    // A scroll changes generation without changing the result coordinates.
-    for j in 0u64..b.search.groups.len() {
-        if b.search.groups[j].id == id {
-            b.search.groups[j].generation = b.veins[i].terminal.generation
-        }
+    // Focusing a pane inside a zoomed split resizes it to fill the window,
+    // and that rewraps its rows. Certifying the old coordinates as current
+    // would paint highlights over whatever the rewrap moved into those
+    // cells, so rescan that pane instead of restamping it.
+    if ichor.search.group_matches_shape(b.search, id, b.veins[i].terminal) {
+        // Revealing a match scrolls, which changes the generation without
+        // changing a single result coordinate.
+        restamp_search_group(mut b, i)
+    } else {
+        rebuild_keeping_place_forward(mut b)
     }
+}
+
+/// How far the results may lag the screen before they are scanned again.
+///
+/// Rescanning on every frame of a flood would scan the whole clot sixty times
+/// a second for highlights nobody can read at that speed; a sixth of a second
+/// is below noticing and bounds the work.
+priv const SEARCH_RESCAN_NS: u64 = 150_000_000u64
+
+/// Rebuild the results, leaving the selection on the match it was on, placed
+/// for a step in the direction the user asked for.
+///
+/// Answers `false` when that match is gone and the selection has landed where
+/// it was instead, which a caller about to advance must not skip past.
+priv fn rebuild_keeping_place(mut b: Body, reverse: bool) -> bool {
+    // A mark left by an earlier rescan is the one the user is still on their
+    // way to. Taking a fresh mark here would take it from the provisional
+    // place that rescan left the selection, and the match they asked for
+    // would be skipped.
+    let pending: bool = b.search.pending_mark.is_some()
+    let mark: Option<ichor.search.Mark> = match b.search.pending_mark {
+        .Some(m) => .Some(m),
+        .None => b.search.mark(),
+    }
+    // The order that goes with the mark: the one captured when it was taken
+    // if it is a pending mark, since the pane it names may already be gone
+    // from the groups and only that older order says where it sat.
+    let prior: Vec<u64> = if pending {
+        b.search.pending_prior.clone()
+    } else {
+        b.search.group_ids()
+    }
+    b.search.rescan_stale(mut b.veins, b.vein_ids, b.active_vein)
+    match move mark {
+        .Some(m) => {
+            let exact: bool = b.search.restore(m, reverse, prior.view_of())
+            if exact {
+                b.search.pending_mark = .None
+                b.search.pending_prior = Vec.new<u64>()
+            } else {
+                b.search.pending_mark = .Some(m)
+                b.search.pending_prior = move prior
+            }
+            exact
+        },
+        // Nothing was selected before — an empty result set that output has
+        // just filled, most likely. The scan has already chosen where to
+        // start, so advancing from it would step over that first match.
+        .None => {
+            b.search.pending_mark = .None
+            b.search.pending_prior = Vec.new<u64>()
+            b.search.pending_fresh = b.search.count > 0u64
+            false
+        },
+    }
+}
+
+/// Keep an open search honest while output arrives, without scanning the clot
+/// on every frame. Highlights whose rows have moved on are not painted at all,
+/// so the window between a change and the next scan shows nothing rather than
+/// something wrong.
+priv fn refresh_search_if_stale(mut b: Body) {
+    if !b.search.open || b.search.query.is_empty() { return }
+    // An unfinished regex matches nothing and clears every group, which makes
+    // the staleness test true forever. Editing the pattern rebuilds anyway.
+    if b.search.invalid { return }
+    if b.now_ns < b.search_rescanned_ns + SEARCH_RESCAN_NS { return }
+    if !search_changed(b) { return }
+    b.search_rescanned_ns = b.now_ns
+    // Forward is only a placeholder here: nobody has asked to move yet, so a
+    // match that has gone is kept on `pending_mark` and resolved for real by
+    // whichever direction the next navigation asks for.
+    let _ = rebuild_keeping_place(mut b, false)
+    b.needs_redraw = true
 }
 
 // Recheck on navigation, so continuous PTY output never scans history on every frame.
@@ -286,12 +761,28 @@ priv fn search_key(mut b: Body, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<
     if key is .Escape {
         b.search = ichor.search.Search {}
     } else if key is .Enter | .Up | .Down || (mods.cmd && (ch == 103u32 || ch == 71u32)) {
-        if search_changed(b) {
-            let old = b.search.current
-            b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
-            if old < b.search.count { b.search.current = old }
+        let reverse: bool = key is .Up || mods.shift
+        let exact: bool = if search_changed(b) {
+            rebuild_keeping_place(mut b, reverse)
+        } else {
+            // A rescan may already have found the selected match gone. It
+            // left the mark for this moment, when the direction is known.
+            match b.search.pending_mark {
+                .Some(m) => {
+                    let prior: Vec<u64> = b.search.pending_prior.clone()
+                    b.search.restore(m, reverse, prior.view_of())
+                },
+                // A selection a rescan chose and nobody has seen is shown,
+                // not stepped over.
+                .None => !b.search.pending_fresh,
+            }
         }
-        b.search.advance(key is .Up || mods.shift)
+        b.search.pending_mark = .None
+        b.search.pending_prior = Vec.new<u64>()
+        b.search.pending_fresh = false
+        // When the selected match is gone, the selection now sits where it
+        // was, in the direction asked for; advancing would step over it.
+        if exact { b.search.advance(reverse) }
         show_search_result(mut b, mut cmds)
     } else if b.search.edit(key, mods) {
         refresh_search(mut b, mut cmds)

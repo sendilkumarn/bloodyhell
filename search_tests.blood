@@ -17,6 +17,281 @@ test "search edits preserve UTF-8 boundaries and move by scalar" {
     assert s.query.is_empty()
 }
 
+priv fn one_group(id: u64, generation: u64, evicted: u64, cols: u64, rows: [u64]) -> Results {
+    let matches = Vec.new<vt.SearchMatch>()
+    for row in rows {
+        matches.push(vt.SearchMatch { abs_row: row, start_col: 0u64, end_col: 3u64 })
+    }
+    Results { id, generation, first: 0u64, evicted, cols, alt: false, reflow: 0u64, matches: move matches }
+}
+
+test "a match that has gone hands the selection to the side you were heading" {
+    let s = Search {}
+    s.groups.push(one_group(7u64, 1u64, 0u64, 80u64, [2u64, 5u64, 9u64]))
+    s.count = 3u64
+    s.current = 1u64
+
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64, alt: false, reflow: 0u64, dup: 0u64 }
+
+    // Still there: an exact restore, and the caller goes on to advance.
+    assert s.restore(m, false, prior.view_of())
+    assert s.current == 1u64
+
+    // Overwritten. Going forward lands on the match after it; going back, on
+    // the one before. Either way the caller must not advance again.
+    s.groups.clear()
+    s.groups.push(one_group(7u64, 2u64, 0u64, 80u64, [2u64, 9u64]))
+    s.count = 2u64
+    assert !s.restore(m, false, prior.view_of())
+    assert s.current == 1u64
+    assert !s.restore(m, true, prior.view_of())
+    assert s.current == 0u64
+}
+
+test "a vanished last match wraps rather than sticking to the end" {
+    let s = Search {}
+    s.groups.push(one_group(7u64, 1u64, 0u64, 80u64, [2u64, 5u64]))
+    s.count = 2u64
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(last) = s.mark() else { assert false; return }
+
+    s.groups.clear()
+    s.groups.push(one_group(7u64, 2u64, 0u64, 80u64, [2u64]))
+    s.count = 1u64
+    // Forward from the end wraps to the first match, as Enter always does.
+    assert !s.restore(last, false, prior.view_of())
+    assert s.current == 0u64
+    // And backward from the end lands on the one before it.
+    assert !s.restore(last, true, prior.view_of())
+    assert s.current == 0u64
+}
+
+test "coordinates from another width are not treated as the same place" {
+    let s = Search {}
+    s.groups.push(one_group(7u64, 1u64, 0u64, 80u64, [4u64, 7u64]))
+    s.count = 2u64
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+
+    // The pane is narrowed: every wrapped row moves, so row 7 at 80 columns
+    // and row 7 at 40 columns are different text. Matching them would send
+    // the user back to a result they have already seen.
+    s.groups.clear()
+    s.groups.push(one_group(7u64, 2u64, 0u64, 40u64, [7u64, 11u64]))
+    s.count = 2u64
+    assert !s.restore(m, false, prior.view_of())
+    assert s.current == 0u64
+}
+
+test "an evicted clot does not move the match the selection is on" {
+    let s = Search {}
+    let before = Vec.new<vt.SearchMatch>()
+    before.push(vt.SearchMatch { abs_row: 4u64, start_col: 0u64, end_col: 3u64 })
+    before.push(vt.SearchMatch { abs_row: 9u64, start_col: 0u64, end_col: 3u64 })
+    s.groups.push(Results { id: 3u64, generation: 1u64, first: 0u64, evicted: 100u64, cols: 80u64, alt: false, reflow: 0u64, matches: move before })
+    s.count = 2u64
+    s.current = 1u64
+
+    // The mark is a lifetime row: 100 rows already dropped, plus row 9.
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.lifetime_row == 109u64
+
+    // The clot then drops six more rows. The earlier match goes with them and
+    // the one we are on renumbers from row 9 to row 3 — same text, same match.
+    let after = Vec.new<vt.SearchMatch>()
+    after.push(vt.SearchMatch { abs_row: 3u64, start_col: 0u64, end_col: 3u64 })
+    s.groups.clear()
+    s.groups.push(Results { id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, cols: 80u64, alt: false, reflow: 0u64, matches: move after })
+    s.count = 1u64
+    s.current = 0u64
+    assert s.restore(m, false, prior.view_of())
+    assert s.current == 0u64
+
+    // Comparing raw absolute rows would have called row 3 "before" row 9 and
+    // left the selection on the pane's last match by the fallback path.
+    assert s.groups[0].lifetime_row(0u64) == 109u64
+}
+
+test "a closed pane keeps its place in the order, so both directions still work" {
+    let s = Search {}
+    // Three panes with one match each, in pane order A, B, C.
+    s.groups.push(one_group(1u64, 1u64, 0u64, 80u64, [0u64]))
+    s.groups.push(one_group(2u64, 1u64, 0u64, 80u64, [0u64]))
+    s.groups.push(one_group(3u64, 1u64, 0u64, 80u64, [0u64]))
+    s.groups[1].first = 1u64
+    s.groups[2].first = 2u64
+    s.count = 3u64
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.id == 2u64
+
+    // Pane B exits. Its match sat between A's and C's, and that is where the
+    // selection belongs: forward reaches C, back reaches A. Treating the
+    // closed pane as the last one sent both the wrong way.
+    s.groups.clear()
+    s.groups.push(one_group(1u64, 2u64, 0u64, 80u64, [0u64]))
+    s.groups.push(one_group(3u64, 2u64, 0u64, 80u64, [0u64]))
+    s.groups[1].first = 1u64
+    s.count = 2u64
+    assert !s.restore(m, false, prior.view_of())
+    assert s.current == 1u64
+    assert !s.restore(m, true, prior.view_of())
+    assert s.current == 0u64
+}
+
+test "the same row on the other screen is not the same match" {
+    let s = Search {}
+    s.groups.push(one_group(5u64, 1u64, 0u64, 80u64, [2u64, 6u64]))
+    s.count = 2u64
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert !m.alt
+
+    // The pane switches to the alternate screen, which numbers its rows from
+    // zero. Row 6 there is a different line of a different buffer.
+    let alt = one_group(5u64, 2u64, 0u64, 80u64, [6u64])
+    alt.alt = true
+    s.groups.clear()
+    s.groups.push(move alt)
+    s.count = 1u64
+    assert !s.restore(m, false, prior.view_of())
+}
+
+test "a tab closing takes several panes, and the selection still goes the right way" {
+    let s = Search {}
+    // Five panes, one match each: A B C D E, with B C D sharing a tab.
+    let ids: [u64; 5] = [1u64, 2u64, 3u64, 4u64, 5u64]
+    for id in ids {
+        let g = one_group(id, 1u64, 0u64, 80u64, [0u64])
+        g.first = s.count
+        s.groups.push(move g)
+        s.count += 1u64
+    }
+    s.current = 2u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.id == 3u64
+
+    // That whole tab closes. Both of C's neighbours go with it, so only the
+    // old pane order can say that what is left of "after C" is E.
+    s.groups.clear()
+    s.count = 0u64
+    let survivors: [u64; 2] = [1u64, 5u64]
+    for id in survivors {
+        let g = one_group(id, 2u64, 0u64, 80u64, [0u64])
+        g.first = s.count
+        s.groups.push(move g)
+        s.count += 1u64
+    }
+    assert !s.restore(m, false, prior.view_of())
+    assert s.current == 1u64
+    assert !s.restore(m, true, prior.view_of())
+    assert s.current == 0u64
+}
+
+test "a reset or a rewrap makes old row numbers meaningless" {
+    let s = Search {}
+    s.groups.push(one_group(9u64, 1u64, 40u64, 80u64, [2u64]))
+    s.count = 1u64
+    s.current = 0u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.reflow == 0u64
+
+    // A hard reset replaces the screen at the same width, and a resize that
+    // rewraps moves every row; vt counts both. A match landing on the old
+    // coordinates afterwards is new text, and calling it the same one would
+    // make navigation skip it.
+    let after = one_group(9u64, 2u64, 0u64, 80u64, [42u64])
+    after.reflow = 1u64
+    s.groups.clear()
+    s.groups.push(move after)
+    s.count = 1u64
+    assert !s.restore(m, false, prior.view_of())
+}
+
+test "a pane that closed is still placed after a later rescan" {
+    let s = Search {}
+    let ids: [u64; 3] = [1u64, 2u64, 3u64]
+    for id in ids {
+        let g = one_group(id, 1u64, 0u64, 80u64, [0u64])
+        g.first = s.count
+        s.groups.push(move g)
+        s.count += 1u64
+    }
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+
+    // Pane B closes. A rescan happens before any navigation, so the order
+    // that knew where B sat has to be kept with the mark; rebuilding it from
+    // what is left would no longer mention B at all.
+    s.groups.clear()
+    s.count = 0u64
+    let survivors: [u64; 2] = [1u64, 3u64]
+    for id in survivors {
+        let g = one_group(id, 2u64, 0u64, 80u64, [0u64])
+        g.first = s.count
+        s.groups.push(move g)
+        s.count += 1u64
+    }
+    s.pending_mark = .Some(m)
+    s.pending_prior = prior.clone()
+
+    // Resolved with the kept order, forward reaches C and back reaches A.
+    assert !s.restore(m, false, s.pending_prior.view_of())
+    assert s.current == 1u64
+    assert !s.restore(m, true, s.pending_prior.view_of())
+    assert s.current == 0u64
+
+    // Resolved with the order as it is now, B is nowhere and both answers
+    // fall off the end — which is the bug this keeps away.
+    let shortened: Vec<u64> = s.group_ids()
+    assert !s.restore(m, false, shortened.view_of())
+    assert s.current == 0u64
+}
+
+test "a vanished occurrence on a shared cell is placed after the survivors" {
+    let s = Search {}
+    // Two matches on one cell, as a grapheme that repeats a scalar gives.
+    let matches = Vec.new<vt.SearchMatch>()
+    matches.push(vt.SearchMatch { abs_row: 3u64, start_col: 5u64, end_col: 7u64 })
+    matches.push(vt.SearchMatch { abs_row: 3u64, start_col: 5u64, end_col: 7u64 })
+    matches.push(vt.SearchMatch { abs_row: 8u64, start_col: 0u64, end_col: 2u64 })
+    s.groups.push(Results {
+        id: 4u64, generation: 1u64, first: 0u64, evicted: 0u64,
+        cols: 80u64, alt: false, reflow: 0u64, matches: move matches,
+    })
+    s.count = 3u64
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.dup == 1u64
+
+    // The cell is rewritten and only one occurrence is left there. The
+    // second one's place is after the survivor, not on it.
+    let after = Vec.new<vt.SearchMatch>()
+    after.push(vt.SearchMatch { abs_row: 3u64, start_col: 5u64, end_col: 7u64 })
+    after.push(vt.SearchMatch { abs_row: 8u64, start_col: 0u64, end_col: 2u64 })
+    s.groups.clear()
+    s.groups.push(Results {
+        id: 4u64, generation: 2u64, first: 0u64, evicted: 0u64,
+        cols: 80u64, alt: false, reflow: 0u64, matches: move after,
+    })
+    s.count = 2u64
+    assert !s.restore(m, false, prior.view_of())
+    assert s.current == 1u64
+    assert !s.restore(m, true, prior.view_of())
+    assert s.current == 0u64
+}
+
 namespace ichor.heart
 
 test "search captures input, reveals history, navigates veins and toggles regex and case" {
@@ -55,6 +330,130 @@ test "search captures input, reveals history, navigates veins and toggles regex 
         assert b.search.invalid && b.search.count == 0u64
         on(mut b, .KeyDown { key: .Escape, mods: ui.Mods {}, repeat: false }, mut cmds)
         assert !b.search.open
+        Body.clamp_all(move b)
+    }
+}
+
+test "Find All keeps its place when an earlier pane prints another match" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m = ichor.marrow.Marrow.default()
+        let veins = Vec.new<ichor.vein.Vein>()
+        // Pane A has one match; pane B, created after it, has two.
+        let a = ichor.vein.build_terminal(m, 4u64, 32u64)
+        a.feed_str("needle one")
+        let z = ichor.vein.build_terminal(m, 4u64, 32u64)
+        z.feed_str("needle two\r\nneedle three")
+        veins.push(ichor.vein.Vein.new(move a, .None))
+        veins.push(ichor.vein.Vein.new(move z, .None))
+        let b = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds = ui.Cmds.new<Signal>()
+        let shift = ui.Mods { cmd: true, shift: true }
+
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: shift, repeat: false }, mut cmds)
+        on(mut b, .TextInput("needle"), mut cmds)
+        assert b.search.count == 3u64
+
+        // Step onto pane B's first match and remember exactly which one it is.
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        let .Some(before) = b.search.mark() else { assert false; return }
+        assert before.id == b.vein_ids[1]
+        assert before.lifetime_row == 0u64
+
+        // Pane A prints another match, inserting one ahead of ours. Keeping
+        // the numeric index would now point at pane A's new match, and Enter
+        // would land back on pane B's first — the same result twice, with no
+        // way forward while pane A keeps printing.
+        b.veins[0].terminal.feed_str("\r\nneedle again")
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.search.count == 4u64
+        let .Some(after) = b.search.mark() else { assert false; return }
+        assert after.id == before.id
+        assert after.lifetime_row > before.lifetime_row
+        Body.clamp_all(move b)
+    }
+}
+
+test "a rescan leaves the panes that have not changed alone" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m = ichor.marrow.Marrow.default()
+        let veins = Vec.new<ichor.vein.Vein>()
+        // The quiet pane is scrolled back into its clot. A regex scan walks
+        // it by scrolling to the bottom and back, which moves the terminal's
+        // generation — so if this pane were rescanned, it would show.
+        let a = ichor.vein.build_terminal(m, 3u64, 32u64)
+        a.feed_str("needle one\r\nfiller\r\nfiller\r\nfiller\r\nfiller\r\nfiller")
+        a.scroll(.Top)
+        let z = ichor.vein.build_terminal(m, 3u64, 32u64)
+        z.feed_str("needle two")
+        veins.push(ichor.vein.Vein.new(move a, .None))
+        veins.push(ichor.vein.Vein.new(move z, .None))
+        let b = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds = ui.Cmds.new<Signal>()
+        let cmd = ui.Mods { cmd: true }
+        let shift = ui.Mods { cmd: true, shift: true }
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: shift, repeat: false }, mut cmds)
+        on(mut b, .KeyDown { key: .Char { ch: 114u32 }, mods: cmd, repeat: false }, mut cmds)
+        on(mut b, .TransfuseText("needle"), mut cmds)
+        assert b.search.pattern
+        assert b.search.count == 2u64
+
+        let quiet_generation = b.search.groups[0].generation
+        let quiet_offset = b.veins[0].terminal.viewport_offset()
+        assert quiet_offset > 0u64
+
+        // Only the second pane prints.
+        b.veins[1].terminal.feed_str("\r\nneedle three")
+        b.now_ns += 1_000_000_000u64
+        on(mut b, .Pump, mut cmds)
+        assert b.search.count == 3u64
+
+        // The quiet pane was not scanned again: its generation never moved,
+        // and it is still scrolled exactly where it was. A full rescan would
+        // have scrolled it to the bottom and back to walk its rows.
+        assert b.search.groups[0].generation == quiet_generation
+        assert b.veins[0].terminal.generation == quiet_generation
+        assert b.veins[0].terminal.viewport_offset() == quiet_offset
+        assert b.search.groups[0].matches.len() == 1u64
+        assert b.search.groups[1].matches.len() == 2u64
+        Body.clamp_all(move b)
+    }
+}
+
+test "a selection a rescan chose is shown before it is stepped over" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m = ichor.marrow.Marrow.default()
+        let veins = Vec.new<ichor.vein.Vein>()
+        let a = ichor.vein.build_terminal(m, 4u64, 32u64)
+        let z = ichor.vein.build_terminal(m, 4u64, 32u64)
+        veins.push(ichor.vein.Vein.new(move a, .None))
+        veins.push(ichor.vein.Vein.new(move z, .None))
+        let b = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds = ui.Cmds.new<Signal>()
+        let shift = ui.Mods { cmd: true, shift: true }
+
+        // A Find All that matches nothing yet.
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: shift, repeat: false }, mut cmds)
+        on(mut b, .TextInput("needle"), mut cmds)
+        assert b.search.count == 0u64
+
+        // Two matches appear in the other pane, and a rescan picks one up
+        // before anybody presses a key.
+        b.veins[1].terminal.feed_str("needle one\r\nneedle two")
+        b.now_ns += 1_000_000_000u64
+        on(mut b, .Pump, mut cmds)
+        assert b.search.count == 2u64
+        assert b.search.pending_fresh
+        let chosen = b.search.current
+
+        // Enter shows that one rather than stepping to the next: what the
+        // key does must not depend on whether a pump landed first.
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.search.current == chosen
+        assert !b.search.pending_fresh
+
+        // And the one after that moves on as usual.
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.search.current != chosen
         Body.clamp_all(move b)
     }
 }
