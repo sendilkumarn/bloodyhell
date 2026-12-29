@@ -302,7 +302,8 @@ test "a plain interactive shell is the one command panes may move" {
 
 test "a bare program name only moves when PATH does not depend on where we are" {
     assert !path_depends_on_cwd("/usr/bin:/bin")
-    assert !path_depends_on_cwd("")
+    // A PATH set to "" is one empty entry, which means the working directory.
+    assert path_depends_on_cwd("")
     assert path_depends_on_cwd("./bin:/usr/bin")
     assert path_depends_on_cwd("/usr/bin:")
     assert path_depends_on_cwd(":/usr/bin")

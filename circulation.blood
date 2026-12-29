@@ -122,11 +122,15 @@ pub fn anchored_path(word: str, launch_dir: str) -> str {
     "$base/$rel"
 }
 
-/// True when a `PATH` like `./bin:/usr/bin` would resolve a bare program name
-/// differently in a different directory. An empty component means "here" too,
-/// and an unset `PATH` leaves the C library's absolute default.
+/// True when a `PATH` *value* would resolve a bare program name differently in
+/// a different directory: a relative entry such as `./bin`, or an empty one.
+///
+/// A `PATH` set to the empty string is one empty entry, which means "here" —
+/// `execvp` and `env` both search the working directory for it. That is not
+/// the same as an unset `PATH`, where the C library's absolute default
+/// applies; `read_path_env` tells the two apart.
 pub fn path_depends_on_cwd(path_env: str) -> bool {
-    if path_env.is_empty() { return false }
+    if path_env.is_empty() { return true }
     for part in path_env.split(":") {
         if !part.starts_with("/") { return true }
     }
