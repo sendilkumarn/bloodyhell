@@ -9,6 +9,10 @@ pub struct Results {
     /// Absolute rows shift down as the clot evicts, so a match is only
     /// comparable across scans once this is added back in.
     pub evicted: u64,
+    /// The pane's width when it was scanned. A different width means the rows
+    /// were reflowed underneath, and a row number from before names other
+    /// text now — so coordinates across a width change are not comparable.
+    pub cols: u64,
     pub matches: Vec<vt.SearchMatch>,
 }
 
@@ -44,6 +48,9 @@ pub struct Mark {
     /// Counted from the pane's first ever row, so eviction cannot move it.
     pub lifetime_row: u64,
     pub start_col: u64,
+    /// The pane's width when the match was found. Rows reflow when that
+    /// changes, so a row number from another width is not the same place.
+    pub cols: u64,
 }
 
 pub struct Search {
@@ -59,6 +66,11 @@ pub struct Search {
     pub current: u64 = 0u64,
     pub pending_paste: bool = false,
     pub bar_above: bool = false,
+    /// A match that went away while nobody was navigating, kept until the
+    /// next navigation says which way to resolve it. Resolving it early would
+    /// have to guess a direction, and guessing forward sends Shift+Enter the
+    /// wrong way.
+    pub pending_mark: Option<Mark> = .None,
 }
 
 pub fn Search.insert(mut s: Search, text: str) {
@@ -130,6 +142,7 @@ pub fn Search.mark(s: Search) -> Option<Mark> {
                 id: g.id,
                 lifetime_row: g.lifetime_row(i),
                 start_col: g.matches[i].start_col,
+                cols: g.cols,
             })
         }
     }
@@ -139,31 +152,69 @@ pub fn Search.mark(s: Search) -> Option<Mark> {
 /// Put the selection back on the match `m` names, after the results were
 /// rebuilt underneath it.
 ///
-/// Exactly that match if it is still there; otherwise the first one after it
-/// in the same pane, so pressing Enter goes on moving forward; otherwise that
-/// pane's last match; and only if the pane itself has gone, the start.
+/// Put the selection back on the match `m` names, after the results were
+/// rebuilt underneath it.
+///
+/// Exactly that match if it is still there. Otherwise the selection goes to
+/// where the match used to be, resolved in the direction the user is about to
+/// travel: the next match for a forward step, the previous one for a reverse
+/// step, wrapping through the whole result list either way. Answering a
+/// vanished match by always stepping forward would send Shift+Enter the wrong
+/// way and would never wrap off the end.
 ///
 /// Answers `true` only when the match itself was found. A caller about to
-/// advance must not: the selection has already moved to the match that took
-/// its place, and moving again would skip it.
-pub fn Search.restore(mut s: Search, m: Mark) -> bool {
+/// advance must not: the selection already sits where the user was going.
+pub fn Search.restore(mut s: Search, m: Mark, reverse: bool) -> bool {
+    if s.count == 0u64 {
+        s.current = 0u64
+        return false
+    }
+    match s.locate(m) {
+        .Exact(i) => { s.current = i; true },
+        .After(i) => {
+            // `i` is where the match would have been: the next one forward,
+            // and the one before it going back.
+            s.current = if reverse {
+                if i == 0u64 { s.count - 1u64 } else { i - 1u64 }
+            } else {
+                if i >= s.count { 0u64 } else { i }
+            }
+            false
+        },
+    }
+}
+
+/// Where a mark sits in the current results.
+@derive(Copy, Eq, Show)
+priv enum Placement {
+    /// The match itself, at this index.
+    Exact(u64),
+    /// The match is gone; this is the index of the first result after where
+    /// it was, which may be `count` when it was the last.
+    After(u64),
+}
+
+/// Find `m` among the current results, or where it would belong.
+///
+/// Coordinates only mean the same thing at the same width: a reflow moves
+/// every wrapped row, so a mark from another width is placed at the start of
+/// its pane rather than matched against rows it cannot be compared with.
+priv fn Search.locate(s: Search, m: Mark) -> Placement {
     for g in s.groups {
         if g.id != m.id { continue }
+        if g.cols != m.cols { return .After(g.first) }
         for i in 0u64..g.matches.len() {
             let row: u64 = g.lifetime_row(i)
             let col: u64 = g.matches[i].start_col
-            if row > m.lifetime_row || (row == m.lifetime_row && col >= m.start_col) {
-                s.current = g.first + i
-                return row == m.lifetime_row && col == m.start_col
+            if row == m.lifetime_row && col == m.start_col { return .Exact(g.first + i) }
+            if row > m.lifetime_row || (row == m.lifetime_row && col > m.start_col) {
+                return .After(g.first + i)
             }
         }
-        if g.matches.len() > 0u64 {
-            s.current = g.first + g.matches.len() - 1u64
-        }
-        return false
+        return .After(g.first + g.matches.len())
     }
-    if s.current >= s.count { s.current = if s.count == 0u64 { 0u64 } else { s.count - 1u64 } }
-    false
+    // The pane itself has gone; everything that is left comes after it.
+    .After(s.count)
 }
 
 priv fn pattern_rows(m: regex.Matcher, mut t: vt.Terminal) -> Vec<vt.SearchMatch> {
@@ -232,7 +283,8 @@ pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u
             if i == active && matches.len() > 0u64 { s.current = s.count - 1u64 }
             s.groups.push(Results {
                 id: ids[i], generation: veins[i].terminal.generation,
-                first, evicted: evicted_rows(veins[i].terminal), matches: move matches,
+                first, evicted: evicted_rows(veins[i].terminal),
+                cols: veins[i].terminal.size().cols, matches: move matches,
             })
         }
         i += 1u64
@@ -390,16 +442,21 @@ priv fn show_search_result(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.P
 /// is below noticing and bounds the work.
 priv const SEARCH_RESCAN_NS: u64 = 150_000_000u64
 
-/// Rebuild the results, leaving the selection on the match it was on.
+/// Rebuild the results, leaving the selection on the match it was on, placed
+/// for a step in the direction the user asked for.
 ///
-/// Answers `false` when that match is gone and the selection has landed on
-/// whatever took its place, which a caller about to advance must not skip.
-priv fn rebuild_keeping_place(mut b: Body) -> bool {
+/// Answers `false` when that match is gone and the selection has landed where
+/// it was instead, which a caller about to advance must not skip past.
+priv fn rebuild_keeping_place(mut b: Body, reverse: bool) -> bool {
     let mark: Option<ichor.search.Mark> = b.search.mark()
     b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
     match move mark {
-        .Some(m) => b.search.restore(m),
-        .None => true,
+        .Some(m) => {
+            let exact: bool = b.search.restore(m, reverse)
+            b.search.pending_mark = if exact { .None } else { .Some(m) }
+            exact
+        },
+        .None => { b.search.pending_mark = .None; true },
     }
 }
 
@@ -415,7 +472,10 @@ priv fn refresh_search_if_stale(mut b: Body) {
     if b.now_ns < b.search_rescanned_ns + SEARCH_RESCAN_NS { return }
     if !search_changed(b) { return }
     b.search_rescanned_ns = b.now_ns
-    let _ = rebuild_keeping_place(mut b)
+    // Forward is only a placeholder here: nobody has asked to move yet, so a
+    // match that has gone is kept on `pending_mark` and resolved for real by
+    // whichever direction the next navigation asks for.
+    let _ = rebuild_keeping_place(mut b, false)
     b.needs_redraw = true
 }
 
@@ -443,10 +503,21 @@ priv fn search_key(mut b: Body, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<
     if key is .Escape {
         b.search = ichor.search.Search {}
     } else if key is .Enter | .Up | .Down || (mods.cmd && (ch == 103u32 || ch == 71u32)) {
-        let exact: bool = if search_changed(b) { rebuild_keeping_place(mut b) } else { true }
-        // When the selected match is gone, the selection already sits on the
-        // one that replaced it; advancing again would step over it.
-        if exact { b.search.advance(key is .Up || mods.shift) }
+        let reverse: bool = key is .Up || mods.shift
+        let exact: bool = if search_changed(b) {
+            rebuild_keeping_place(mut b, reverse)
+        } else {
+            // A rescan may already have found the selected match gone. It
+            // left the mark for this moment, when the direction is known.
+            match b.search.pending_mark {
+                .Some(m) => b.search.restore(m, reverse),
+                .None => true,
+            }
+        }
+        b.search.pending_mark = .None
+        // When the selected match is gone, the selection now sits where it
+        // was, in the direction asked for; advancing would step over it.
+        if exact { b.search.advance(reverse) }
         show_search_result(mut b, mut cmds)
     } else if b.search.edit(key, mods) {
         refresh_search(mut b, mut cmds)

@@ -1,0 +1,88 @@
+namespace ichor.links
+
+priv fn urls(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for span in find_urls(line) {
+        out.push(line[span.start..span.end].clone())
+    }
+    out
+}
+
+test "a link is found where a scheme starts, and nowhere else" {
+    let found = urls("see https://example.com/a_b-c?q=1&x=2#frag for details")
+    assert found.len() == 1u64
+    assert found[0] == "https://example.com/a_b-c?q=1&x=2#frag"
+
+    // Several on one row, in order.
+    let two = urls("http://a.test/one and https://b.test/two")
+    assert two.len() == 2u64
+    assert two[0] == "http://a.test/one"
+    assert two[1] == "https://b.test/two"
+
+    // A scheme in the middle of a word is not a link.
+    assert urls("xhttps://a.test/b").len() == 0u64
+    assert urls("path=https://a.test/b").len() == 1u64
+
+    // A bare host is text. Guessing is how a terminal opens a browser at
+    // something the reader only meant to read.
+    assert urls("example.com and www.example.com").len() == 0u64
+
+    // A scheme with nothing after it is not a link either.
+    assert urls("https://").len() == 0u64
+}
+
+test "a link ends where the sentence does, not where the row does" {
+    assert urls("Read https://a.test/page.")[0] == "https://a.test/page"
+    assert urls("Read https://a.test/page, then")[0] == "https://a.test/page"
+    assert urls("Try (https://a.test/page) now")[0] == "https://a.test/page"
+    assert urls("See [https://a.test/page]")[0] == "https://a.test/page"
+    assert urls("why https://a.test/page?")[0] == "https://a.test/page"
+
+    // Brackets the URL opens itself are its own.
+    assert urls("https://a.test/Foo_(bar)")[0] == "https://a.test/Foo_(bar)"
+    assert urls("(https://a.test/Foo_(bar))")[0] == "https://a.test/Foo_(bar)"
+
+    // Quotes and angle brackets surround links, never belong to them.
+    assert urls("\"https://a.test/x\"")[0] == "https://a.test/x"
+    assert urls("<https://a.test/x>")[0] == "https://a.test/x"
+}
+
+test "only schemes we are willing to open count as links" {
+    assert is_openable("https://a.test")
+    assert is_openable("HTTP://A.TEST")
+    assert is_openable("mailto:someone@a.test")
+    assert is_openable("ftp://a.test/pub")
+
+    // A file URL opens anything on disk; data and javascript execute; an
+    // unknown scheme is whatever is registered for it on this machine.
+    assert !is_openable("file:///etc/passwd")
+    assert !is_openable("javascript:alert(1)")
+    assert !is_openable("data:text/html,<script>")
+    assert !is_openable("ssh://host")
+    assert !is_openable("https:")
+
+    assert urls("file:///etc/passwd").len() == 0u64
+    assert urls("javascript:alert(1)").len() == 0u64
+}
+
+test "url_at answers for the cells the link covers and no others" {
+    let line: str = "go https://a.test/x now"
+    assert url_at(line, 0u64).is_none()
+    assert url_at(line, 2u64).is_none()
+    assert url_at(line, 3u64) == .Some("https://a.test/x")
+    assert url_at(line, 18u64) == .Some("https://a.test/x")
+    assert url_at(line, 19u64).is_none()
+}
+
+test "a URL is handed over as an argument, never as a command line" {
+    // Nothing a program prints can become part of a command: there is no
+    // shell in this path, and the URL is one argument.
+    let hostile: str = "https://a.test/x;$(touch /tmp/ichor-pwned)`id`"
+    let .Some((program, arg)) = open_command(hostile) else { assert false; return }
+    assert !program.is_empty()
+    assert arg == hostile
+
+    assert open_command("file:///etc/passwd").is_none()
+    assert open_command("javascript:alert(1)").is_none()
+    assert open_command("not a url").is_none()
+}

@@ -17,45 +17,71 @@ test "search edits preserve UTF-8 boundaries and move by scalar" {
     assert s.query.is_empty()
 }
 
-test "a match that scrolls away hands the selection to the next one, not the start" {
+priv fn one_group(id: u64, generation: u64, evicted: u64, cols: u64, rows: [u64]) -> Results {
+    let matches = Vec.new<vt.SearchMatch>()
+    for row in rows {
+        matches.push(vt.SearchMatch { abs_row: row, start_col: 0u64, end_col: 3u64 })
+    }
+    Results { id, generation, first: 0u64, evicted, cols, matches: move matches }
+}
+
+test "a match that has gone hands the selection to the side you were heading" {
     let s = Search {}
-    let first = Vec.new<vt.SearchMatch>()
-    first.push(vt.SearchMatch { abs_row: 2u64, start_col: 0u64, end_col: 3u64 })
-    first.push(vt.SearchMatch { abs_row: 9u64, start_col: 4u64, end_col: 7u64 })
-    s.groups.push(Results { id: 7u64, generation: 1u64, first: 0u64, evicted: 0u64, matches: move first })
-    s.count = 2u64
+    s.groups.push(one_group(7u64, 1u64, 0u64, 80u64, [2u64, 5u64, 9u64]))
+    s.count = 3u64
     s.current = 1u64
 
     let .Some(m) = s.mark() else { assert false; return }
-    assert m == Mark { id: 7u64, lifetime_row: 9u64, start_col: 4u64 }
+    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64 }
 
-    // Rebuilt without that exact match: the one after it takes the selection.
-    let rebuilt = Vec.new<vt.SearchMatch>()
-    rebuilt.push(vt.SearchMatch { abs_row: 2u64, start_col: 0u64, end_col: 3u64 })
-    rebuilt.push(vt.SearchMatch { abs_row: 11u64, start_col: 0u64, end_col: 3u64 })
-    s.groups.clear()
-    s.groups.push(Results { id: 7u64, generation: 2u64, first: 0u64, evicted: 0u64, matches: move rebuilt })
-    s.current = 0u64
-    assert !s.restore(m)
+    // Still there: an exact restore, and the caller goes on to advance.
+    assert s.restore(m, false)
     assert s.current == 1u64
 
-    // Nothing after it: the pane's last match, so Enter still moves forward.
-    let shrunk = Vec.new<vt.SearchMatch>()
-    shrunk.push(vt.SearchMatch { abs_row: 2u64, start_col: 0u64, end_col: 3u64 })
+    // Overwritten. Going forward lands on the match after it; going back, on
+    // the one before. Either way the caller must not advance again.
     s.groups.clear()
-    s.groups.push(Results { id: 7u64, generation: 3u64, first: 0u64, evicted: 0u64, matches: move shrunk })
-    s.count = 1u64
-    s.current = 0u64
-    assert !s.restore(m)
+    s.groups.push(one_group(7u64, 2u64, 0u64, 80u64, [2u64, 9u64]))
+    s.count = 2u64
+    assert !s.restore(m, false)
+    assert s.current == 1u64
+    assert !s.restore(m, true)
     assert s.current == 0u64
 }
 
-test "highlights are not painted over rows the pane has moved past" {
-    let g = Results { id: 1u64, generation: 12u64, first: 0u64, evicted: 0u64, matches: Vec.new<vt.SearchMatch>() }
-    assert g.is_current(12u64)
-    // One byte of new output moves the generation, and every row these
-    // coordinates name may now hold something else.
-    assert !g.is_current(13u64)
+test "a vanished last match wraps rather than sticking to the end" {
+    let s = Search {}
+    s.groups.push(one_group(7u64, 1u64, 0u64, 80u64, [2u64, 5u64]))
+    s.count = 2u64
+    s.current = 1u64
+    let .Some(last) = s.mark() else { assert false; return }
+
+    s.groups.clear()
+    s.groups.push(one_group(7u64, 2u64, 0u64, 80u64, [2u64]))
+    s.count = 1u64
+    // Forward from the end wraps to the first match, as Enter always does.
+    assert !s.restore(last, false)
+    assert s.current == 0u64
+    // And backward from the end lands on the one before it.
+    assert !s.restore(last, true)
+    assert s.current == 0u64
+}
+
+test "coordinates from another width are not treated as the same place" {
+    let s = Search {}
+    s.groups.push(one_group(7u64, 1u64, 0u64, 80u64, [4u64, 7u64]))
+    s.count = 2u64
+    s.current = 1u64
+    let .Some(m) = s.mark() else { assert false; return }
+
+    // The pane is narrowed: every wrapped row moves, so row 7 at 80 columns
+    // and row 7 at 40 columns are different text. Matching them would send
+    // the user back to a result they have already seen.
+    s.groups.clear()
+    s.groups.push(one_group(7u64, 2u64, 0u64, 40u64, [7u64, 11u64]))
+    s.count = 2u64
+    assert !s.restore(m, false)
+    assert s.current == 0u64
 }
 
 test "an evicted clot does not move the match the selection is on" {
@@ -63,7 +89,7 @@ test "an evicted clot does not move the match the selection is on" {
     let before = Vec.new<vt.SearchMatch>()
     before.push(vt.SearchMatch { abs_row: 4u64, start_col: 0u64, end_col: 3u64 })
     before.push(vt.SearchMatch { abs_row: 9u64, start_col: 0u64, end_col: 3u64 })
-    s.groups.push(Results { id: 3u64, generation: 1u64, first: 0u64, evicted: 100u64, matches: move before })
+    s.groups.push(Results { id: 3u64, generation: 1u64, first: 0u64, evicted: 100u64, cols: 80u64, matches: move before })
     s.count = 2u64
     s.current = 1u64
 
@@ -76,10 +102,10 @@ test "an evicted clot does not move the match the selection is on" {
     let after = Vec.new<vt.SearchMatch>()
     after.push(vt.SearchMatch { abs_row: 3u64, start_col: 0u64, end_col: 3u64 })
     s.groups.clear()
-    s.groups.push(Results { id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, matches: move after })
+    s.groups.push(Results { id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, cols: 80u64, matches: move after })
     s.count = 1u64
     s.current = 0u64
-    assert s.restore(m)
+    assert s.restore(m, false)
     assert s.current == 0u64
 
     // Comparing raw absolute rows would have called row 3 "before" row 9 and
