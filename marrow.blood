@@ -109,130 +109,185 @@ pub struct MarrowWarning {
 }
 
 /// Result of parsing a marrow document.
+///
+/// Parsing never fails as a whole: a line that cannot be understood is recorded
+/// in `errors`, that one setting keeps the value it already had, and every other
+/// line still applies. A typo costs you the line, not the file.
 @derive(Eq, Show)
 pub struct ParseResult {
     pub marrow: Marrow,
     pub warnings: Vec<MarrowWarning>,
+    pub errors: Vec<ParseError>,
+}
+
+/// True when no line was rejected.
+pub fn ParseResult.is_clean(r: ParseResult) -> bool {
+    r.errors.is_empty()
 }
 
 /// Parse a `key = value` marrow string on top of `Marrow.default()`.
 ///
 /// Blank lines and `#` comments (full-line or inline outside quotes) are ignored.
 /// Leading and trailing whitespace around keys and values is trimmed.
-/// Unknown keys are collected into `ParseResult.warnings` rather than failing.
-pub fn parse(input: str) -> ParseResult fails { ParseError } {
-    parse_over(Marrow.default(), input)?
+/// Unknown keys are collected into `ParseResult.warnings`; malformed lines and
+/// invalid values into `ParseResult.errors`. Neither aborts the parse.
+pub fn parse(input: str) -> ParseResult {
+    parse_over(Marrow.default(), input)
 }
 
 /// Parse a `key = value` marrow string, applying overrides onto `base`.
-pub fn parse_over(move base: Marrow, input: str) -> ParseResult fails { ParseError } {
+///
+/// Every line is applied independently. A line that is malformed, names a key
+/// with an unusable value, or cannot be unquoted is skipped with a `ParseError`
+/// in the result; the setting it names keeps the value it had in `base`.
+pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
     let m: Marrow = move base
     let warnings: Vec<MarrowWarning> = Vec.new<MarrowWarning>()
-    let raw_lines: Vec<str> = std.text.lines(input)
+    let errors: Vec<ParseError> = Vec.new<ParseError>()
+    // An editor that saves UTF-8 with a byte order mark would otherwise make
+    // the first line's key unreadable, and `shell` on line 1 is exactly the
+    // line that must stay readable.
+    let raw_lines: Vec<str> = std.text.lines(strip_bom(input))
+
+    // `shell` and `shell_args` are one setting wearing two keys: arguments
+    // written for one program must never be handed to another.
+    //
+    // Two things revert the pair to what it was, whatever else the document
+    // does: either half being rejected, and arguments surviving a document
+    // that had a line rejected without ever naming a shell successfully. The
+    // second covers every way a shell line can fail to be understood —
+    // `shell: sh`, `"shell": sh`, an `=` inside a comment, a key the parser
+    // has never heard of — without having to guess which rejected line meant
+    // to be the shell.
+    let base_shell: str = m.shell.clone()
+    let base_shell_args: Vec<str> = m.shell_args.clone()
+    let shell_pair_rejected: bool = false
+    let shell_pair_line: u64 = 0u64
+    let shell_applied: bool = false
+    let args_applied: bool = false
     let idx: u64 = 0u64
 
     while idx < raw_lines.len() {
         let line_no: u64 = idx + 1u64
-        let trimmed: str = raw_lines[idx].trim()
+        // Strip the comment before looking for the `=`, or a `#` comment that
+        // contains one decides where the line splits: `shell: sh # host=prod`
+        // would read as the key `shell: sh # host` with the value `prod`.
+        let trimmed: str = strip_inline_comment(raw_lines[idx]).trim()
         idx += 1u64
 
         if trimmed.is_empty() || trimmed.starts_with("#") {
             continue
         }
 
-        let pair: std.text.Pair = try {
-            std.text.split_once(trimmed, "=")?
+        let split: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(trimmed, "=")?)
         } catch {
-            NotFound => {
-                fail ParseError {
-                    line: line_no,
-                    key: "",
-                    value: trimmed,
-                    kind: .MissingEquals,
-                    detail: "expected 'key = value'",
-                }
-            },
+            NotFound => .None,
+        }
+        let .Some(pair) = move split else {
+            errors.push(ParseError {
+                line: line_no,
+                key: "",
+                value: trimmed,
+                kind: .MissingEquals,
+                detail: "expected 'key = value'",
+            })
+            continue
         }
 
         let key_raw: str = pair.before.trim()
         if key_raw.is_empty() {
-            fail ParseError {
+            errors.push(ParseError {
                 line: line_no,
                 key: "",
                 value: pair.after.trim(),
                 kind: .EmptyKey,
                 detail: "missing key before '='",
-            }
+            })
+            continue
         }
 
-        let val_raw: str = strip_inline_comment(pair.after)
+        let val_raw: str = pair.after.trim()
         let norm_key: str = normalize_key(key_raw)
 
         if norm_key == "font_family" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            if v.is_empty() {
-                fail bad_value(line_no, key_raw, val_raw, "font_family must not be empty")
+            match try setting_text(val_raw, line_no, key_raw, "font_family") {
+                .Ok(v) => { m.font_family = move v },
+                .Err(e) => { errors.push(e) },
             }
-            m.font_family = v
         } else if norm_key == "font_size" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            let sz: f32 = parse_f32_value(v, line_no, key_raw)?
-            if !(sz >= MIN_FONT_SIZE && sz <= MAX_FONT_SIZE) {
-                fail bad_value(line_no, key_raw, val_raw, "font_size must be between 4 and 256")
+            match try setting_font_size(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.font_size = v },
+                .Err(e) => { errors.push(e) },
             }
-            m.font_size = sz
         } else if norm_key == "serum" || norm_key == "theme" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            if v.is_empty() {
-                fail bad_value(line_no, key_raw, val_raw, "serum must not be empty")
+            match try setting_text(val_raw, line_no, key_raw, "serum") {
+                .Ok(v) => { m.serum = move v },
+                .Err(e) => { errors.push(e) },
             }
-            m.serum = v
         } else if norm_key == "clot_lines" || norm_key == "clot" || norm_key == "scrollback_lines" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            let n: u64 = parse_u64_value(v, line_no, key_raw)?
-            if n > vt.MAX_SCROLLBACK_LINES {
-                fail bad_value(line_no, key_raw, val_raw, "clot_lines exceeds maximum")
+            match try setting_clot_lines(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.clot_lines = v },
+                .Err(e) => { errors.push(e) },
             }
-            m.clot_lines = n
         } else if norm_key == "cursor_shape" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            m.cursor_shape = parse_cursor_shape(v, line_no, key_raw)?
+            match try setting_cursor_shape(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.cursor_shape = v },
+                .Err(e) => { errors.push(e) },
+            }
         } else if norm_key == "cursor_blink" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            m.cursor_blink = parse_bool_value(v, line_no, key_raw)?
+            match try setting_bool(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.cursor_blink = v },
+                .Err(e) => { errors.push(e) },
+            }
         } else if norm_key == "window_padding" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            let pad: f32 = parse_f32_value(v, line_no, key_raw)?
-            if !(pad >= 0.0f32 && pad <= MAX_WINDOW_PADDING) {
-                fail bad_value(line_no, key_raw, val_raw, "window_padding must be between 0 and 256")
+            match try setting_window_padding(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.window_padding = v },
+                .Err(e) => { errors.push(e) },
             }
-            m.window_padding = pad
         } else if norm_key == "shell" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            if v.is_empty() {
-                fail bad_value(line_no, key_raw, val_raw, "shell must not be empty")
+            match try setting_text(val_raw, line_no, key_raw, "shell") {
+                .Ok(v) => { m.shell = move v; shell_applied = true },
+                .Err(e) => {
+                    errors.push(e)
+                    if !shell_pair_rejected { shell_pair_line = line_no }
+                    shell_pair_rejected = true
+                },
             }
-            m.shell = v
         } else if norm_key == "shell_args" {
-            m.shell_args = parse_shell_args(val_raw, line_no, key_raw)?
-        } else if norm_key == "option_as_alt" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            m.option_as_alt = parse_option_as_alt(v, line_no, key_raw)?
-        } else if norm_key == "tmux_path" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            if !v.is_empty() && !v.starts_with("/") {
-                fail bad_value(line_no, key_raw, val_raw, "expected absolute tmux path")
+            match try parse_shell_args(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.shell_args = move v; args_applied = true },
+                .Err(e) => {
+                    errors.push(e)
+                    if !shell_pair_rejected { shell_pair_line = line_no }
+                    shell_pair_rejected = true
+                },
             }
-            m.tmux_path = move v
+        } else if norm_key == "option_as_alt" {
+            match try setting_option_as_alt(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.option_as_alt = v },
+                .Err(e) => { errors.push(e) },
+            }
+        } else if norm_key == "tmux_path" {
+            match try setting_tmux_path(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.tmux_path = move v },
+                .Err(e) => { errors.push(e) },
+            }
         } else if norm_key == "save_session" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            m.save_session = parse_bool_value(v, line_no, key_raw)?
+            match try setting_bool(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.save_session = v },
+                .Err(e) => { errors.push(e) },
+            }
         } else if norm_key == "confirm_on_close" || norm_key == "confirm_on_clamp" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            m.confirm_on_close = parse_bool_value(v, line_no, key_raw)?
+            match try setting_bool(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.confirm_on_close = v },
+                .Err(e) => { errors.push(e) },
+            }
         } else if norm_key == "motion" {
-            let v: str = unquote_value(val_raw, line_no, key_raw)?
-            m.motion = parse_motion(v, line_no, key_raw)?
+            match try setting_motion(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.motion = v },
+                .Err(e) => { errors.push(e) },
+            }
         } else {
             warnings.push(MarrowWarning {
                 line: line_no,
@@ -242,13 +297,109 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult fails { ParseErr
         }
     }
 
-    ParseResult { marrow: move m, warnings: move warnings }
+    // Arguments apply only to a shell we are sure of. A rejected line may be
+    // the shell line misspelled in a way we cannot recognise — `shell: sh`,
+    // `"shell": "sh"`, `shell: sh # host=prod` — and arguments left over from
+    // such a document would reach a program they were not written for:
+    // `/bin/sh prod` runs a local file named `prod` as a script.
+    //
+    // So if the document touched the pair at all and we did not understand it
+    // whole, the pair goes back to the base. An unrecognised key counts only
+    // when the document set arguments without naming a shell, which keeps a
+    // key from a newer version from costing anyone their shell.
+    let pair_touched: bool = shell_applied || args_applied || shell_pair_rejected
+    let pair_unsafe: bool = !errors.is_empty()
+        || (args_applied && !shell_applied && !warnings.is_empty())
+    if pair_touched && pair_unsafe {
+        if shell_pair_line == 0u64 {
+            shell_pair_line = if !errors.is_empty() { errors[0].line } else { warnings[0].line }
+        }
+        // Say so plainly: a person who set a shell here is about to get a
+        // different one, and that is worth more than a line number.
+        let kept: str = base_shell
+        warnings.push(MarrowWarning {
+            line: shell_pair_line,
+            key: "shell",
+            message: "shell and shell_args are one setting; both were discarded, keeping shell = $kept",
+        })
+        m.shell = move base_shell
+        m.shell_args = move base_shell_args
+    } else if shell_applied && !args_applied {
+        // A new shell does not inherit the arguments of the one it replaced.
+        m.shell_args = Vec.new<str>()
+    }
+
+    ParseResult { marrow: move m, warnings: move warnings, errors: move errors }
+}
+
+/// Unquote a value that must not be empty, naming the setting in the error.
+priv fn setting_text(raw: str, line: u64, key: str, what: str) -> str fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    if v.is_empty() {
+        fail bad_value(line, key, raw, "$what must not be empty")
+    }
+    v
+}
+
+priv fn setting_font_size(raw: str, line: u64, key: str) -> f32 fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    let sz: f32 = parse_f32_value(v, line, key)?
+    if !(sz >= MIN_FONT_SIZE && sz <= MAX_FONT_SIZE) {
+        fail bad_value(line, key, raw, "font_size must be between 4 and 256")
+    }
+    sz
+}
+
+priv fn setting_clot_lines(raw: str, line: u64, key: str) -> u64 fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    let n: u64 = parse_u64_value(v, line, key)?
+    if n > vt.MAX_SCROLLBACK_LINES {
+        fail bad_value(line, key, raw, "clot_lines exceeds maximum")
+    }
+    n
+}
+
+priv fn setting_window_padding(raw: str, line: u64, key: str) -> f32 fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    let pad: f32 = parse_f32_value(v, line, key)?
+    if !(pad >= 0.0f32 && pad <= MAX_WINDOW_PADDING) {
+        fail bad_value(line, key, raw, "window_padding must be between 0 and 256")
+    }
+    pad
+}
+
+priv fn setting_tmux_path(raw: str, line: u64, key: str) -> str fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    if !v.is_empty() && !v.starts_with("/") {
+        fail bad_value(line, key, raw, "expected absolute tmux path")
+    }
+    v
+}
+
+priv fn setting_bool(raw: str, line: u64, key: str) -> bool fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    parse_bool_value(v, line, key)?
+}
+
+priv fn setting_cursor_shape(raw: str, line: u64, key: str) -> vt.CursorShape fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    parse_cursor_shape(v, line, key)?
+}
+
+priv fn setting_option_as_alt(raw: str, line: u64, key: str) -> vt.OptionAsAlt fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    parse_option_as_alt(v, line, key)?
+}
+
+priv fn setting_motion(raw: str, line: u64, key: str) -> Motion fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    parse_motion(v, line, key)?
 }
 
 /// Read and parse a marrow file from disk.
-pub fn load_file(path: str) -> ParseResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ParseError } {
+pub fn load_file(path: str) -> ParseResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let text: str = std.sys.Fs.read_text(path)?
-    parse(text)?
+    parse(text)
 }
 
 priv fn bad_value(line: u64, key: str, value: str, detail: str) -> ParseError {
@@ -258,6 +409,18 @@ priv fn bad_value(line: u64, key: str, value: str, detail: str) -> ParseError {
         value: value.clone(),
         kind: .InvalidValue,
         detail: detail.clone(),
+    }
+}
+
+/// A UTF-8 byte order mark, which an editor may write at the head of the file.
+priv const UTF8_BOM: str = "\u{FEFF}"
+
+/// The document without a leading byte order mark. Line numbers are unchanged.
+priv fn strip_bom(input: str) -> str {
+    if input.starts_with(UTF8_BOM) {
+        input[UTF8_BOM.len()..input.len()].clone()
+    } else {
+        input.clone()
     }
 }
 
@@ -541,7 +704,7 @@ test "marrow defaults" {
 
 test "parse empty and comment-only marrow yields defaults" {
     let text: str = "\n   \n# full-line comment\n  # indented comment\r\n"
-    let res: ParseResult = parse(text)?
+    let res: ParseResult = parse(text)
     assert res.marrow == Marrow.default()
     assert res.warnings.len() == 0u64
 }
@@ -564,7 +727,7 @@ test "parse full marrow with comments, whitespace, quotes, aliases, and unknown 
         .concat("mystery_key = 42\n")
         .concat("  another_unknown = foo bar # trailing comment\n")
 
-    let res: ParseResult = parse(text)?
+    let res: ParseResult = parse(text)
     assert res.marrow.font_family == "JetBrains Mono"
     assert res.marrow.font_size == 16.5f32
     assert res.marrow.serum == "venous"
@@ -588,106 +751,120 @@ test "parse full marrow with comments, whitespace, quotes, aliases, and unknown 
     assert res.warnings[1].line == 16u64
 
     // Existing user-facing key names remain accepted alongside the new vocabulary.
-    let legacy: ParseResult = parse("theme = plasma\nscrollback_lines = 5000\nconfirm-on-close = false\n")?
+    let legacy: ParseResult = parse("theme = plasma\nscrollback_lines = 5000\nconfirm-on-close = false\n")
     assert legacy.marrow.serum == "plasma"
     assert legacy.marrow.clot_lines == 5000u64
     assert legacy.marrow.confirm_on_close == false
     assert legacy.warnings.len() == 0u64
 
-    let short_clot: ParseResult = parse("clot = 1234\n")?
+    let short_clot: ParseResult = parse("clot = 1234\n")
     assert short_clot.marrow.clot_lines == 1234u64
     assert short_clot.warnings.len() == 0u64
 }
 
 test "parse cursor shapes and option_as_alt variants" {
-    let r1: ParseResult = parse("cursor_shape = underline\noption_as_alt = right\n")?
+    let r1: ParseResult = parse("cursor_shape = underline\noption_as_alt = right\n")
     assert r1.marrow.cursor_shape == .Underline
     assert r1.marrow.option_as_alt == .Right
 
-    let r2: ParseResult = parse("cursor_shape = block\noption_as_alt = both\n")?
+    let r2: ParseResult = parse("cursor_shape = block\noption_as_alt = both\n")
     assert r2.marrow.cursor_shape == .Block
     assert r2.marrow.option_as_alt == .Both
 
-    let r3: ParseResult = parse("option_as_alt = true\nshell_args =\n")?
+    let r3: ParseResult = parse("option_as_alt = true\nshell_args =\n")
     assert r3.marrow.option_as_alt == .Both
     assert r3.marrow.shell_args.len() == 0u64
 }
 
-test "parse bad syntax and bad values fail cleanly" {
-    let missing_eq = try parse("font_size 14")
-    assert missing_eq.is_err()
-    if missing_eq is .Err(e) {
-        assert e.kind == .MissingEquals
-        assert e.line == 1u64
+test "a bad line is rejected on its own and the rest of the file still applies" {
+    let missing_eq: ParseResult = parse("font_size 14")
+    assert missing_eq.errors.len() == 1u64
+    assert missing_eq.errors[0].kind == .MissingEquals
+    assert missing_eq.errors[0].line == 1u64
+    assert missing_eq.marrow == Marrow.default()
+
+    let empty_key: ParseResult = parse("\n = value")
+    assert empty_key.errors.len() == 1u64
+    assert empty_key.errors[0].kind == .EmptyKey
+    assert empty_key.errors[0].line == 2u64
+
+    let bad_font_size: ParseResult = parse("font_size = nope")
+    assert bad_font_size.errors.len() == 1u64
+    assert bad_font_size.errors[0].kind == .InvalidValue
+    assert bad_font_size.errors[0].key == "font_size"
+    assert bad_font_size.marrow.font_size == DEFAULT_FONT_SIZE
+
+    // Every value the parser must refuse, each on a line of its own.
+    let refused: [str; 19] = [
+        "font_size = -2",
+        "font_size = 0",
+        "font_size = nan",
+        "font_size = inf",
+        "font_size = 999",
+        "clot_lines = -10",
+        "scrollback_lines = -10",
+        "clot_lines = 999999999999",
+        "cursor_shape = triangle",
+        "cursor_blink = maybe",
+        "window_padding = -1",
+        "window_padding = inf",
+        "option_as_alt = middle",
+        "confirm_on_close = yep",
+        "serum =   # nothing",
+        "theme =   # nothing",
+        "font_family = \"Menlo",
+        "shell_args = -l \"unterminated",
+        "tmux_path = bin/tmux",
+    ]
+    for input in refused {
+        let r: ParseResult = parse(input)
+        assert !r.is_clean()
+        assert r.errors.len() == 1u64
+        assert r.errors[0].line == 1u64
+        assert !r.errors[0].detail.is_empty()
+        // Nothing was applied: the refused line leaves the whole marrow at its defaults.
+        assert r.marrow == Marrow.default()
     }
+}
 
-    let empty_key = try parse("\n = value")
-    assert empty_key.is_err()
-    if empty_key is .Err(e) {
-        assert e.kind == .EmptyKey
-        assert e.line == 2u64
-    }
+test "one bad value costs that line, not the file" {
+    let text: str = "font_family = CustomMono\n"
+        .concat("font_size = 24\n")
+        .concat("window_padding = -99\n")   // refused
+        .concat("serum = plasma\n")
+        .concat("clot_lines = 42\n")
+        .concat("cursor_shape = triangle\n") // refused
+        .concat("motion = still\n")
+    let res: ParseResult = parse(text)
 
-    let bad_font_size = try parse("font_size = nope")
-    assert bad_font_size.is_err()
-    if bad_font_size is .Err(e) {
-        assert e.kind == .InvalidValue
-        assert e.key == "font_size"
-    }
+    // Both bad lines are reported, in file order, with their real line numbers.
+    assert res.errors.len() == 2u64
+    assert res.errors[0].line == 3u64
+    assert res.errors[0].key == "window_padding"
+    assert res.errors[1].line == 6u64
+    assert res.errors[1].key == "cursor_shape"
 
-    let neg_font_size = try parse("font_size = -2")
-    assert neg_font_size.is_err()
+    // Every good line still took effect, including the ones after the first error.
+    assert res.marrow.font_family == "CustomMono"
+    assert res.marrow.font_size == 24.0f32
+    assert res.marrow.serum == "plasma"
+    assert res.marrow.clot_lines == 42u64
+    assert res.marrow.motion == .Still
 
-    let zero_font_size = try parse("font_size = 0")
-    assert zero_font_size.is_err()
+    // The two refused settings kept their defaults rather than resetting the rest.
+    assert res.marrow.window_padding == DEFAULT_WINDOW_PADDING
+    assert res.marrow.cursor_shape == .Block
+}
 
-    let nan_font_size = try parse("font_size = nan")
-    assert nan_font_size.is_err()
-
-    let inf_font_size = try parse("font_size = inf")
-    assert inf_font_size.is_err()
-
-    let huge_font_size = try parse("font_size = 999")
-    assert huge_font_size.is_err()
-
-    let bad_clot = try parse("clot_lines = -10")
-    assert bad_clot.is_err()
-
-    let bad_legacy_clot = try parse("scrollback_lines = -10")
-    assert bad_legacy_clot.is_err()
-
-    let huge_clot = try parse("clot_lines = 999999999999")
-    assert huge_clot.is_err()
-
-    let bad_cursor = try parse("cursor_shape = triangle")
-    assert bad_cursor.is_err()
-
-    let bad_blink = try parse("cursor_blink = maybe")
-    assert bad_blink.is_err()
-
-    let neg_padding = try parse("window_padding = -1")
-    assert neg_padding.is_err()
-
-    let inf_padding = try parse("window_padding = inf")
-    assert inf_padding.is_err()
-
-    let bad_opt_alt = try parse("option_as_alt = middle")
-    assert bad_opt_alt.is_err()
-
-    let bad_confirm = try parse("confirm_on_close = yep")
-    assert bad_confirm.is_err()
-
-    let empty_serum = try parse("serum =   # nothing")
-    assert empty_serum.is_err()
-
-    let empty_theme = try parse("theme =   # nothing")
-    assert empty_theme.is_err()
-
-    let unclosed_quote = try parse("font_family = \"Menlo")
-    assert unclosed_quote.is_err()
-
-    let unclosed_args = try parse("shell_args = -l \"unterminated")
-    assert unclosed_args.is_err()
+test "a rejected override keeps the layered value underneath it" {
+    let base: ParseResult = parse("font_size = 20\nserum = oxide\n")
+    assert base.is_clean()
+    let layered: ParseResult = parse_over(move base.marrow, "font_size = 999\nmotion = calm\n")
+    assert layered.errors.len() == 1u64
+    assert layered.errors[0].key == "font_size"
+    assert layered.marrow.font_size == 20.0f32
+    assert layered.marrow.serum == "oxide"
+    assert layered.marrow.motion == .Calm
 }
 
 test "load_file reads and parses from MemFs" {
@@ -702,8 +879,8 @@ test "load_file reads and parses from MemFs" {
 }
 
 test "parse_over layers overrides onto existing marrow" {
-    let base: ParseResult = parse("font_family = Menlo\nfont_size = 15\nserum = venous\nmotion = calm\n")?
-    let layered: ParseResult = parse_over(move base.marrow, "font_size = 20\ncursor_blink = false\nmotion = still\n")?
+    let base: ParseResult = parse("font_family = Menlo\nfont_size = 15\nserum = venous\nmotion = calm\n")
+    let layered: ParseResult = parse_over(move base.marrow, "font_size = 20\ncursor_blink = false\nmotion = still\n")
     assert layered.marrow.font_family == "Menlo"
     assert layered.marrow.font_size == 20.0f32
     assert layered.marrow.serum == "venous"
@@ -712,31 +889,30 @@ test "parse_over layers overrides onto existing marrow" {
 }
 
 test "parse motion variants and reject invalid motion values" {
-    let r_full: ParseResult = parse("motion = FULL")?
+    let r_full: ParseResult = parse("motion = FULL")
     assert r_full.marrow.motion == .Full
     assert r_full.marrow.motion.allows_systole()
     assert r_full.marrow.motion.allows_effects()
     assert !r_full.marrow.motion.is_still()
 
-    let r_calm: ParseResult = parse("motion = \"calm\"")?
+    let r_calm: ParseResult = parse("motion = \"calm\"")
     assert r_calm.marrow.motion == .Calm
     assert r_calm.marrow.motion.allows_systole()
     assert !r_calm.marrow.motion.allows_effects()
     assert !r_calm.marrow.motion.is_still()
 
-    let r_still: ParseResult = parse("motion = still # reduced motion")?
+    let r_still: ParseResult = parse("motion = still # reduced motion")
     assert r_still.marrow.motion == .Still
     assert !r_still.marrow.motion.allows_systole()
     assert !r_still.marrow.motion.allows_effects()
     assert r_still.marrow.motion.is_still()
 
-    let bad_motion = try parse("motion = bouncy")
-    assert bad_motion.is_err()
-    if bad_motion is .Err(e) {
-        assert e.kind == .InvalidValue
-        assert e.key == "motion"
-    }
+    let bad_motion: ParseResult = parse("motion = bouncy")
+    assert bad_motion.errors.len() == 1u64
+    assert bad_motion.errors[0].kind == .InvalidValue
+    assert bad_motion.errors[0].key == "motion"
+    assert bad_motion.marrow.motion == DEFAULT_MOTION
 
-    let empty_motion = try parse("motion =   ")
-    assert empty_motion.is_err()
+    let empty_motion: ParseResult = parse("motion =   ")
+    assert empty_motion.errors.len() == 1u64
 }
