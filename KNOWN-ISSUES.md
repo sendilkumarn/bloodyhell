@@ -105,7 +105,7 @@ than arithmetic:
 1. `View.on_input` attaches to **the node just closed**, not to the enclosing
    container.
 2. In `draw`, the node closed immediately before the `on_input` call is the
-   `TERMINAL_KEY` stack (opened at `heart.blood:772`, closed at `868`), not the
+   `TERMINAL_KEY` stack (opened at `heart.blood:795`, closed at `894`), not the
    `ROOT_KEY` column.
 3. `ui.InputEvent` documents `x` and `y` as "in logical points relative to
    `rect` (the node's unclipped presented rect)".

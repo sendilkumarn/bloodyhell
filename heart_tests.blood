@@ -8,6 +8,7 @@ priv fn assert_body_parallel_arrays_aligned(b: Body) {
     assert b.vein_ids.len() == n
     assert b.vein_cursor_failed.len() == n
     assert b.vein_flatline_start.len() == n
+    assert b.vein_work.len() == n
     if n > 0u64 {
         assert b.active_vein < n
     } else {

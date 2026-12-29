@@ -1,0 +1,351 @@
+namespace ichor.confirm
+
+test "work to lose follows the OSC 133 lifecycle, and the alternate screen when there is none" {
+    // No shell integration: a prompt is not work, but a full-screen program is.
+    let bare: PaneWork = PaneWork {}
+    assert !work_to_lose(bare, false)
+    assert work_to_lose(bare, true)
+
+    // With integration the marks decide and the alternate screen stops counting,
+    // because a command that owns the screen has already announced itself.
+    let w: PaneWork = PaneWork {}
+    w.observe(.PromptStart)
+    assert w.integrated && !w.running
+    assert !work_to_lose(w, false)
+    assert !work_to_lose(w, true)
+    w.observe(.CommandStart)
+    assert !work_to_lose(w, false)
+    w.observe(.CommandExecuted)
+    assert w.running && work_to_lose(w, false)
+    w.observe(.CommandEnd { exit_code: .Some(0i32) })
+    assert !work_to_lose(w, false)
+    w.observe(.CommandExecuted)
+    assert work_to_lose(w, false)
+    w.observe(.CommandEnd { exit_code: .None })
+    assert !work_to_lose(w, false)
+
+    // A lost `D` must not strand the pane as busy for the rest of the session:
+    // the next prompt ends the command just as well.
+    w.observe(.CommandExecuted)
+    assert w.running
+    w.observe(.PromptStart)
+    assert !w.running
+}
+
+test "the panel fades in under full motion and is simply there under calm and still" {
+    let c: Confirm = Confirm { open: true, intent: .Window, busy: 1u64, opened_ns: 1000u64 }
+    assert c.alpha(1000u64, .Full) == 0.0f32
+    let mid: f32 = c.alpha(1000u64 + FADE_DURATION_NS / 2u64, .Full)
+    assert mid > 0.0f32 && mid < 1.0f32
+    assert c.alpha(1000u64 + FADE_DURATION_NS, .Full) == 1.0f32
+    assert c.alpha(1000u64, .Calm) == 1.0f32
+    assert c.alpha(1000u64, .Still) == 1.0f32
+    assert c.fading(1000u64) && !c.fading(1000u64 + FADE_DURATION_NS)
+
+    // A closed question is never drawn and never asks for a frame clock.
+    let closed: Confirm = Confirm {}
+    assert closed.alpha(0u64, .Full) == 0.0f32
+    assert !closed.fading(0u64)
+}
+
+test "the question names what closes and how many commands it would stop" {
+    let one: Confirm = Confirm { open: true, intent: .Pane(3u64), busy: 1u64 }
+    assert one.title() == "Close this pane?"
+    assert one.verb() == "Close"
+    assert one.detail() == "A command is still running. Closing stops it."
+    assert one.hint() == "↵  Close        Esc  Cancel"
+
+    let tab: Confirm = Confirm { open: true, intent: .Tab(7u64), busy: 2u64 }
+    assert tab.title() == "Close this tab?"
+    assert tab.detail() == "2 commands are still running. Closing stops them."
+
+    let all: Confirm = Confirm { open: true, intent: .Window, busy: 4u64 }
+    assert all.title() == "Quit ichor?"
+    assert all.verb() == "Quit"
+    assert all.detail() == "4 commands are still running. Closing stops them."
+    assert all.hint() == "↵  Quit        Esc  Cancel"
+}
+
+namespace ichor.heart
+
+/// Stable `ui.Id` of one of the confirmation panel's buttons, spelled the way
+/// `draw_confirm` nests it under the terminal viewport.
+priv fn confirm_button_id(name: str) -> ui.Id {
+    terminal_view_id()
+        .child("ichor_confirm")
+        .child("center")
+        .child("panel")
+        .child("actions")
+        .child(name)
+}
+
+/// Build a headless body of `n` detached veins whose first pane reports, through
+/// OSC 133, that a command is running in it.
+priv fn body_running_a_command(
+    m: ichor.marrow.Marrow,
+    n: u64,
+) -> Body needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+    let i: u64 = 0u64
+    while i < n {
+        veins.push(ichor.vein.Vein.new(ichor.vein.build_terminal(m, 6u64, 40u64), .None))
+        i += 1u64
+    }
+    let b: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+    b.veins[0].terminal.feed_str("\x1b]133;A\x07$ sleep 60\r\n\x1b]133;C\x07")
+    let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+    on(mut b, Signal.Pump, mut cmds)
+    assert b.vein_has_work(0u64)
+    assert !b.vein_has_work(1u64)
+    move b
+}
+
+test "a pane running a command asks before it closes, and only yes closes it" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let b: Body = body_running_a_command(m, 2u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.confirm.open
+        assert b.confirm.intent == ichor.confirm.Intent.Pane(1u64)
+        assert b.confirm.busy == 1u64
+        assert b.veins.len() == 2u64
+        assert !b.should_quit && !cmds_has_quit(mut cmds)
+
+        // No leaves everything exactly as it was.
+        on(mut b, Signal.KeyDown { key: .Escape, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert !b.confirm.open
+        assert b.veins.len() == 2u64
+        assert !b.should_quit && !cmds_has_quit(mut cmds)
+
+        // Yes closes the pane the question named, and nothing else.
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.confirm.open
+        on(mut b, Signal.KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert !b.confirm.open
+        assert b.veins.len() == 1u64
+        assert !b.should_quit
+        assert_body_parallel_arrays_aligned(b)
+
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a pane sitting at its prompt closes without asking" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let b: Body = body_running_a_command(m, 2u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // The command finishes and the shell draws a fresh prompt.
+        b.veins[0].terminal.feed_str("\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07")
+        on(mut b, Signal.Pump, mut cmds)
+        assert !b.vein_has_work(0u64)
+
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert !b.confirm.open
+        assert b.veins.len() == 1u64
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "confirm_on_close = false closes a running pane immediately" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { confirm_on_close: false }
+        let b: Body = body_running_a_command(m, 2u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert !b.confirm.open
+        assert b.veins.len() == 1u64
+
+        // And the window closes on the first ask, as it always did.
+        on(mut b, Signal.WindowCloseRequested, mut cmds)
+        assert !b.confirm.open
+        assert b.should_quit && cmds_has_quit(mut cmds)
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "closing the window asks while a command runs, and cancelling saves no half-state" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { motion: .Still }
+        let b: Body = body_running_a_command(m, 2u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        on(mut b, Signal.WindowCloseRequested, mut cmds)
+        assert b.confirm.open
+        assert b.confirm.intent == ichor.confirm.Intent.Window
+        assert b.confirm.busy == 1u64
+        // `run` saves the snapshot only once the loop ends, so a window that has
+        // not quit has written nothing at all.
+        assert !b.should_quit && !cmds_has_quit(mut cmds)
+
+        // The panel draws over everything, in the serum's own colours, with the
+        // `still` setting honoured: no fade, no frame clock.
+        assert b.confirm.alpha(b.now_ns, b.marrow.motion) == 1.0f32
+        assert !b.has_active_motion()
+        let scene: ui.Scene<Signal> = ui.Scene.open<Signal>(512u64, b.window_w, b.window_h)
+        let fake: ui.FakeShell = ui.FakeShell {}
+        let _ = scene.step_with((), mut fake, ui.OutlineText {}) { _, mut view => draw(b, mut view) }
+        assert fake.presented == 1u64 && fake.runs > 0u64
+
+        // The scrim covers every pane and nothing else; the panel sits in the
+        // middle of it.
+        let .Some(scrim) = scene.rect_of(terminal_view_id().child("ichor_confirm")) else {
+            assert false
+            return
+        }
+        assert scrim.x == 0.0f32 && scrim.y == b.vein_bar_height()
+        assert scrim.w == b.window_w && scrim.h == b.window_h - b.vein_bar_height()
+        let .Some(panel) = scene.rect_of(
+            terminal_view_id().child("ichor_confirm").child("center").child("panel"),
+        ) else {
+            assert false
+            return
+        }
+        assert std.f32.abs(panel.x + panel.w / 2.0f32 - b.window_w / 2.0f32) < 1.5f32
+        assert std.f32.abs(panel.y + panel.h / 2.0f32 - (scrim.y + scrim.h / 2.0f32)) < 1.5f32
+
+        // Both buttons are real laid-out controls in that frame, and a click in
+        // the middle of one reaches it rather than the terminal underneath.
+        let cancel_id: ui.Id = confirm_button_id("cancel")
+        let .Some(cancel_rect) = scene.rect_of(cancel_id) else { assert false; return }
+        assert cancel_rect.w > 0.0f32 && cancel_rect.h > 0.0f32
+        assert scene.rect_of(confirm_button_id("confirm")).is_some()
+        let hit: Option<ui.authority.Pick> = scene.pick(
+            .Control,
+            cancel_rect.x + cancel_rect.w / 2.0f32,
+            cancel_rect.y + cancel_rect.h / 2.0f32,
+        )
+        assert hit.is_some() && hit == scene.control(cancel_id)
+
+        on(mut b, Signal.CancelClose, mut cmds)
+        assert !b.confirm.open
+        assert !b.should_quit
+        assert b.veins.len() == 2u64
+
+        // Yes quits with every vein still live, which is what `run` snapshots.
+        on(mut b, Signal.WindowCloseRequested, mut cmds)
+        assert b.confirm.open
+        on(mut b, Signal.ConfirmClose, mut cmds)
+        assert !b.confirm.open
+        assert b.should_quit && cmds_has_quit(mut cmds)
+        assert b.veins.len() == 2u64
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a window with nothing running closes on the first ask" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(ichor.vein.build_terminal(m, 6u64, 40u64), .None))
+        let b: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        on(mut b, Signal.WindowCloseRequested, mut cmds)
+        assert !b.confirm.open
+        assert b.should_quit && cmds_has_quit(mut cmds)
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a pending question swallows every keystroke and the child takes input again after no" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        b.veins[0].terminal.feed_str("\x1b]133;A\x07\x1b]133;C\x07")
+        on(mut b, Signal.Pump, mut cmds)
+        assert b.vein_has_work(0u64)
+
+        let size: f32 = b.font_size
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.confirm.open
+
+        // Text, reflexes, pastes and the pointer all stop at the panel.
+        on(mut b, Signal.TextInput("swallowed"), mut cmds)
+        on(mut b, Signal.KeyDown { key: .Char { ch: 61u32 }, mods: ui.Mods { cmd: true }, repeat: false }, mut cmds)
+        on(mut b, Signal.KeyDown { key: .Char { ch: 116u32 }, mods: ui.Mods { cmd: true }, repeat: false }, mut cmds)
+        on(mut b, Signal.KeyDown { key: .Char { ch: 102u32 }, mods: ui.Mods { cmd: true }, repeat: false }, mut cmds)
+        on(mut b, Signal.TransfuseText("pasted"), mut cmds)
+        on(mut b, Signal.PointerDown { button: .Left, clicks: 1u32, x: 40.0f32, y: 80.0f32, mods: ui.Mods {} }, mut cmds)
+        on(mut b, Signal.KeyUp { key: .Char { ch: 61u32 }, mods: ui.Mods { cmd: true } }, mut cmds)
+        assert b.font_size == size
+        assert b.veins.len() == 1u64
+        assert !b.search.open
+        assert b.confirm.open
+
+        on(mut b, Signal.KeyDown { key: .Escape, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert !b.confirm.open && b.veins.len() == 1u64
+
+        // `/bin/cat` echoes what reaches it, so a round trip after the panel is
+        // gone proves the pipe works and that what the panel ate never arrived.
+        on(mut b, Signal.TextInput("allowed"), mut cmds)
+        let echoed: bool = false
+        let tries: u64 = 0u64
+        while tries < 100u64 && !echoed {
+            let _ = b.veins[0].pump_within(std.time.millis(20i64))
+            let r: u64 = 0u64
+            while r < b.veins[0].terminal.rows() {
+                if b.veins[0].terminal.row_text(r).contains("allowed") { echoed = true }
+                r += 1u64
+            }
+            tries += 1u64
+        }
+        assert echoed
+        let row: u64 = 0u64
+        while row < b.veins[0].terminal.rows() {
+            assert !b.veins[0].terminal.row_text(row).contains("swallowed")
+            assert !b.veins[0].terminal.row_text(row).contains("pasted")
+            row += 1u64
+        }
+        b.clamp_all()
+    }
+}
+
+test "closing a tab counts every running pane in it and closes them all on yes" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Full }
+        let b: Body = Body.new(m, ichor.serum.plasma(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut b, Signal.KeyDown { key: .Char { ch: 100u32 }, mods: ui.Mods { cmd: true }, repeat: false }, mut cmds)
+        assert b.layout.count() == 1u64 && b.veins.len() == 2u64
+
+        // One pane runs a command under shell integration; the other has none and
+        // is on the alternate screen, which is the fallback's only evidence.
+        b.veins[0].terminal.feed_str("\x1b]133;A\x07\x1b]133;C\x07")
+        b.veins[1].terminal.feed_str("\x1b[?1049h")
+        on(mut b, Signal.Pump, mut cmds)
+        assert b.vein_has_work(0u64) && b.vein_has_work(1u64)
+
+        on(mut b, Signal.CloseTab(b.active_vein_id()), mut cmds)
+        assert b.confirm.open
+        assert b.confirm.busy == 2u64
+        assert b.veins.len() == 2u64
+
+        // Mid-fade under `full`, the panel is partly there and still wants frames.
+        b.now_ns = ichor.confirm.FADE_DURATION_NS / 2u64
+        let alpha: f32 = b.confirm.alpha(b.now_ns, b.marrow.motion)
+        assert alpha > 0.0f32 && alpha < 1.0f32
+        assert b.confirm.fading(b.now_ns) && b.has_active_motion()
+        let scene: ui.Scene<Signal> = ui.Scene.open<Signal>(512u64, b.window_w, b.window_h)
+        let fake: ui.FakeShell = ui.FakeShell {}
+        let _ = scene.step_with((), mut fake, ui.OutlineText {}) { _, mut view => draw(b, mut view) }
+        assert fake.presented == 1u64 && fake.runs > 0u64
+
+        // Yes takes the whole tab, and with it the last tab, which quits.
+        on(mut b, Signal.ConfirmClose, mut cmds)
+        assert !b.confirm.open
+        assert b.veins.len() == 0u64
+        assert b.should_quit && cmds_has_quit(mut cmds)
+        b.clamp_all()
+    }
+}
