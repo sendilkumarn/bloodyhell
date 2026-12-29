@@ -17,6 +17,38 @@ pub struct Snapshot {
     pub ids: Vec<u64> = Vec.new<u64>(),
 }
 
+/// Where ichor was started, which is what decides where a fresh shell opens
+/// when nothing better is known.
+@derive(Eq, Show)
+pub struct Origin {
+    /// The directory ichor itself was started in, or `""` when unknown.
+    pub launch_dir: str = "",
+    /// `$HOME`, or `""` when unset.
+    pub home: str = "",
+}
+
+/// A path that is a working directory worth starting a shell in.
+///
+/// `/` is not: it is what a Finder, Dock or launchd start reports, and nobody
+/// who double-clicks an app means "open a shell in the root of the disk".
+priv fn usable_start(path: str) -> bool {
+    !path.is_empty() && path != "/"
+}
+
+/// The directory a fresh shell should start in, given whatever directory the
+/// pane it came from is known to be in (an OSC 7 report, or `""`).
+///
+/// Prefer that known directory, then the directory ichor was started in, then
+/// `$HOME`. An empty answer means "inherit ichor's own working directory",
+/// which is only reached when ichor knows nothing at all.
+pub fn Origin.start_directory(o: Origin, known: str) -> str {
+    let k: str = local_directory(known)
+    if usable_start(k) { return k }
+    if usable_start(o.launch_dir) { return o.launch_dir.clone() }
+    if usable_start(o.home) { return o.home.clone() }
+    ""
+}
+
 pub fn local_directory(raw: str) -> str {
     if raw.starts_with("/") && !raw.contains("\x00") { return raw.clone() }
     let path: str = if raw.starts_with("file://localhost/") {

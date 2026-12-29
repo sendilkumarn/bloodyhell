@@ -155,3 +155,28 @@ test "pre-split session JSON still restores as ordinary tabs" {
         assert load(tmp.path()).is_some()
     }
 }
+
+test "a fresh shell opens where we know, then where ichor started, then $HOME" {
+    let full: Origin = Origin { launch_dir: "/var/log", home: "/usr/share" }
+
+    // A directory the pane actually reports wins, including as an OSC 7 URL.
+    assert full.start_directory("/etc") == "/etc"
+    assert full.start_directory("file://localhost/usr/lib") == "/usr/lib"
+
+    // Nothing known: the directory ichor was started in.
+    assert full.start_directory("") == "/var/log"
+    // A cwd we cannot make sense of counts as nothing known.
+    assert full.start_directory("not-a-path") == "/var/log"
+    assert full.start_directory("file://elsewhere/etc") == "/var/log"
+
+    // A Dock, Finder or launchd start reports "/", which nobody means.
+    let dock: Origin = Origin { launch_dir: "/", home: "/usr/share" }
+    assert dock.start_directory("") == "/usr/share"
+    assert dock.start_directory("/etc") == "/etc"
+
+    // $HOME is the last resort, and "/" is refused there too.
+    let homeless: Origin = Origin { launch_dir: "", home: "" }
+    assert homeless.start_directory("").is_empty()
+    assert (Origin { launch_dir: "/", home: "/" }).start_directory("").is_empty()
+    assert (Origin {}).start_directory("/srv") == "/srv"
+}

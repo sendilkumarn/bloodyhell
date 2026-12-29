@@ -157,6 +157,16 @@ root. On startup, `ichor` loads its marrow settings, resolves the serum, spawns
 the configured shell in a PTY (advertising `TERM=xterm-256color` and
 `COLORTERM=truecolor`), and launches a 900×580 (minimum 240×160) native window.
 
+### Where a shell opens
+
+A new shell starts in the directory its pane already reports through OSC 7, so
+a new tab or split opens where you were working. When that is unknown — at
+startup, or with a shell that emits no OSC 7 — it starts in the directory
+`ichor` itself was started from, and failing that in `$HOME`. A Dock, Finder or
+`launchd` start reports `/` as its working directory; `ichor` discards that and
+uses `$HOME`, so a double-clicked Ichor opens at home rather than at the root of
+the disk.
+
 Exit codes:
 
 - `0`: clean exit (last vein clamped or window closed)

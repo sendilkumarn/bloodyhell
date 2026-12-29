@@ -98,8 +98,7 @@ pub struct Body {
     pub quick: bool = false,
     pub quick_visible: bool = true,
     pub workspace: str = "",
-    pub workspace_home: str = "",
-    pub launch_dir: str = "",
+    pub origin: ichor.circulation.Origin = ichor.circulation.Origin {},
     priv cycle_backwards: Option<bool> = .None,
     priv layout: ichor.panes.Layout,
     priv dragging: Option<ichor.panes.Divider> = .None,
@@ -150,6 +149,7 @@ pub struct Body {
 pub fn Body.new(
     marrow: ichor.marrow.Marrow,
     serum: ichor.serum.Serum,
+    origin: ichor.circulation.Origin,
 ) -> Body needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let font_size: f32 = marrow.font_size
     let metrics: ichor.perfuse.CellMetrics = ichor.perfuse.fallback_cell_metrics(font_size)
@@ -159,10 +159,13 @@ pub fn Body.new(
         marrow.window_padding,
         metrics,
     )
-    let first: ichor.vein.Vein = ichor.circulation.spawn_tab(marrow, grid, "", 1u64, false)?
+    let first: ichor.vein.Vein =
+        ichor.circulation.spawn_tab(marrow, grid, origin.start_directory(""), 1u64, false)?
     let veins: Vec<ichor.vein.Vein> = Vec.with_capacity(1u64)
     veins.push(move first)
-    Body.from_veins(move veins, marrow, serum)
+    let body: Body = Body.from_veins(move veins, marrow, serum)
+    body.origin = origin.clone()
+    move body
 }
 
 priv fn snapshot(b: Body) -> ichor.circulation.Snapshot needs { std.sys.Process } {
@@ -170,7 +173,7 @@ priv fn snapshot(b: Body) -> ichor.circulation.Snapshot needs { std.sys.Process 
     let i: u64 = 0u64
     while i < b.veins.len() {
         let cwd: str = ichor.circulation.local_directory(b.vein_cwds[i])
-        if cwd.is_empty() { cwd = b.launch_dir.clone() }
+        if cwd.is_empty() { cwd = b.origin.start_directory("") }
         let text: str = if !b.marrow.tmux_path.is_empty() {
             let id: u64 = b.vein_ids[i]
             let pane_args: [str; 5] = ["display-message", "-p", "-t", "=vein-$id:", "#{pane_current_path}"]
@@ -198,6 +201,7 @@ pub fn restore(
     ser: ichor.serum.Serum,
     saved: ichor.circulation.Snapshot,
     live: [u64],
+    origin: ichor.circulation.Origin,
 ) -> Body needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
     let grid: vt.GridSize = ichor.perfuse.derive_grid_size_with_chrome(
         DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, m.window_padding,
@@ -210,11 +214,13 @@ pub fn restore(
     let active: u64 = 0u64
     let i: u64 = 0u64
     for tab in saved.tabs {
-        let cwd: str = ichor.circulation.local_directory(tab.cwd)
+        // A saved directory that has since been deleted or unmounted must not
+        // sink the tab: fall back to where a fresh shell would have opened.
+        let cwd: str = origin.start_directory(tab.cwd)
         if !cwd.is_empty() {
             match try std.os.DirFd.open_dir(cwd) {
                 .Ok(dir) => dir.close_quiet(),
-                .Err(_) => { cwd = "" },
+                .Err(_) => { cwd = origin.start_directory("") },
             }
         }
         let id: u64 = if i < live.len() { live[i] } else { i + 1u64 }
@@ -235,9 +241,10 @@ pub fn restore(
     }
     if veins.len() == 0u64 {
         veins.drain_with() { move v => let _ = v.close() }
-        return Body.new(m, ser)?
+        return Body.new(m, ser, origin)?
     }
     let body: Body = Body.from_veins(move veins, m, ser)
+    body.origin = origin.clone()
     body.next_vein_id = ids[ids.len() - 1u64] + 1u64
     body.vein_ids = move ids
     body.vein_cwds = move dirs
@@ -1127,7 +1134,7 @@ pub fn run(
         if opened && !session_dir.is_empty() && !b.workspace.is_empty() {
             if b.cycle_backwards is .Some(backwards) {
                 b.cycle_backwards = .None
-                ichor.workspace.cycle(b.workspace_home, b.workspace, backwards)
+                ichor.workspace.cycle(b.origin.home, b.workspace, backwards)
             }
             if b.now_ns >= next_activation_check {
                 next_activation_check = b.now_ns + 150000000u64
@@ -1803,9 +1810,10 @@ priv fn draw_new_vein(
         next_chrome,
         b.metrics,
     )
-    let cwd = if !b.workspace.is_empty() && b.active_vein < b.vein_cwds.len() {
-        ichor.circulation.local_directory(b.vein_cwds[b.active_vein])
-    } else { "" }
+    // A new tab opens where the pane it was drawn from is, exactly as a split
+    // does, and where a fresh shell would open when that is unknown.
+    let known = if b.active_vein < b.vein_cwds.len() { b.vein_cwds[b.active_vein].clone() } else { "" }
+    let cwd = b.origin.start_directory(known)
     let spawned: Result<ichor.vein.Vein, std.sys.IoError> = try {
         ichor.circulation.spawn_tab(b.marrow, grid, cwd, b.next_vein_id, false)?
     }
@@ -2460,7 +2468,7 @@ test "pumping a live vein requests redraw when bytes arrive and clamps flatlined
             ..ichor.marrow.Marrow.default()
         }
         let ser: ichor.serum.Serum = ichor.serum.default_serum()
-        let body: Body = Body.new(m, ser)?
+        let body: Body = Body.new(m, ser, ichor.circulation.Origin {})?
         body.needs_redraw = false
 
         let saw_redraw: bool = false

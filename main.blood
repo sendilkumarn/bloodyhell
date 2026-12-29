@@ -223,6 +223,13 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
 
 priv fn launch(m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, name: str) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, pty.PtySys, std.os.Libc, ui.WindowHost } {
+    // Where a shell opens when ichor cannot tell from the session: the
+    // directory ichor was started in, else $HOME. A Dock or Finder start
+    // reports "/", which `Origin` discards.
+    let origin: ichor.circulation.Origin = ichor.circulation.Origin {
+        launch_dir: std.sys.Fs.resolve(".") ?? "",
+        home: std.sys.Env.var_non_empty("HOME") ?? "",
+    }
     let live: Vec<u64> = ichor.circulation.live_ids(m)
     let saved: Option<ichor.circulation.Snapshot> = if !dir.is_empty() {
         ichor.circulation.load(dir)
@@ -240,18 +247,16 @@ priv fn launch(m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, name: s
                 layout = s.layout.clone()
             }
             let current: ichor.circulation.Snapshot = ichor.circulation.Snapshot { version: 1u64, active, layout: move layout, tabs: move tabs }
-            ichor.heart.restore(m, ser, current, live.view_of())?
+            ichor.heart.restore(m, ser, current, live.view_of(), origin)?
         } else if (m.save_session || !name.is_empty()) && saved is .Some(previous) {
-            ichor.heart.restore(m, ser, previous, live.view_of())?
+            ichor.heart.restore(m, ser, previous, live.view_of(), origin)?
         } else {
-            ichor.heart.Body.new(m, ser)?
+            ichor.heart.Body.new(m, ser, origin)?
         }
     }
     match move body_res {
         .Ok(body) => {
             body.workspace = name.clone()
-            if !name.is_empty() { body.launch_dir = std.sys.Fs.resolve(".") ?? "" }
-            body.workspace_home = std.sys.Env.var_non_empty("HOME") ?? ""
             body.quick = name == "quick"
             ichor.heart.run(move body, dir)
         },
