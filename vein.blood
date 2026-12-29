@@ -1022,6 +1022,14 @@ test "detached vein survives write, pump, resize, drain, and close without trapp
     }
 }
 
+/// How long a test that drives a real child process waits for that child. A
+/// fixed number of pump attempts is a bet on how fast the machine is: under
+/// `--asan` one of these loops ran out of attempts once in four runs while the
+/// child was merely slow, not wrong. A deadline fails only when the work
+/// genuinely did not happen, and ten seconds is far longer than any of these
+/// children need even under a sanitizer.
+priv const CHILD_DEADLINE_NS: u64 = 10u64 * 1000u64 * 1000u64 * 1000u64
+
 test "spawn /bin/echo pumps output, emits Flatline once, and survives post-exit calls" {
     provide { pty.PtySys, std.os.Libc, std.sys.Clock.Live } {
         let args: Vec<str> = Vec.new<str>()
@@ -1034,12 +1042,11 @@ test "spawn /bin/echo pumps output, emits Flatline once, and survives post-exit 
 
         let v: Vein = Vein.spawn(m, 24u64, 80u64)?
         let total: u64 = 0u64
-        let attempts: u64 = 0u64
-        while attempts < 100u64 && (!v.eof || v.exit_status.is_none()) {
+        let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
+        while (!v.eof || v.exit_status.is_none()) && std.perf.now_ns() < deadline {
             // After EOF pump no longer blocks. Give waitpid time to see the exit.
             if v.eof { std.time.sleep(std.time.millis(2i64)) }
             total += v.pump_within(std.time.millis(20i64))
-            attempts += 1u64
         }
 
         assert total > 0u64
@@ -1088,13 +1095,12 @@ test "spawn /bin/cat round-trips write, pump, resize, and close" {
         assert written == .Ok(5u64)
 
         let seen: bool = false
-        let attempts: u64 = 0u64
-        while attempts < 100u64 && !seen {
+        let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
+        while !seen && std.perf.now_ns() < deadline {
             let _ = v.pump_within(std.time.millis(20i64))
             if v.terminal.row_text(0u64).contains("ping") {
                 seen = true
             }
-            attempts += 1u64
         }
         assert seen
 
