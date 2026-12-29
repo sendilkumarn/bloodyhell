@@ -126,6 +126,9 @@ pub struct Body {
     priv vein_flatline_start: Vec<Option<u64>>,
     priv pending_stops: Vec<u64> = Vec.new<u64>(),
     priv recent_vein_id: u64 = 0u64,
+    /// When the open search last rescanned, so a flood of output cannot make
+    /// it scan the clot on every frame.
+    priv search_rescanned_ns: u64 = 0u64,
     priv next_vein_id: u64,
     priv pointer: ichor.pulse.PointerState,
     priv host_metrics: Option<ui.FontMetrics>,
@@ -896,6 +899,7 @@ pub fn on(
     match move sig {
         .Pump => {
             let _ = b.pump_all(mut cmds)
+            refresh_search_if_stale(mut b)
         },
         .Tick => {
             let _ = b.advance_motion(b.now_ns)
@@ -1688,7 +1692,9 @@ priv fn handle_reflex(
             b.needs_redraw = true
         },
         .FocusPane { dx, dy } => {
-            let id = b.layout.neighbor(b.active_vein_id(), dx, dy)
+            let id = b.layout.neighbor(
+                b.active_vein_id(), dx, dy, b.window_w, b.window_h - b.vein_bar_height(),
+            )
             focus_id(mut b, id, mut cmds)
         },
         .VeinAt(idx) => {

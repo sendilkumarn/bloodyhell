@@ -8,6 +8,28 @@ pub struct Results {
     pub matches: Vec<vt.SearchMatch>,
 }
 
+/// True when a group's coordinates still describe what `generation` shows.
+///
+/// Matches are stored as absolute rows and columns taken at the moment of the
+/// scan. The moment the pane's generation moves on, they describe a screen
+/// that no longer exists, and painting them would highlight whatever text has
+/// since taken those cells.
+pub fn Results.is_current(g: Results, generation: u64) -> bool {
+    g.generation == generation
+}
+
+/// Where the user is, in terms that survive a rebuild.
+///
+/// The selected match cannot be remembered as an index into the result list:
+/// output in an earlier pane inserts matches ahead of it and every later index
+/// shifts by one, which walks the selection backwards on each rescan.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub id: u64,
+    pub abs_row: u64,
+    pub start_col: u64,
+}
+
 pub struct Search {
     pub open: bool = false,
     pub all: bool = false,
@@ -81,6 +103,41 @@ pub fn Search.advance(mut s: Search, reverse: bool) {
     } else {
         s.current = (s.current + 1u64) % s.count
     }
+}
+
+/// The match the selection is on, or `.None` when there is none.
+pub fn Search.mark(s: Search) -> Option<Mark> {
+    for g in s.groups {
+        if s.current >= g.first && s.current - g.first < g.matches.len() {
+            let hit: vt.SearchMatch = g.matches[s.current - g.first]
+            return .Some(Mark { id: g.id, abs_row: hit.abs_row, start_col: hit.start_col })
+        }
+    }
+    .None
+}
+
+/// Put the selection back on the match `m` names, after the results were
+/// rebuilt underneath it.
+///
+/// Exactly that match if it is still there; otherwise the first one after it
+/// in the same pane, so pressing Enter goes on moving forward; otherwise that
+/// pane's last match; and only if the pane itself has gone, the start.
+pub fn Search.restore(mut s: Search, m: Mark) {
+    for g in s.groups {
+        if g.id != m.id { continue }
+        for i in 0u64..g.matches.len() {
+            let hit: vt.SearchMatch = g.matches[i]
+            if hit.abs_row > m.abs_row || (hit.abs_row == m.abs_row && hit.start_col >= m.start_col) {
+                s.current = g.first + i
+                return
+            }
+        }
+        if g.matches.len() > 0u64 {
+            s.current = g.first + g.matches.len() - 1u64
+        }
+        return
+    }
+    if s.current >= s.count { s.current = if s.count == 0u64 { 0u64 } else { s.count - 1u64 } }
 }
 
 priv fn pattern_rows(m: regex.Matcher, mut t: vt.Terminal) -> Vec<vt.SearchMatch> {
@@ -181,6 +238,9 @@ pub fn highlight<S>(mut v: ui.View<S>, s: Search, id: u64, t: vt.Terminal, opts:
     let m: ichor.perfuse.CellMetrics = opts.metrics
     for g in s.groups {
         if g.id != id { continue }
+        // Never paint a highlight over text that has since changed: the rows
+        // these coordinates name belong to a screen this pane has moved past.
+        if !g.is_current(t.generation) { continue }
         // Skip history without walking every match on each animation frame.
         let lo: u64 = 0u64
         let hi: u64 = g.matches.len()
@@ -262,6 +322,33 @@ priv fn show_search_result(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.P
     }
 }
 
+/// How far the results may lag the screen before they are scanned again.
+///
+/// Rescanning on every frame of a flood would scan the whole clot sixty times
+/// a second for highlights nobody can read at that speed; a sixth of a second
+/// is below noticing and bounds the work.
+priv const SEARCH_RESCAN_NS: u64 = 150_000_000u64
+
+/// Rebuild the results, leaving the selection on the match it was on.
+priv fn rebuild_keeping_place(mut b: Body) {
+    let mark: Option<ichor.search.Mark> = b.search.mark()
+    b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
+    if move mark is .Some(m) { b.search.restore(m) }
+}
+
+/// Keep an open search honest while output arrives, without scanning the clot
+/// on every frame. Highlights whose rows have moved on are not painted at all,
+/// so the window between a change and the next scan shows nothing rather than
+/// something wrong.
+priv fn refresh_search_if_stale(mut b: Body) {
+    if !b.search.open || b.search.query.is_empty() { return }
+    if b.now_ns < b.search_rescanned_ns + SEARCH_RESCAN_NS { return }
+    if !search_changed(b) { return }
+    b.search_rescanned_ns = b.now_ns
+    rebuild_keeping_place(mut b)
+    b.needs_redraw = true
+}
+
 // Recheck on navigation, so continuous PTY output never scans history on every frame.
 priv fn search_changed(b: Body) -> bool {
     if b.search.all && b.search.groups.len() != b.veins.len() { return true }
@@ -286,11 +373,7 @@ priv fn search_key(mut b: Body, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<
     if key is .Escape {
         b.search = ichor.search.Search {}
     } else if key is .Enter | .Up | .Down || (mods.cmd && (ch == 103u32 || ch == 71u32)) {
-        if search_changed(b) {
-            let old = b.search.current
-            b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
-            if old < b.search.count { b.search.current = old }
-        }
+        if search_changed(b) { rebuild_keeping_place(mut b) }
         b.search.advance(key is .Up || mods.shift)
         show_search_result(mut b, mut cmds)
     } else if b.search.edit(key, mods) {

@@ -17,6 +17,47 @@ test "search edits preserve UTF-8 boundaries and move by scalar" {
     assert s.query.is_empty()
 }
 
+test "a match that scrolls away hands the selection to the next one, not the start" {
+    let s = Search {}
+    let first = Vec.new<vt.SearchMatch>()
+    first.push(vt.SearchMatch { abs_row: 2u64, start_col: 0u64, end_col: 3u64 })
+    first.push(vt.SearchMatch { abs_row: 9u64, start_col: 4u64, end_col: 7u64 })
+    s.groups.push(Results { id: 7u64, generation: 1u64, first: 0u64, matches: move first })
+    s.count = 2u64
+    s.current = 1u64
+
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m == Mark { id: 7u64, abs_row: 9u64, start_col: 4u64 }
+
+    // Rebuilt without that exact match: the one after it takes the selection.
+    let rebuilt = Vec.new<vt.SearchMatch>()
+    rebuilt.push(vt.SearchMatch { abs_row: 2u64, start_col: 0u64, end_col: 3u64 })
+    rebuilt.push(vt.SearchMatch { abs_row: 11u64, start_col: 0u64, end_col: 3u64 })
+    s.groups.clear()
+    s.groups.push(Results { id: 7u64, generation: 2u64, first: 0u64, matches: move rebuilt })
+    s.current = 0u64
+    s.restore(m)
+    assert s.current == 1u64
+
+    // Nothing after it: the pane's last match, so Enter still moves forward.
+    let shrunk = Vec.new<vt.SearchMatch>()
+    shrunk.push(vt.SearchMatch { abs_row: 2u64, start_col: 0u64, end_col: 3u64 })
+    s.groups.clear()
+    s.groups.push(Results { id: 7u64, generation: 3u64, first: 0u64, matches: move shrunk })
+    s.count = 1u64
+    s.current = 0u64
+    s.restore(m)
+    assert s.current == 0u64
+}
+
+test "highlights are not painted over rows the pane has moved past" {
+    let g = Results { id: 1u64, generation: 12u64, first: 0u64, matches: Vec.new<vt.SearchMatch>() }
+    assert g.is_current(12u64)
+    // One byte of new output moves the generation, and every row these
+    // coordinates name may now hold something else.
+    assert !g.is_current(13u64)
+}
+
 namespace ichor.heart
 
 test "search captures input, reveals history, navigates veins and toggles regex and case" {
@@ -55,6 +96,45 @@ test "search captures input, reveals history, navigates veins and toggles regex 
         assert b.search.invalid && b.search.count == 0u64
         on(mut b, .KeyDown { key: .Escape, mods: ui.Mods {}, repeat: false }, mut cmds)
         assert !b.search.open
+        Body.clamp_all(move b)
+    }
+}
+
+test "Find All keeps its place when an earlier pane prints another match" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m = ichor.marrow.Marrow.default()
+        let veins = Vec.new<ichor.vein.Vein>()
+        // Pane A has one match; pane B, created after it, has two.
+        let a = ichor.vein.build_terminal(m, 4u64, 32u64)
+        a.feed_str("needle one")
+        let z = ichor.vein.build_terminal(m, 4u64, 32u64)
+        z.feed_str("needle two\r\nneedle three")
+        veins.push(ichor.vein.Vein.new(move a, .None))
+        veins.push(ichor.vein.Vein.new(move z, .None))
+        let b = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds = ui.Cmds.new<Signal>()
+        let shift = ui.Mods { cmd: true, shift: true }
+
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: shift, repeat: false }, mut cmds)
+        on(mut b, .TextInput("needle"), mut cmds)
+        assert b.search.count == 3u64
+
+        // Step onto pane B's first match and remember exactly which one it is.
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        let .Some(before) = b.search.mark() else { assert false; return }
+        assert before.id == b.vein_ids[1]
+        assert before.abs_row == 0u64
+
+        // Pane A prints another match, inserting one ahead of ours. Keeping
+        // the numeric index would now point at pane A's new match, and Enter
+        // would land back on pane B's first — the same result twice, with no
+        // way forward while pane A keeps printing.
+        b.veins[0].terminal.feed_str("\r\nneedle again")
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.search.count == 4u64
+        let .Some(after) = b.search.mark() else { assert false; return }
+        assert after.id == before.id
+        assert after.abs_row > before.abs_row
         Body.clamp_all(move b)
     }
 }
