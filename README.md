@@ -641,6 +641,10 @@ The core modules live in the package root.
   the `work_to_lose` predicate over `vt`'s retained OSC 133 semantic region and
   the alternate screen, the `Confirm` panel state and its text, plus the panel's
   own drawing, focus trapping and key handling.
+- [`pane.blood`](pane.blood) (`ichor.heart`) — `Pane`: one shell and
+  everything ichor keeps beside it (render cache, title, working directory,
+  id, cursor and flatline state), so there is one list and one index rather
+  than seven kept in step by hand.
 - [`heart.blood`](heart.blood) (`ichor.heart`) — `Body`, `Signal`, `draw`, `on`,
   `shell`, and `run` integrating `ui.app.Runner`, multi-vein lifecycle, vein
   bar, host font metrics, clipboard sync and the `OSC 52` clipboard policy,
