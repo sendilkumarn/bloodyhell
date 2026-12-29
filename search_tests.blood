@@ -22,7 +22,7 @@ priv fn one_group(id: u64, generation: u64, evicted: u64, cols: u64, rows: [u64]
     for row in rows {
         matches.push(vt.SearchMatch { abs_row: row, start_col: 0u64, end_col: 3u64 })
     }
-    Results { id, generation, first: 0u64, evicted, cols, matches: move matches }
+    Results { id, generation, first: 0u64, evicted, cols, alt: false, matches: move matches }
 }
 
 test "a match that has gone hands the selection to the side you were heading" {
@@ -32,7 +32,7 @@ test "a match that has gone hands the selection to the side you were heading" {
     s.current = 1u64
 
     let .Some(m) = s.mark() else { assert false; return }
-    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64 }
+    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64, alt: false, order: 0u64 }
 
     // Still there: an exact restore, and the caller goes on to advance.
     assert s.restore(m, false)
@@ -89,7 +89,7 @@ test "an evicted clot does not move the match the selection is on" {
     let before = Vec.new<vt.SearchMatch>()
     before.push(vt.SearchMatch { abs_row: 4u64, start_col: 0u64, end_col: 3u64 })
     before.push(vt.SearchMatch { abs_row: 9u64, start_col: 0u64, end_col: 3u64 })
-    s.groups.push(Results { id: 3u64, generation: 1u64, first: 0u64, evicted: 100u64, cols: 80u64, matches: move before })
+    s.groups.push(Results { id: 3u64, generation: 1u64, first: 0u64, evicted: 100u64, cols: 80u64, alt: false, matches: move before })
     s.count = 2u64
     s.current = 1u64
 
@@ -102,7 +102,7 @@ test "an evicted clot does not move the match the selection is on" {
     let after = Vec.new<vt.SearchMatch>()
     after.push(vt.SearchMatch { abs_row: 3u64, start_col: 0u64, end_col: 3u64 })
     s.groups.clear()
-    s.groups.push(Results { id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, cols: 80u64, matches: move after })
+    s.groups.push(Results { id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, cols: 80u64, alt: false, matches: move after })
     s.count = 1u64
     s.current = 0u64
     assert s.restore(m, false)
@@ -111,6 +111,51 @@ test "an evicted clot does not move the match the selection is on" {
     // Comparing raw absolute rows would have called row 3 "before" row 9 and
     // left the selection on the pane's last match by the fallback path.
     assert s.groups[0].lifetime_row(0u64) == 109u64
+}
+
+test "a closed pane keeps its place in the order, so both directions still work" {
+    let s = Search {}
+    // Three panes with one match each, in pane order A, B, C.
+    s.groups.push(one_group(1u64, 1u64, 0u64, 80u64, [0u64]))
+    s.groups.push(one_group(2u64, 1u64, 0u64, 80u64, [0u64]))
+    s.groups.push(one_group(3u64, 1u64, 0u64, 80u64, [0u64]))
+    s.groups[1].first = 1u64
+    s.groups[2].first = 2u64
+    s.count = 3u64
+    s.current = 1u64
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.order == 1u64
+
+    // Pane B exits. Its match sat between A's and C's, and that is where the
+    // selection belongs: forward reaches C, back reaches A. Treating the
+    // closed pane as the last one sent both the wrong way.
+    s.groups.clear()
+    s.groups.push(one_group(1u64, 2u64, 0u64, 80u64, [0u64]))
+    s.groups.push(one_group(3u64, 2u64, 0u64, 80u64, [0u64]))
+    s.groups[1].first = 1u64
+    s.count = 2u64
+    assert !s.restore(m, false)
+    assert s.current == 1u64
+    assert !s.restore(m, true)
+    assert s.current == 0u64
+}
+
+test "the same row on the other screen is not the same match" {
+    let s = Search {}
+    s.groups.push(one_group(5u64, 1u64, 0u64, 80u64, [2u64, 6u64]))
+    s.count = 2u64
+    s.current = 1u64
+    let .Some(m) = s.mark() else { assert false; return }
+    assert !m.alt
+
+    // The pane switches to the alternate screen, which numbers its rows from
+    // zero. Row 6 there is a different line of a different buffer.
+    let alt = one_group(5u64, 2u64, 0u64, 80u64, [6u64])
+    alt.alt = true
+    s.groups.clear()
+    s.groups.push(move alt)
+    s.count = 1u64
+    assert !s.restore(m, false)
 }
 
 namespace ichor.heart
@@ -190,6 +235,38 @@ test "Find All keeps its place when an earlier pane prints another match" {
         let .Some(after) = b.search.mark() else { assert false; return }
         assert after.id == before.id
         assert after.lifetime_row > before.lifetime_row
+        Body.clamp_all(move b)
+    }
+}
+
+test "a rescan leaves the panes that have not changed alone" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m = ichor.marrow.Marrow.default()
+        let veins = Vec.new<ichor.vein.Vein>()
+        let a = ichor.vein.build_terminal(m, 4u64, 32u64)
+        a.feed_str("needle one")
+        let z = ichor.vein.build_terminal(m, 4u64, 32u64)
+        z.feed_str("needle two")
+        veins.push(ichor.vein.Vein.new(move a, .None))
+        veins.push(ichor.vein.Vein.new(move z, .None))
+        let b = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds = ui.Cmds.new<Signal>()
+        let shift = ui.Mods { cmd: true, shift: true }
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: shift, repeat: false }, mut cmds)
+        on(mut b, .TextInput("needle"), mut cmds)
+        assert b.search.count == 2u64
+
+        // Only the second pane prints. The first pane's results are the same
+        // object afterwards — same generation, same matches — so nothing
+        // rescanned its clot on the printing pane's account.
+        let quiet_before = b.search.groups[0].generation
+        b.veins[1].terminal.feed_str("\r\nneedle three")
+        b.now_ns += 1_000_000_000u64
+        on(mut b, .Pump, mut cmds)
+        assert b.search.count == 3u64
+        assert b.search.groups[0].generation == quiet_before
+        assert b.search.groups[0].matches.len() == 1u64
+        assert b.search.groups[1].matches.len() == 2u64
         Body.clamp_all(move b)
     }
 }

@@ -13,6 +13,10 @@ pub struct Results {
     /// were reflowed underneath, and a row number from before names other
     /// text now — so coordinates across a width change are not comparable.
     pub cols: u64,
+    /// Whether this was the alternate screen. The two screens number their
+    /// rows independently, so the same row and column in the other one is
+    /// different text entirely.
+    pub alt: bool,
     pub matches: Vec<vt.SearchMatch>,
 }
 
@@ -51,6 +55,11 @@ pub struct Mark {
     /// The pane's width when the match was found. Rows reflow when that
     /// changes, so a row number from another width is not the same place.
     pub cols: u64,
+    /// Whether the match was on the alternate screen.
+    pub alt: bool,
+    /// Which pane this was, counted among the panes that had results. If the
+    /// pane itself closes, this is what says where it used to be.
+    pub order: u64,
 }
 
 pub struct Search {
@@ -135,7 +144,8 @@ pub fn Search.advance(mut s: Search, reverse: bool) {
 
 /// The match the selection is on, or `.None` when there is none.
 pub fn Search.mark(s: Search) -> Option<Mark> {
-    for g in s.groups {
+    for o in 0u64..s.groups.len() {
+        let g: Results = s.groups[o]
         if s.current >= g.first && s.current - g.first < g.matches.len() {
             let i: u64 = s.current - g.first
             return .Some(Mark {
@@ -143,6 +153,8 @@ pub fn Search.mark(s: Search) -> Option<Mark> {
                 lifetime_row: g.lifetime_row(i),
                 start_col: g.matches[i].start_col,
                 cols: g.cols,
+                alt: g.alt,
+                order: o,
             })
         }
     }
@@ -200,9 +212,12 @@ priv enum Placement {
 /// every wrapped row, so a mark from another width is placed at the start of
 /// its pane rather than matched against rows it cannot be compared with.
 priv fn Search.locate(s: Search, m: Mark) -> Placement {
-    for g in s.groups {
+    for o in 0u64..s.groups.len() {
+        let g: Results = s.groups[o]
         if g.id != m.id { continue }
-        if g.cols != m.cols { return .After(g.first) }
+        // The same row and column on the other screen, or at another width,
+        // is different text; placed, not matched.
+        if g.cols != m.cols || g.alt != m.alt { return .After(g.first) }
         for i in 0u64..g.matches.len() {
             let row: u64 = g.lifetime_row(i)
             let col: u64 = g.matches[i].start_col
@@ -213,7 +228,13 @@ priv fn Search.locate(s: Search, m: Mark) -> Placement {
         }
         return .After(g.first + g.matches.len())
     }
-    // The pane itself has gone; everything that is left comes after it.
+    // The pane itself has gone. Its matches used to sit between the panes
+    // either side of it, and that is where the selection belongs: treating a
+    // closed middle pane as the last one sends both Enter and Shift+Enter to
+    // the wrong end of the list.
+    for o in 0u64..s.groups.len() {
+        if o >= m.order { return .After(s.groups[o].first) }
+    }
     .After(s.count)
 }
 
@@ -248,8 +269,40 @@ priv fn pattern_rows(m: regex.Matcher, mut t: vt.Terminal) -> Vec<vt.SearchMatch
     out
 }
 
+/// Scan every pane in scope from scratch, as a new or edited query must.
 pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u64>, active: u64) {
-    s.groups.clear()
+    s.scan(mut veins, ids, active, false)
+}
+
+/// Scan only the panes that have changed since the last scan, keeping the
+/// results of the ones that have not.
+///
+/// A periodic refresh exists for the pane that is printing; searching every
+/// other pane's whole clot again on its account would cost the UI thread the
+/// same work sixty times a minute, and under a regex it would scroll each of
+/// their viewports to the bottom and back, throwing away render caches that
+/// were perfectly good.
+pub fn Search.rescan_stale(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u64>, active: u64) {
+    s.scan(mut veins, ids, active, true)
+}
+
+/// True when `g` still describes `t` exactly, so its matches can be kept.
+priv fn Results.describes(g: Results, t: vt.Terminal) -> bool {
+    g.generation == t.generation
+        && g.cols == t.size().cols
+        && g.alt == t.is_alt_screen()
+        && g.evicted == evicted_rows(t)
+}
+
+priv fn Search.scan(
+    mut s: Search,
+    mut veins: Vec<ichor.vein.Vein>,
+    ids: Vec<u64>,
+    active: u64,
+    reuse: bool,
+) {
+    let previous: Vec<Results> = move s.groups
+    s.groups = Vec.new<Results>()
     s.count = 0u64
     s.current = 0u64
     s.invalid = false
@@ -269,14 +322,24 @@ pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u
     let i: u64 = 0u64
     while i < veins.len() {
         if i == active || s.all {
-            let matches: Vec<vt.SearchMatch> = if compiled is .Some(m) {
-                pattern_rows(m, mut veins[i].terminal)
-            } else if s.exact {
-                veins[i].terminal.find_all(s.query)
-            } else if veins[i].terminal.is_alt_screen() {
-                vt.search_find_all_icase(veins[i].terminal.alt, s.query)
+            let kept: Option<Vec<vt.SearchMatch>> = if reuse {
+                reusable_matches(previous, ids[i], veins[i].terminal)
             } else {
-                vt.search_find_all_icase(veins[i].terminal.primary, s.query)
+                .None
+            }
+            let matches: Vec<vt.SearchMatch> = match move kept {
+                .Some(m) => move m,
+                .None => {
+                    if compiled is .Some(m) {
+                        pattern_rows(m, mut veins[i].terminal)
+                    } else if s.exact {
+                        veins[i].terminal.find_all(s.query)
+                    } else if veins[i].terminal.is_alt_screen() {
+                        vt.search_find_all_icase(veins[i].terminal.alt, s.query)
+                    } else {
+                        vt.search_find_all_icase(veins[i].terminal.primary, s.query)
+                    }
+                },
             }
             let first: u64 = s.count
             s.count += matches.len()
@@ -284,11 +347,20 @@ pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u
             s.groups.push(Results {
                 id: ids[i], generation: veins[i].terminal.generation,
                 first, evicted: evicted_rows(veins[i].terminal),
-                cols: veins[i].terminal.size().cols, matches: move matches,
+                cols: veins[i].terminal.size().cols,
+                alt: veins[i].terminal.is_alt_screen(), matches: move matches,
             })
         }
         i += 1u64
     }
+}
+
+/// The matches already held for pane `id`, when they still describe it.
+priv fn reusable_matches(previous: Vec<Results>, id: u64, t: vt.Terminal) -> Option<Vec<vt.SearchMatch>> {
+    for g in previous {
+        if g.id == id && g.describes(t) { return .Some(g.matches.clone()) }
+    }
+    .None
 }
 
 pub fn Search.target(s: Search) -> Option<(u64, u64)> {
@@ -382,6 +454,9 @@ pub fn bar<S>(mut v: ui.View<S>, s: Search, width: f32, height: f32, m: ichor.pe
 namespace ichor.heart
 
 priv fn refresh_search(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySys, std.os.Libc } {
+    // A different query, scope, case or regex setting is a different search:
+    // a mark left over from the old one names a match nobody is looking for.
+    b.search.pending_mark = .None
     b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
     show_search_result(mut b, mut cmds)
 }
@@ -449,7 +524,7 @@ priv const SEARCH_RESCAN_NS: u64 = 150_000_000u64
 /// it was instead, which a caller about to advance must not skip past.
 priv fn rebuild_keeping_place(mut b: Body, reverse: bool) -> bool {
     let mark: Option<ichor.search.Mark> = b.search.mark()
-    b.search.rebuild(mut b.veins, b.vein_ids, b.active_vein)
+    b.search.rescan_stale(mut b.veins, b.vein_ids, b.active_vein)
     match move mark {
         .Some(m) => {
             let exact: bool = b.search.restore(m, reverse)
