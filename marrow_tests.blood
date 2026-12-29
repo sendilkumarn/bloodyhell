@@ -389,3 +389,27 @@ test "the shell pair is recognised whatever separator the typo used" {
         assert r.marrow.shell_args.len() == 1u64
     }
 }
+
+test "a shell line is recognised through a comment's equals sign and a BOM" {
+    // `split_once` succeeds on the `=` inside the comment, so the key reads as
+    // nonsense — but it was plainly the shell line, and its arguments must go.
+    let commented: ParseResult = parse(
+        "font_size = nope\nshell: /usr/bin/ssh # host=prod\nshell_args = prod\n"
+    )
+    assert commented.errors.len() == 2u64
+    assert commented.marrow.shell == DEFAULT_SHELL
+    assert commented.marrow.shell_args.is_empty()
+
+    // A file saved with a UTF-8 byte order mark still has a readable first key.
+    let bom: ParseResult = parse("\u{FEFF}shell: /usr/bin/ssh\nshell_args = prod\n")
+    assert bom.errors.len() == 1u64
+    assert bom.marrow.shell == DEFAULT_SHELL
+    assert bom.marrow.shell_args.is_empty()
+
+    // And a BOM does not break an ordinary first line.
+    let clean: ParseResult = parse("\u{FEFF}serum = oxide\nfont_size = 15\n")
+    assert clean.is_clean()
+    assert clean.warnings.len() == 0u64
+    assert clean.marrow.serum == "oxide"
+    assert clean.marrow.font_size == 15.0f32
+}

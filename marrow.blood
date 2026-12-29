@@ -144,7 +144,10 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
     let m: Marrow = move base
     let warnings: Vec<MarrowWarning> = Vec.new<MarrowWarning>()
     let errors: Vec<ParseError> = Vec.new<ParseError>()
-    let raw_lines: Vec<str> = std.text.lines(input)
+    // An editor that saves UTF-8 with a byte order mark would otherwise make
+    // the first line's key unreadable, and `shell` on line 1 is exactly the
+    // line that must stay readable.
+    let raw_lines: Vec<str> = std.text.lines(strip_bom(input))
 
     // `shell` and `shell_args` are one setting wearing two keys: arguments
     // written for one program must never be handed to another. If either line
@@ -279,6 +282,20 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
                 .Ok(v) => { m.motion = v },
                 .Err(e) => { errors.push(e) },
             }
+        } else if is_shell_key(leading_key(key_raw)) {
+            // The key is nonsense, but it plainly meant to be the shell:
+            // `shell: /usr/bin/ssh # host=prod` splits on the `=` in its
+            // comment. Treat it as a rejected shell line, not an unknown key,
+            // so that `shell_args` does not survive it.
+            if !shell_pair_rejected { shell_pair_line = line_no }
+            shell_pair_rejected = true
+            errors.push(ParseError {
+                line: line_no,
+                key: key_raw.clone(),
+                value: val_raw.clone(),
+                kind: .MissingEquals,
+                detail: "expected 'key = value'; the '=' found belongs to the value",
+            })
         } else {
             warnings.push(MarrowWarning {
                 line: line_no,
@@ -381,6 +398,18 @@ priv fn bad_value(line: u64, key: str, value: str, detail: str) -> ParseError {
         value: value.clone(),
         kind: .InvalidValue,
         detail: detail.clone(),
+    }
+}
+
+/// A UTF-8 byte order mark, which an editor may write at the head of the file.
+priv const UTF8_BOM: str = "\u{FEFF}"
+
+/// The document without a leading byte order mark. Line numbers are unchanged.
+priv fn strip_bom(input: str) -> str {
+    if input.starts_with(UTF8_BOM) {
+        input[UTF8_BOM.len()..input.len()].clone()
+    } else {
+        input.clone()
     }
 }
 
