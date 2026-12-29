@@ -1,0 +1,271 @@
+name: Release Ichor
+
+# Three ways in, one path through:
+#   * tag.yml calls this after a version bump lands on main (the normal route);
+#   * a tag pushed by hand, for a release made outside the PR flow;
+#   * workflow_dispatch, which builds every artifact and publishes nothing, so
+#     the whole pipeline can be rehearsed before a version is ever bumped.
+on:
+  push:
+    tags: ['v*']
+  workflow_call:
+    inputs:
+      version:
+        description: The version being released, without the leading v.
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub Release rather than only building artifacts.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      publish: ${{ steps.pick.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Pick and cross-check the version
+        id: pick
+        run: |
+          set -euo pipefail
+          . ./scripts/lib.sh
+          # ichor_version already refuses a tree where package.blood and
+          # main.blood's VERSION disagree, so this is the single source.
+          version=$(ichor_version .)
+
+          # github.event_name cannot be used to tell these apart: inside a
+          # called workflow it reports the *caller's* event, so a call from
+          # tag.yml (a push to main) would look like a tag push and compare the
+          # version against the branch name. The inputs decide instead.
+          asked_version="${{ inputs.version }}"
+          asked_publish="${{ inputs.publish }}"
+
+          if [ -n "$asked_version" ]; then
+            # Called by tag.yml, right after it created the tag.
+            asked="$asked_version"
+            publish=true
+          elif [ "${{ github.ref_type }}" = tag ] && [ "${{ github.event_name }}" = push ]; then
+            # A tag pushed by hand, for a release made outside the PR flow.
+            asked="${GITHUB_REF_NAME#v}"
+            publish=true
+          else
+            # workflow_dispatch: a rehearsal unless publish was ticked.
+            asked="$version"
+            publish="${asked_publish:-false}"
+          fi
+
+          if [ "$asked" != "$version" ]; then
+            echo "::error::asked to release $asked but the tree says $version"
+            echo "::error::bump package.blood and main.blood, or tag the right commit"
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Releasing ichor $version (publish=$publish)" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-15 and macos-latest are the Apple silicon labels; the Intel
+          # ones cannot be used, because Blood has no macos-x86_64 toolchain.
+          - runner: macos-15
+            platform: macos-arm64
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Prepare locked dependencies
+        run: |
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood load . --frozen
+
+      - name: Check
+        run: blood check --frozen
+
+      - name: Build the release artifacts
+        env:
+          ICHOR_BUILD_FLAGS: --frozen
+        run: ./scripts/dist.sh
+
+      - name: Confirm the binary reports the version being released
+        run: |
+          set -euo pipefail
+          expected="ichor ${{ needs.resolve.outputs.version }}"
+          if [ "${{ matrix.platform }}" = macos-arm64 ]; then
+            got=$(./Ichor.app/Contents/MacOS/ichor --version)
+          else
+            got=$(./ichor --version)
+          fi
+          [ "$got" = "$expected" ] || {
+            echo "::error::binary says '$got', release is '$expected'"
+            exit 1
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ichor-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the GitHub Release
+    needs: [resolve, build]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: staged
+          merge-multiple: true
+
+      - name: Collect the artifacts and their checksums
+        id: collect
+        run: |
+          set -euo pipefail
+          version="${{ needs.resolve.outputs.version }}"
+          mkdir -p dist
+          find staged -type f ! -name 'SHA256SUMS-*' -exec cp {} dist/ \;
+          cat staged/SHA256SUMS-*.txt | sort -k2 > dist/SHA256SUMS.txt
+
+          echo "Artifacts for ichor $version:"
+          ls -lh dist
+
+          # A release missing a platform is worse than a failed release, so
+          # name every file that has to be there rather than globbing and hoping.
+          for want in \
+            "ichor-$version-macos-arm64.zip" \
+            "Ichor-$version-macos-arm64.dmg" \
+            "ichor-$version-linux-x86_64.tar.gz" \
+            "ichor-$version-linux-x86_64.AppImage" \
+            "ichor-$version-linux-arm64.tar.gz" \
+            "ichor-$version-linux-arm64.AppImage"; do
+            [ -f "dist/$want" ] || { echo "::error::missing artifact $want"; exit 1; }
+          done
+
+      - name: Write the release notes
+        run: |
+          set -euo pipefail
+          version="${{ needs.resolve.outputs.version }}"
+          ./scripts/release-notes.sh "$version" dist/SHA256SUMS.txt > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ needs.resolve.outputs.version }}"
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "::error::release v$version already exists; delete it or bump the version"
+            exit 1
+          fi
+          gh release create "v$version" \
+            --title "Ichor $version" \
+            --notes-file notes.md \
+            dist/*
+
+  homebrew:
+    name: Open the Homebrew tap PR
+    needs: [resolve, publish]
+    if: needs.resolve.outputs.publish == 'true' && vars.HOMEBREW_TAP_REPO != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: staged
+          merge-multiple: true
+
+      - name: Open a pull request against the tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+          ICHOR_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="${{ needs.resolve.outputs.version }}"
+
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping the tap PR."
+            echo "::warning::Set it, then re-run this job to publish the formula."
+            exit 0
+          fi
+
+          . ./scripts/lib.sh
+          tap_ref=$(ichor_tap_ref "$TAP_REPO")
+
+          cat staged/SHA256SUMS-*.txt | sort -k2 > SHA256SUMS.txt
+          ./scripts/homebrew-formula.sh "$version" SHA256SUMS.txt > ichor.rb
+
+          gh repo clone "$TAP_REPO" tap -- --depth 1
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          branch="ichor-$version"
+          git checkout -b "$branch"
+          mkdir -p Formula
+          cp ../ichor.rb Formula/ichor.rb
+
+          if git diff --quiet -- Formula/ichor.rb; then
+            echo "The tap already carries this formula; nothing to open."
+            exit 0
+          fi
+
+          git add Formula/ichor.rb
+          git commit -m "ichor $version"
+          git push -u origin "$branch"
+
+          cat > ../pr-body.md <<BODY
+          Generated by the release workflow in \`$ICHOR_REPO\` for
+          [v$version](https://github.com/$ICHOR_REPO/releases/tag/v$version).
+
+          Merging makes \`brew install $tap_ref/ichor\` serve $version.
+          BODY
+          sed -i 's/^          //' ../pr-body.md
+
+          gh pr create --title "ichor $version" --body-file ../pr-body.md

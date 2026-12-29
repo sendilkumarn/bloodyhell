@@ -1,0 +1,107 @@
+#!/bin/sh
+# Build a single-file, double-clickable Ichor.AppImage on Linux.
+#
+#   ./scripts/appimage.sh         -> dist/ichor-<version>-linux-<arch>.AppImage
+#   ./scripts/appimage.sh /tmp/out
+#
+# What this does and does not bundle matters. Every library Ichor links for
+# windowing and text — libwayland-client, libxcb, libfontconfig, libfreetype,
+# libharfbuzz — is on the AppImage project's excludelist, meaning it must come
+# from the host or font rendering and display break. So the AppImage is not a
+# dependency-free build: it bundles only the direct dependencies that are safe
+# to carry (libxkbcommon, libdbus-1 and friends) and still needs the host to
+# provide the rest, exactly as the plain tarball does. What it buys is one
+# executable file, a desktop entry and an icon.
+set -eu
+
+APPIMAGETOOL_VERSION=1.9.1
+APPIMAGETOOL_SHA256_x86_64=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+APPIMAGETOOL_SHA256_aarch64=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/scripts/lib.sh"
+
+platform=$(ichor_platform)
+case "$platform" in
+    linux-x86_64) tool_arch=x86_64; tool_sha=$APPIMAGETOOL_SHA256_x86_64 ;;
+    linux-arm64) tool_arch=aarch64; tool_sha=$APPIMAGETOOL_SHA256_aarch64 ;;
+    *) echo "appimage: Linux only, not $platform" >&2; exit 1 ;;
+esac
+
+version=$(ichor_version "$root")
+out=${1:-$root/dist}
+image="$out/ichor-$version-$platform.AppImage"
+
+ichor_build "$root"
+cd "$root"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+appdir="$work/Ichor.AppDir"
+
+mkdir -p "$appdir/usr/bin" "$appdir/usr/lib" \
+    "$appdir/usr/share/applications" \
+    "$appdir/usr/share/icons/hicolor/512x512/apps"
+
+cp ichor "$appdir/usr/bin/ichor"
+chmod +x "$appdir/usr/bin/ichor"
+cp docs/images/ichor-icon.png "$appdir/usr/share/icons/hicolor/512x512/apps/ichor.png"
+cp docs/images/ichor-icon.png "$appdir/ichor.png"
+
+# Bundle only our own NEEDED entries, so nothing arrives by accident through a
+# transitive closure. Anything on the AppImage excludelist, and the C runtime,
+# has to come from the host.
+if command -v objdump >/dev/null 2>&1; then
+    needed=$(objdump -p ichor | awk '/NEEDED/ { print $2 }')
+else
+    echo "appimage: no objdump on PATH; bundling no libraries" >&2
+    needed=
+fi
+for lib in $needed; do
+    case "$lib" in
+        libc.so.* | libm.so.* | libdl.so.* | libpthread.so.* | librt.so.* | ld-linux*)
+            continue ;;
+        libstdc++.so.* | libgcc_s.so.*)
+            continue ;;
+        libxcb.so.* | libX11* | libwayland-* | libfontconfig.so.* | libfreetype.so.* | libharfbuzz.so.*)
+            continue ;;
+        libGL* | libEGL* | libgbm* | libdrm* | libglapi*)
+            continue ;;
+    esac
+    path=$(ldd ichor | awk -v want="$lib" '$1 == want { print $3 }' | head -1)
+    if [ -n "$path" ] && [ -f "$path" ]; then
+        cp -L "$path" "$appdir/usr/lib/"
+        echo "appimage: bundled $lib"
+    else
+        echo "appimage: could not resolve $lib; leaving it to the host" >&2
+    fi
+done
+
+cp packaging/ichor.desktop "$appdir/ichor.desktop"
+cp packaging/ichor.desktop "$appdir/usr/share/applications/ichor.desktop"
+
+cat > "$appdir/AppRun" <<'APPRUN'
+#!/bin/sh
+here=$(dirname "$(readlink -f "$0")")
+export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export XDG_DATA_DIRS="$here/usr/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+exec "$here/usr/bin/ichor" "$@"
+APPRUN
+chmod +x "$appdir/AppRun"
+
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/ichor-packaging
+mkdir -p "$cache"
+tool="$cache/appimagetool-$APPIMAGETOOL_VERSION-$tool_arch.AppImage"
+ichor_fetch_verified \
+    "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-$tool_arch.AppImage" \
+    "$tool" "$tool_sha"
+chmod +x "$tool"
+
+mkdir -p "$out"
+rm -f "$image"
+# CI runners have no FUSE, so both appimagetool and the image it writes have to
+# run by extracting themselves first.
+ARCH=$tool_arch APPIMAGE_EXTRACT_AND_RUN=1 "$tool" "$appdir" "$image"
+chmod +x "$image"
+
+echo "built $image"

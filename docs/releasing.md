@@ -1,0 +1,143 @@
+# Releasing Ichor
+
+A release is a pull request. Nothing is tagged, built or published until that
+pull request merges, and the version in the tree is the only source of truth
+for what gets released.
+
+## The flow
+
+```
+Actions -> "Prepare a release" -> version 0.2.0
+        -> PR "release: v0.2.0"   (CI runs, you edit the changelog)
+        -> merge
+        -> tag.yml tags v0.2.0 and calls release.yml
+        -> GitHub Release with every artifact
+        -> PR against the Homebrew tap
+```
+
+1. **Run `Prepare a release`** from the Actions tab with the new version.
+   `scripts/bump-version.sh` moves `package.blood`, `main.blood`'s `VERSION`
+   constant and `CHANGELOG.md`, the workflow checks the result still builds,
+   and it opens `release/v0.2.0` as a pull request.
+2. **Edit the changelog on that branch.** The generated section is a list of
+   commit subjects — a starting point, not release notes.
+3. **Merge it.** `tag.yml` sees a version on `main` with no tag, creates
+   `v0.2.0`, and calls `release.yml` directly. It has to call it rather than
+   rely on the tag: a tag pushed with `GITHUB_TOKEN` starts no workflow.
+4. **`release.yml` builds and publishes.** Three runners, six artifacts, one
+   `SHA256SUMS.txt`, and notes from `scripts/release-notes.sh`.
+5. **Merge the tap pull request** to make `brew install` serve the new version.
+
+To rehearse the whole build without releasing anything, run `Release Ichor`
+from the Actions tab with `publish` left off. It builds every artifact and
+publishes none of them. Do that before the first real tag.
+
+## What gets built
+
+| Runner | Platform | Artifacts |
+|---|---|---|
+| `macos-15` | `macos-arm64` | `.dmg`, `.zip` |
+| `ubuntu-24.04` | `linux-x86_64` | `.tar.gz`, `.AppImage` |
+| `ubuntu-24.04-arm` | `linux-arm64` | `.tar.gz`, `.AppImage` |
+
+Locally, `./scripts/dist.sh` builds whatever the host can build, into `dist/`.
+
+**There is no Intel Mac artifact and there cannot be one.** Blood publishes no
+`macos-x86_64` toolchain, and `blood build --target` offers only Apple arm64
+slices plus Linux x86-64 and arm64. `ichor_platform` in `scripts/lib.sh`
+refuses an Intel Mac rather than producing something broken.
+
+## Homebrew: a formula, not a cask
+
+Homebrew stopped accepting casks that fail Gatekeeper checks on 2026-09-01 and
+removed the `--no-quarantine` flag
+([Homebrew/brew#20755](https://github.com/Homebrew/brew/issues/20755)). Ichor is
+ad-hoc signed but has no Developer ID signature and no notarization, so it
+cannot ship as a cask at all.
+
+A formula is not a workaround for that — it is a different mechanism. Homebrew
+applies `com.apple.quarantine` only to cask artifacts, so a formula install
+lands an app that launches normally. This was verified: a local tap install of
+the generated formula produced an `Ichor.app` carrying only
+`com.apple.provenance`, and `brew test` passed.
+
+### Setting the tap up, once
+
+```sh
+gh repo create sendilkumarn/homebrew-tap --public \
+  --description "Homebrew tap for Ichor"
+```
+
+Then, in this repository's settings:
+
+- **Variable** `HOMEBREW_TAP_REPO` = `sendilkumarn/homebrew-tap`
+- **Secret** `HOMEBREW_TAP_TOKEN` = a fine-grained token with
+  *Contents: read and write* and *Pull requests: read and write* on the tap
+  repository only
+
+The variable is what the `homebrew` job keys off; without it the job is
+skipped, and without the secret it warns and exits cleanly rather than failing
+the release. Homebrew addresses the tap as `sendilkumarn/tap` — it drops the
+`homebrew-` prefix — so users run:
+
+```sh
+brew install sendilkumarn/tap/ichor
+```
+
+## Signing and notarization, when you want it
+
+Everything is in place except the certificate. `scripts/bundle.sh` already
+seals the bundle with the hardened runtime and honours `CODESIGN_IDENTITY`, so
+with an Apple Developer ID ($99/year) the change is:
+
+1. Add secrets: the Developer ID Application certificate as a base64 `.p12`,
+   its password, the Team ID, and an App Store Connect API key for notarytool.
+2. In `release.yml`'s macOS build, import the certificate into a temporary
+   keychain and set `CODESIGN_IDENTITY` to `Developer ID Application: ...`.
+3. After `./scripts/dist.sh`, run `xcrun notarytool submit --wait` on the zip
+   and `xcrun stapler staple` the app, then rebuild the DMG from the stapled
+   bundle.
+
+Once that is in place a cask becomes possible too. The core cask tap also
+requires notability — roughly 75 stars, 30 forks or 30 watchers — so a
+personal tap stays the route for a while regardless.
+
+## Bumping the Blood toolchain
+
+`.github/blood-toolchain.env` is the single pin for every workflow. Bump the
+version and all three checksums together:
+
+```sh
+curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
+```
+
+Then run `blood pkg update`, because Blood's own packages lock to the matching
+tag, and commit `package.lock` with it.
+
+## The scripts
+
+| Script | Does |
+|---|---|
+| `scripts/lib.sh` | version cross-check, platform slug, checksums, verified downloads |
+| `scripts/bump-version.sh` | moves the tree to a new version and seeds the changelog |
+| `scripts/bundle.sh` | builds and ad-hoc signs `Ichor.app` |
+| `scripts/dmg.sh` | wraps the bundle in a drag-to-install disk image |
+| `scripts/appimage.sh` | builds the Linux AppImage with a pinned `appimagetool` |
+| `scripts/dist.sh` | every artifact for the host platform, plus checksums |
+| `scripts/homebrew-formula.sh` | renders the formula from a published `SHA256SUMS.txt` |
+| `scripts/release-notes.sh` | writes the release body |
+
+Each one runs standalone and takes an optional output directory, so any step
+can be reproduced by hand when a release goes wrong.
+
+## What the AppImage does and does not do
+
+It is not a dependency-free build, and it cannot be. Every library Ichor links
+for windowing and text — `libwayland-client`, `libxcb`, `libfontconfig`,
+`libfreetype`, `libharfbuzz` — is on the
+[AppImage excludelist](https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist),
+meaning it has to come from the host or rendering breaks. `scripts/appimage.sh`
+bundles only the direct dependencies that are safe to carry, such as
+`libxkbcommon` and `libdbus-1`. What the AppImage buys is one executable file,
+a desktop entry and an icon — not portability across distributions with no
+graphics stack.

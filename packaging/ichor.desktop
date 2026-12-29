@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Ichor
+GenericName=Terminal Emulator
+Comment=A terminal emulator written in Blood
+Exec=ichor
+Icon=ichor
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;cmd;terminal;
+StartupNotify=true
+StartupWMClass=ichor

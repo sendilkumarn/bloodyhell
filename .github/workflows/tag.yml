@@ -1,0 +1,70 @@
+name: Tag a release
+
+# Watches main for a version that has no tag yet. A release-prep pull request
+# landing is what creates that state, so merging the pull request is what
+# releases — no one has to push a tag by hand.
+on:
+  push:
+    branches: [main]
+    paths:
+      - package.blood
+      - main.blood
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Create the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      created: ${{ steps.tag.outputs.created }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Tag the version if it is new
+        id: tag
+        run: |
+          set -euo pipefail
+          . ./scripts/lib.sh
+          version=$(ichor_version .)
+
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "v$version is already tagged; nothing to release."
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$version" -m "Ichor $version"
+          git push origin "v$version"
+
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Tagged v$version" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Release
+    needs: tag
+    if: needs.tag.outputs.created == 'true'
+    # A tag pushed with GITHUB_TOKEN does not start a workflow, so the release
+    # is called directly rather than left to release.yml's own tag trigger.
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      version: ${{ needs.tag.outputs.version }}
+    secrets: inherit

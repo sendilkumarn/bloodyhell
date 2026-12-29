@@ -1,0 +1,100 @@
+name: Prepare a release
+
+# Version bumps happen as pull requests, not as commits pushed to main. This
+# opens that pull request: it moves package.blood, main.blood's VERSION and
+# CHANGELOG.md to the new version and nothing else. Merging it is what starts
+# a release, through tag.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to release, as MAJOR.MINOR.PATCH, with no leading v.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-prep
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Open the version bump pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history, so the changelog can list what landed since the
+          # last tag, and so sort -V can compare against existing tags.
+          fetch-depth: 0
+
+      - name: Refuse a version that is already released
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::v$VERSION is already tagged"
+            exit 1
+          fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$VERSION")" ]; then
+            echo "::error::v$VERSION already exists on the remote"
+            exit 1
+          fi
+
+      - name: Bump the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: ./scripts/bump-version.sh "$VERSION"
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Check that the bumped tree still builds
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood load . --frozen
+          blood check --frozen
+          ./build.sh build --release --frozen
+          ./ichor --version
+
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          branch="release/v$VERSION"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add package.blood main.blood CHANGELOG.md
+          git commit -m "release: v$VERSION"
+          git push -u origin "$branch"
+
+          cat > pr-body.md <<BODY
+          Moves the tree to **$VERSION**: \`package.blood\`, \`main.blood\`'s
+          \`VERSION\` constant and \`CHANGELOG.md\`.
+
+          The changelog section was generated from the commits since the last
+          tag. Edit it on this branch to say what actually changed.
+
+          Merging this tags \`v$VERSION\` and runs the release build, which
+          publishes the GitHub Release and opens the Homebrew tap pull request.
+          Nothing is published until then.
+          BODY
+          sed -i 's/^          //' pr-body.md
+
+          gh pr create \
+            --title "release: v$VERSION" \
+            --body-file pr-body.md \
+            --base main \
+            --head "$branch"
