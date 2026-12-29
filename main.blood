@@ -233,9 +233,16 @@ priv fn launch(mut m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, nam
         launch_dir: std.sys.Fs.resolve(".") ?? "",
         home: std.sys.Env.var_non_empty("HOME") ?? "",
     }
-    // Panes open in their own directories now, so a relative shell path has to
-    // be pinned to where ichor was started before any of them do.
-    m.shell = ichor.circulation.anchored_shell(m.shell, origin.launch_dir)
+    // Panes open in their own directories now, so every relative path in the
+    // configured command has to be pinned to where ichor was started before
+    // any of them do.
+    ichor.circulation.anchor_command(mut m, origin.launch_dir)
+    // If there was no launch directory to anchor them to, moving a pane
+    // elsewhere would change which file the command names. Keep inheriting
+    // ichor's own working directory instead, as this build always used to.
+    if ichor.circulation.command_is_adrift(m.shell, m.shell_args.view_of(), origin.launch_dir) {
+        origin = ichor.circulation.Origin {}
+    }
     let live: Vec<u64> = ichor.circulation.live_ids(m)
     let saved: Option<ichor.circulation.Snapshot> = if !dir.is_empty() {
         ichor.circulation.load(dir)
