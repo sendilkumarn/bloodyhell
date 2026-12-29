@@ -63,8 +63,15 @@ jobs:
     # A tag pushed with GITHUB_TOKEN does not start a workflow, so the release
     # is called directly rather than left to release.yml's own tag trigger.
     uses: ./.github/workflows/release.yml
+    # A called workflow cannot exceed the permissions its caller grants, so
+    # this has to cover every job inside release.yml — including publish's
+    # id-token and attestations, which sign and store the build provenance.
+    # Granting less does not downgrade the attestation: the run is refused
+    # before it starts, with only "a workflow file issue" to go on.
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     with:
       version: ${{ needs.tag.outputs.version }}
     secrets: inherit
