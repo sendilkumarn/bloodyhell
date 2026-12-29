@@ -1,0 +1,659 @@
+namespace ichor.confirm
+
+/// Fade-in duration of the confirmation panel under `motion = full`.
+/// Short enough that the keyboard answer is never waiting on the animation.
+pub const FADE_DURATION_NS: u64 = 140_000_000u64
+
+/// What a pending confirmation will do once the user says yes.
+///
+/// Panes are named by their stable vein id rather than by index, because a pane
+/// that exits on its own while the question is on screen would otherwise shift
+/// the indices and the answer would close somebody else's work.
+@derive(Copy, Eq, Show)
+pub enum Intent {
+    /// Close one pane (`Cmd+W` / `Clamp`).
+    Pane(u64),
+    /// Close every pane in the tab holding this vein (the vein bar's `×`).
+    Tab(u64),
+    /// Close the window, which quits ichor.
+    Window,
+}
+
+/// Whether closing a pane would take work with it.
+///
+/// Two pieces of positive evidence, either of which is enough:
+///
+/// - **A command is running.** `vt` keeps the OSC 133 semantic region the pen is
+///   in, which is `.Output` from `OSC 133;C` (a command started running) until
+///   its `D`, and `.Prompt` or `.Input` while the shell is drawing a prompt and
+///   reading a line. This is the only signal that sees a command which prints
+///   nothing and leaves the screen alone. It is read from the emulator rather
+///   than folded from drained events because the event queue is bounded: a pane
+///   that floods it between drains can lose the `C` entirely, and a lost `C`
+///   would mean closing someone's build without a word.
+/// - **The alternate screen is active**, which a full-screen program such as
+///   `vim`, `less` or `htop` switches to and a shell at its prompt never does.
+///   This is all there is to go on with no shell integration at all.
+///
+/// Nothing else counts. ichor cannot see the process table from inside the
+/// emulator, so a pane on the primary screen with no shell integration is taken
+/// to be idle: it would rather close quietly than ask on every close.
+pub fn work_to_lose(t: vt.Terminal) -> bool {
+    // A pane on the alternate screen is work whatever its marks say, and the
+    // screen it is not on keeps whatever region it was left in: a `C` emitted
+    // on the alternate screen is still `.Output` there long after its `D`
+    // landed on the primary one, so only the live screen may be believed.
+    if t.is_alt_screen() { return true }
+    t.primary.semantic is .Output
+}
+
+/// A close waiting on the user's answer.
+@derive(Copy, Eq, Show)
+pub struct Confirm {
+    pub open: bool = false,
+    pub intent: Intent = .Window,
+    /// How many panes in the closing scope are running something. Never zero
+    /// while `open`: with nothing to lose the close does not ask at all.
+    pub busy: u64 = 0u64,
+    /// `Body.now_ns` when the question went up, for the fade.
+    pub opened_ns: u64 = 0u64,
+    /// Serial number of this request, counting from 1.
+    ///
+    /// It keys the panel's buttons and travels in their answers, so a request
+    /// that replaces another cannot be answered by a press aimed at the one it
+    /// replaced -- press Close on a pane question, have a window close arrive,
+    /// and the release must not approve quitting everything.
+    pub seq: u64 = 0u64,
+}
+
+/// True while the panel is still fading in and the frame clock is still needed.
+pub fn Confirm.fading(c: Confirm, now_ns: u64) -> bool {
+    c.open && ichor.perfuse.elapsed_ns_since(now_ns, c.opened_ns) < FADE_DURATION_NS
+}
+
+/// Opacity of the whole panel at `now_ns`, honouring the `motion` setting: the
+/// panel fades in under `full` and is simply there under `calm` and `still`,
+/// because a question the user has to answer must never wait on an animation.
+pub fn Confirm.alpha(c: Confirm, now_ns: u64, motion: ichor.marrow.Motion) -> f32 {
+    if !c.open {
+        return 0.0f32
+    }
+    if !motion.allows_effects() {
+        return 1.0f32
+    }
+    let elapsed: u64 = ichor.perfuse.elapsed_ns_since(now_ns, c.opened_ns)
+    if elapsed >= FADE_DURATION_NS {
+        return 1.0f32
+    }
+    ichor.perfuse.ease_out_cubic(elapsed.to_f32() / FADE_DURATION_NS.to_f32())
+}
+
+/// Viewport height below which the panel uses its compact layout.
+pub const COMPACT_HEIGHT: f32 = 220.0f32
+
+/// Longest tab label the headline carries, in display columns. A title is the
+/// child's to set, and an unbounded one would push the buttons off the window.
+pub const MAX_TITLE_WIDTH: u64 = 28u64
+
+/// Bytes of a title worth looking at. Twenty-eight columns never need more, and
+/// a child is free to set a megabyte of combining marks: measuring all of it on
+/// every frame would make the question slow to answer.
+priv const MAX_TITLE_BYTES: u64 = 512u64
+
+/// Shorten `label` to `MAX_TITLE_WIDTH` columns, marking what was dropped.
+///
+/// Linear in the bytes it reads, and it reads at most `MAX_TITLE_BYTES`: the
+/// width of each scalar is added as it goes rather than re-measuring the prefix.
+pub fn elide(label: str) -> str {
+    let cut: u64 = if label.len() <= MAX_TITLE_BYTES {
+        label.len()
+    } else {
+        label.floor_char_boundary(MAX_TITLE_BYTES)
+    }
+    if cut == label.len() && std.text.str_width(label) <= MAX_TITLE_WIDTH {
+        return label.clone()
+    }
+    let end: u64 = 0u64
+    let width: u64 = 0u64
+    while end < cut {
+        let next: u64 = end + 1u64
+        while next < cut && !label.is_char_boundary(next) { next += 1u64 }
+        width += std.text.str_width_range(label, end, next)
+        if width > MAX_TITLE_WIDTH - 1u64 { break }
+        end = next
+    }
+    let kept: str = label[0u64..end].clone()
+    "$kept…"
+}
+
+/// Headline naming exactly what is about to close.
+///
+/// A tab is named by its label, because the `×` of a tab that is not the active
+/// one closes work the user cannot see: the panel covers the active tab, so
+/// "Close this tab?" over somebody else's screen would be a trick question.
+pub fn Confirm.title(c: Confirm, tab_label: str) -> str {
+    match c.intent {
+        .Pane(_) => "Close this pane?",
+        .Tab(_) => {
+            if tab_label.is_empty() {
+                "Close this tab?"
+            } else {
+                let short: str = elide(tab_label)
+                "Close the tab “$short”?"
+            }
+        },
+        .Window => "Quit ichor?",
+    }
+}
+
+/// The reason ichor is asking, in the user's terms rather than in OSC 133's.
+///
+/// The count is live, so a command that finishes while the question is up says
+/// so. The question still waits to be answered: a panel that closed itself
+/// would hand the next keystroke to the shell the user was not looking at.
+pub fn Confirm.detail(c: Confirm) -> str {
+    if c.busy == 0u64 {
+        return "Nothing is running here any more."
+    }
+    if c.busy == 1u64 {
+        return "A command is still running. Closing stops it."
+    }
+    "${c.busy} commands are still running. Closing stops them."
+}
+
+/// Verb for the confirming button, matching the headline.
+pub fn Confirm.verb(c: Confirm) -> str {
+    if c.intent is .Window { "Quit" } else { "Close" }
+}
+
+/// The two keys that answer the question, always on screen.
+pub fn Confirm.hint(c: Confirm) -> str {
+    let verb: str = c.verb()
+    "↵  $verb        Esc  Cancel"
+}
+
+namespace ichor.heart
+
+/// Stable ids of every vein a close of `intent` would take with it.
+priv fn close_scope_ids(b: Body, intent: ichor.confirm.Intent) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for idx in close_scope(b, intent) {
+        if idx < b.vein_ids.len() { out.push(b.vein_ids[idx]) }
+    }
+    out
+}
+
+/// Point `intent` at something that still exists after a pump that may have
+/// taken panes with it, choosing from the ids it covered beforehand.
+priv fn resolve_intent(
+    b: Body,
+    intent: ichor.confirm.Intent,
+    was: Vec<u64>,
+) -> ichor.confirm.Intent {
+    let .Tab(id) = intent else { return intent }
+    if vein_index(b, id) < b.veins.len() { return intent }
+    // The pane the `×` belonged to has gone; the rest of its tab has not, and
+    // `layout.tab` can no longer tell us which tab that was.
+    for vid in was {
+        if vein_index(b, vid) < b.veins.len() { return .Tab(vid) }
+    }
+    intent
+}
+
+/// Indices of every vein a close of `intent` would take with it.
+priv fn close_scope(b: Body, intent: ichor.confirm.Intent) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    match intent {
+        .Pane(id) => {
+            let idx: u64 = vein_index(b, id)
+            if idx < b.veins.len() { out.push(idx) }
+        },
+        .Tab(id) => {
+            let tab: u64 = b.layout.tab(id)
+            for vid in b.vein_ids {
+                if b.layout.tab(vid) == tab {
+                    let idx: u64 = vein_index(b, vid)
+                    if idx < b.veins.len() { out.push(idx) }
+                }
+            }
+        },
+        .Window => {
+            for i in 0u64..b.veins.len() { out.push(i) }
+        },
+    }
+    out
+}
+
+/// Whether vein `idx` is running something a close would stop.
+pub fn Body.vein_has_work(b: Body, idx: u64) -> bool {
+    if idx >= b.veins.len() { return false }
+    ichor.confirm.work_to_lose(b.veins[idx].terminal)
+}
+
+/// How many panes a close of `intent` would interrupt.
+priv fn Body.busy_pane_count(b: Body, intent: ichor.confirm.Intent) -> u64 {
+    let busy: u64 = 0u64
+    for idx in close_scope(b, intent) {
+        if b.vein_has_work(idx) { busy += 1u64 }
+    }
+    busy
+}
+
+/// Bring an open question's running-command count up to date.
+///
+/// Panes keep pumping underneath the panel, so a count frozen at the moment the
+/// question went up would go on claiming work that has since finished.
+priv fn refresh_confirm_busy(mut b: Body) {
+    if !b.confirm.open { return }
+    let busy: u64 = b.busy_pane_count(b.confirm.intent)
+    if busy != b.confirm.busy {
+        b.confirm.busy = busy
+        b.needs_redraw = true
+    }
+}
+
+/// Swallow one interaction that arrived while the question is up, and take the
+/// keyboard back.
+///
+/// Returns `true` whenever the question is up. Clicking a vein-bar control moves
+/// `ui` focus onto that control before `on` ever sees the signal, and the only
+/// handler that feeds `confirm_key` is the terminal viewport's, so without this
+/// a single click on the bar would leave the question unanswerable by keyboard.
+priv fn swallow_while_open(mut b: Body, mut cmds: ui.Cmds<Signal>) -> bool {
+    if !b.confirm.open { return false }
+    cmds.focus(terminal_view_id())
+    true
+}
+
+/// Begin closing `intent`: put the question up when `confirm_on_close` is on and
+/// the panes it would take are running something, and otherwise close now.
+///
+/// A fresh request always replaces any pending one, so clicking the window's
+/// close button while a single pane's question is up escalates to the window's.
+priv fn request_close(
+    mut b: Body,
+    intent: ichor.confirm.Intent,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    // Decide on what the panes are doing now, not on what they were doing when
+    // the last frame was routed: the runner defers FD wakes until routing ends,
+    // so an `OSC 133;C` that is already readable can otherwise arrive after the
+    // close that it should have stopped. A pane that exits during that drain
+    // takes itself with it, so note what the request covered beforehand and
+    // point it at a survivor afterwards.
+    let was: Vec<u64> = close_scope_ids(b, intent)
+    let _ = b.pump_all(mut cmds)
+    let target: ichor.confirm.Intent = resolve_intent(b, intent, was)
+    let busy: u64 = if takes_work_with_it(b, target) { b.busy_pane_count(target) } else { 0u64 }
+    if !b.marrow.confirm_on_close || busy == 0u64 {
+        b.confirm = ichor.confirm.Confirm {}
+        apply_close(mut b, target, mut cmds)
+        return
+    }
+    b.next_confirm_seq += 1u64
+    b.confirm = ichor.confirm.Confirm {
+        open: true,
+        intent: target,
+        busy,
+        opened_ns: b.now_ns,
+        seq: b.next_confirm_seq,
+    }
+    // The question is answered at the terminal viewport, which is where `on`
+    // reads keys from. Without this, clicking a tab's `×` leaves the focus on
+    // that button and neither Enter nor Esc would ever reach the panel.
+    cmds.focus(terminal_view_id())
+    // A half-finished drag must not survive behind the panel: the pointer stops
+    // reaching the terminal and the divider here, so nothing would ever end it.
+    b.dragging = .None
+    b.selecting = false
+    b.pointer.reset()
+    // A paste asked for in the same turn is flushed against the live window
+    // later, straight into the child, which would walk right past the question.
+    b.pending_transfuse_request = false
+    b.search.pending_paste = false
+    // A quit asked for while the Quick Terminal is hidden has to show itself:
+    // an invisible window cannot be answered, and quitting would look dead.
+    if b.quick && !b.quick_visible {
+        b.quick_visible = true
+        b.needs_focus = true
+    }
+    b.needs_redraw = true
+}
+
+/// Whether carrying out `intent` would really stop what is running.
+///
+/// It would not under tmux: there, closing the window only detaches the clients
+/// and every shell keeps running inside the tmux server, ready to be reattached
+/// (see Circulation in the README). Asking then would be a question about
+/// nothing, and tmux's own alternate screen would make it a question on every
+/// window close. Closing a pane or a tab still queues `kill-session`, so those
+/// really do stop work and still ask.
+priv fn takes_work_with_it(b: Body, intent: ichor.confirm.Intent) -> bool {
+    if intent is .Window { return b.marrow.tmux_path.is_empty() }
+    true
+}
+
+/// Carry out a close that has either been confirmed or never needed asking.
+priv fn apply_close(
+    mut b: Body,
+    intent: ichor.confirm.Intent,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    match intent {
+        .Pane(id) => {
+            let idx: u64 = vein_index(b, id)
+            if idx < b.veins.len() {
+                clamp_vein_at(mut b, idx, true, mut cmds)
+            }
+        },
+        .Tab(id) => close_tab(mut b, id, mut cmds),
+        .Window => {
+            // The snapshot is written by `run` once the loop ends, so quitting
+            // here saves the session exactly as it always has; cancelling never
+            // reaches this point and so never saves a half-state.
+            b.should_quit = true
+            cmds.quit()
+        },
+    }
+}
+
+/// Keep a pending question pointing at something that still exists, just before
+/// the vein at `idx` is removed.
+///
+/// A `.Tab` question names one of the tab's panes; if that pane exits on its own
+/// the id stops resolving and answering yes would close nothing while the rest
+/// of the tab stayed open. Point the question at a surviving pane of the same
+/// tab instead, and take it down when the last thing it named is gone.
+priv fn retarget_confirm_before_close(mut b: Body, idx: u64) {
+    if !b.confirm.open || idx >= b.vein_ids.len() { return }
+    let gone: u64 = b.vein_ids[idx]
+    match b.confirm.intent {
+        .Pane(id) => {
+            if id == gone {
+                b.confirm = ichor.confirm.Confirm {}
+                b.needs_redraw = true
+            }
+        },
+        .Tab(id) => {
+            if id != gone { return }
+            let tab: u64 = b.layout.tab(gone)
+            for vid in b.vein_ids {
+                if vid != gone && b.layout.tab(vid) == tab {
+                    b.confirm.intent = .Tab(vid)
+                    b.needs_redraw = true
+                    return
+                }
+            }
+            b.confirm = ichor.confirm.Confirm {}
+            b.needs_redraw = true
+        },
+        .Window => {},
+    }
+}
+
+/// Close every pane in the tab holding `id`.
+priv fn close_tab(
+    mut b: Body,
+    id: u64,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let tab: u64 = b.layout.tab(id)
+    let members: Vec<u64> = Vec.new<u64>()
+    for vid in b.vein_ids {
+        if b.layout.tab(vid) == tab { members.push(vid) }
+    }
+    for vid in members {
+        let idx: u64 = vein_index(b, vid)
+        if idx < b.veins.len() { clamp_vein_at(mut b, idx, true, mut cmds) }
+    }
+}
+
+/// Answer the pending question with yes, if `seq` still names it.
+///
+/// A press aimed at a request that has since been replaced is not an answer to
+/// the one that replaced it: `0` means "whatever is open", which is what the
+/// keyboard sends, since the keyboard can only ever be answering what is drawn.
+priv fn confirm_close_seq(
+    mut b: Body,
+    seq: u64,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if seq != 0u64 && seq != b.confirm.seq { return }
+    confirm_close(mut b, mut cmds)
+}
+
+/// Answer the pending question with no, if `seq` still names it.
+priv fn cancel_close_seq(mut b: Body, seq: u64, mut cmds: ui.Cmds<Signal>) {
+    if seq != 0u64 && seq != b.confirm.seq { return }
+    cancel_close(mut b, mut cmds)
+}
+
+/// Answer the pending question with yes.
+priv fn confirm_close(
+    mut b: Body,
+    mut cmds: ui.Cmds<Signal>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if !b.confirm.open { return }
+    let intent: ichor.confirm.Intent = b.confirm.intent
+    b.confirm = ichor.confirm.Confirm {}
+    b.needs_redraw = true
+    apply_close(mut b, intent, mut cmds)
+}
+
+/// Answer the pending question with no, changing nothing else.
+priv fn cancel_close(mut b: Body, mut cmds: ui.Cmds<Signal>) {
+    if !b.confirm.open { return }
+    b.confirm = ichor.confirm.Confirm {}
+    b.needs_redraw = true
+    cmds.focus(terminal_view_id())
+}
+
+/// Whether `mods` carries any modifier at all.
+///
+/// A destructive close is only ever answered by a bare key: `Cmd+Shift+Enter` is
+/// the zoom shortcut, and treating it as approval to stop someone's work would
+/// be the worst kind of surprise.
+priv fn any_modifier(mods: ui.Mods) -> bool {
+    mods.cmd || mods.ctrl || mods.opt || mods.shift
+}
+
+/// Handle one key press while the question is up. Returns `true` whenever the
+/// question is up, because every other key is swallowed: a question on screen
+/// must never be answered by the program underneath it.
+///
+/// Only a deliberate, bare, fresh press answers it. An auto-repeat from a key
+/// that was already held down when the question went up is not an answer, and
+/// the key that does answer is held until its release so neither its repeats nor
+/// its key-up reach the child afterwards.
+priv fn confirm_key(
+    mut b: Body,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    repeat: bool,
+    mut cmds: ui.Cmds<Signal>,
+) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if held_index(b, key) is .Some(at) {
+        // Swallow the auto-repeats of a press the panel already ate. A fresh
+        // press is the user's own again, so it releases the hold rather than
+        // risk a key that never works again after a lost key-up.
+        if repeat { return true }
+        let _ = b.held_keys.remove(at) ?? key
+    }
+    if !b.confirm.open { return false }
+    hold_key(mut b, key)
+    if repeat || any_modifier(mods) { return true }
+    if key is .Enter {
+        confirm_close(mut b, mut cmds)
+    } else if key is .Escape {
+        cancel_close(mut b, mut cmds)
+    }
+    true
+}
+
+/// Whether committed `text` belongs to the question rather than to the child.
+///
+/// Printable presses and their auto-repeats arrive as committed text, not as
+/// keys, so the hold has to be consulted here too: the panel ate the press, and
+/// the repeats that follow it are not the shell's either.
+priv fn confirm_text(mut b: Body, text: str) -> bool {
+    if b.confirm.open {
+        hold_text_key(mut b, text)
+        return true
+    }
+    let .Some(key) = single_key(text) else { return false }
+    held_index(b, key).is_some()
+}
+
+/// The key a committed string stands for, when it stands for exactly one.
+priv fn single_key(text: str) -> Option<ui.KeyIn> {
+    if text.is_empty() { return .None }
+    let scalar: u32 = std.text.scalar_at(text, 0u64)
+    if std.text.from_scalar(scalar) != text { return .None }
+    .Some(.Char { ch: scalar })
+}
+
+/// Hold the key that `text` stands for, when it stands for exactly one.
+///
+/// A printable press reaches the app as committed text rather than as a key, so
+/// there is no `ui.KeyIn` to hold -- but its release comes back as `.Char`, and a
+/// release with no press is a keyboard state no child can make sense of.
+priv fn hold_text_key(mut b: Body, text: str) {
+    if single_key(text) is .Some(key) { hold_key(mut b, key) }
+}
+
+/// Where `key` sits in the list of presses the panel swallowed, if it is there.
+priv fn held_index(b: Body, key: ui.KeyIn) -> Option<u64> {
+    for i in 0u64..b.held_keys.len() {
+        if b.held_keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Remember that the panel swallowed this press, so its repeats and its release
+/// are swallowed too, however long the user holds it.
+///
+/// Bounded, because the list only ever holds keys that are physically down: past
+/// `MAX_HELD_KEYS` the oldest is forgotten rather than grown without limit.
+priv fn hold_key(mut b: Body, key: ui.KeyIn) {
+    if held_index(b, key).is_some() { return }
+    if b.held_keys.len() >= MAX_HELD_KEYS {
+        let _ = b.held_keys.remove(0u64) ?? key
+    }
+    b.held_keys.push(key)
+}
+
+/// How many simultaneously held keys the panel tracks. Nobody holds nine.
+priv const MAX_HELD_KEYS: u64 = 8u64
+
+/// Handle one key release, swallowing the release of any key whose press the
+/// panel swallowed. Returns `true` when the release must not reach the child.
+///
+/// A shell in the Kitty keyboard protocol's event-reporting mode sees releases,
+/// and a release with no matching press — in another pane, after the question
+/// closed one — is a keyboard state the child cannot make sense of.
+priv fn confirm_key_up(mut b: Body, key: ui.KeyIn) -> bool {
+    if held_index(b, key) is .Some(at) {
+        let _ = b.held_keys.remove(at) ?? key
+        return true
+    }
+    b.confirm.open
+}
+
+/// Label of the tab a pending `.Tab` question would close, or `""` when the
+/// question is about something else or the tab has already gone.
+priv fn confirm_tab_label(b: Body) -> str {
+    let .Tab(id) = b.confirm.intent else { return "" }
+    let tab: u64 = b.layout.tab(id)
+    if tab >= b.layout.count() { return "" }
+    tab_label(b, tab)
+}
+
+/// Draw the pending close confirmation over the terminal: a scrim in the
+/// serum's recessed chrome, then a panel in its own colours. Keyboard first —
+/// the hint line names the two keys — with buttons for the pointer.
+priv fn draw_confirm(b: Body, mut v: ui.View<Signal>) {
+    if !b.confirm.open { return }
+
+    let fg_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.fg)
+    let buffy_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.buffy)
+    let venous_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.venous)
+    let deep_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.packed_deep)
+    let hover_ui: ui.Color = ui.Color.mix_srgb(venous_ui, fg_ui, 0.18f32)
+    let alpha: f32 = b.confirm.alpha(b.now_ns, b.marrow.motion)
+
+    // The window goes down to 240x160, where the roomy panel does not fit and a
+    // question whose buttons are off the bottom is no question at all. Below
+    // that the panel tightens up and drops the hint line, since the buttons say
+    // the same thing and the keys keep working either way.
+    let room: f32 = b.window_h - b.vein_bar_height()
+    let compact: bool = room < ichor.confirm.COMPACT_HEIGHT
+    let pad_x: f32 = if compact { 10.0f32 } else { 20.0f32 }
+    let pad_y: f32 = if compact { 8.0f32 } else { 18.0f32 }
+    let gap: f32 = if compact { 4.0f32 } else { 8.0f32 }
+    let title_pt: f32 = if compact { 12.0f32 } else { 15.0f32 }
+    let body_pt: f32 = if compact { 10.0f32 } else { 12.0f32 }
+
+    // One opacity over the whole subtree, composited as a single layer, so the
+    // scrim and the panel fade together instead of showing through each other.
+    let scrim_style: ui.StyleId = v.style(ui.Style {
+        bg: .Some(deep_ui.with_alpha(0.72f32)),
+        opacity: alpha,
+        group_opacity: true,
+        ..ui.Style.plain()
+    })
+    let panel_style: ui.StyleId = v.style(ui.Style {
+        bg: .Some(deep_ui),
+        border: .Some(venous_ui),
+        border_w: 1.0f32,
+        radius: 8.0f32,
+        pad: ui.Insets { left: pad_x, top: pad_y, right: pad_x, bottom: pad_y, specified: true },
+        shadow_blur: 24.0f32,
+        shadow_dy: 6.0f32,
+        shadow_alpha: 0.35f32,
+        ..ui.Style.plain()
+    })
+    let title_style: ui.StyleId = v.style(
+        ui.Style.plain().with_color(fg_ui).with_font(ui.Font.sized(title_pt, ui.FACE_SEMIBOLD)),
+    )
+    let detail_style: ui.StyleId = v.style(
+        ui.Style.plain().with_color(buffy_ui).with_font(ui.Font.sized(body_pt, ui.FACE_REGULAR)),
+    )
+    let hint_style: ui.StyleId = v.style(
+        ui.Style.plain().with_color(buffy_ui.with_alpha(0.75f32)).with_font(ui.Font.sized(11.0f32, ui.FACE_REGULAR)),
+    )
+    let confirm_style: ui.StyleId = v.style(
+        ui.Style.plain()
+            .with_bg(venous_ui)
+            .with_hover_bg(hover_ui)
+            .with_color(fg_ui)
+            .with_font(ui.Font.sized(body_pt, ui.FACE_SEMIBOLD))
+            .with_radius(5.0f32)
+            .with_pad_xy(if compact { 10.0f32 } else { 14.0f32 }, if compact { 3.0f32 } else { 5.0f32 }),
+    )
+    let cancel_style: ui.StyleId = v.style(
+        ui.Style.plain()
+            .with_hover_bg(hover_ui)
+            .with_color(buffy_ui)
+            .with_font(ui.Font.sized(body_pt, ui.FACE_REGULAR))
+            .with_radius(5.0f32)
+            .with_pad_xy(if compact { 10.0f32 } else { 14.0f32 }, if compact { 3.0f32 } else { 5.0f32 }),
+    )
+
+    v.stack("ichor_confirm", ui.Box { style: scrim_style, w: .Fill, h: .Fill }) { mut v =>
+        v.col("center", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+            v.col("panel", ui.Box {
+                style: panel_style, w: .Hug, h: .Hug, gap,
+                max_w: std.f32.min(420.0f32, std.f32.max(120.0f32, b.window_w - 16.0f32)),
+            }) { mut v =>
+                v.text("title", b.confirm.title(confirm_tab_label(b)), title_style)
+                v.text("detail", b.confirm.detail(), detail_style)
+                let seq: u64 = b.confirm.seq
+                v.row_at("actions", seq, ui.Box { w: .Fill, h: .Hug, gap: 8.0f32, justify: .End, align: .Center }) { mut v =>
+                    v.button_styled("cancel", "Cancel", cancel_style, Signal.CancelClose(seq))
+                    v.button_styled("confirm", b.confirm.verb(), confirm_style, Signal.ConfirmClose(seq))
+                }
+                if !compact { v.text("hint", b.confirm.hint(), hint_style) }
+            }
+        }
+    }
+}

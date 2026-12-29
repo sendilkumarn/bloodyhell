@@ -297,7 +297,7 @@ quietly.
 | `option_as_alt` | — | `none` | `none` (`false`), `left`, `right`, `both` (`true`) |
 | `tmux_path` | — | *(empty)* | Absolute path to a tmux executable for live sessions |
 | `save_session` | — | `false` | Save a local transcript and tab layout on clean window close |
-| `confirm_on_close` | `confirm_on_clamp` | `true` | Boolean: `true`/`yes`/`on`/`1` or `false`/`no`/`off`/`0` *(parsed and stored in `Marrow`; clamping a vein or closing a window currently completes immediately)* |
+| `confirm_on_close` | `confirm_on_clamp` | `true` | Boolean: `true`/`yes`/`on`/`1` or `false`/`no`/`off`/`0`. Ask before a close that would stop a running command — see [Closing something that is busy](#closing-something-that-is-busy) |
 | `motion` | — | `full` | `full` (systole, bleed, flush and clamp), `calm` (systole cursor beat only), `still` (no animation at all) |
 | `clipboard_write` | `osc52_write`, `transfusion_write` | `focused` | `deny` (aliases `never`, `off`, `false`, `none`), `focused` (aliases `focused_only`, `active`), `allow` (aliases `always`, `on`, `true`) — who may replace the system clipboard through `OSC 52`. Clipboard *reads* are always refused and have no setting. See [Clipboard Access](#clipboard-access-osc-52) |
 
@@ -406,7 +406,7 @@ auto-repeat.
 | `Cmd+1` through `Cmd+8` | `VeinAt` | No | Switches to the numbered tab, counting from the left. Missing positions do nothing |
 | `Cmd+9` | `LastVein` | No | Switches to the rightmost tab |
 | `Cmd+J` | `RecentVein` | No | Toggles between the current pane and the previously active pane if it is still open |
-| `Cmd+W` | `Clamp` | No | Closes the focused pane. Closing the last pane in a tab closes that tab. Closing the final tab quits |
+| `Cmd+W` | `Clamp` | No | Closes the focused pane, asking first if it is busy. Closing the last pane in a tab closes that tab. Closing the final tab quits |
 | `Cmd+Shift+]` (or `Cmd+Shift+}`) | `NextVein` | Yes | Switches to the next tab (wraps around) |
 | `Cmd+Shift+[` (or `Cmd+Shift+{`) | `PrevVein` | Yes | Switches to the previous tab (wraps around) |
 | `Cmd+=`, `Cmd++`, `Cmd+Shift+=`, `Cmd+Shift++` | `Dilate` | Yes | Increases font size by `1.0` pt (up to `256.0` pt) |
@@ -435,6 +435,70 @@ splits. Click a pane to focus it and drag a divider to resize adjacent panes.
 | `Cmd+W` | Close just the focused pane |
 | Tab `×` | Close the entire tab, including all its panes |
 
+### Closing something that is busy
+
+With `confirm_on_close = true` (the default), closing the focused pane
+(`Cmd+W`), closing a tab (the `×`) and closing the window all stop and ask when
+they would interrupt work. Nothing is asked when there is nothing to lose: a
+shell sitting at its prompt closes as quietly as it always did.
+
+**What counts as work.** One pane at a time, on either of two pieces of positive
+evidence:
+
+- **A command is running**, exactly as [shell
+  integration](#shell-integration-osc-133) reports it: from `OSC 133;C` (a
+  command started running) until the next `A`, `B` or `D` (a new prompt, a line
+  being read, or the command finishing). A missing `D` is not fatal — the next
+  prompt ends the command too. This is the only signal that sees a command which
+  prints nothing and leaves the screen alone, and it is read from the emulator's
+  own retained state, so a pane that floods its output cannot lose the mark and
+  be closed without a word.
+- **The alternate screen is active**, which `vim`, `less`, `htop` and friends
+  switch to and a shell at its prompt never does. This is all `ichor` has to go
+  on with no shell integration at all, and it still catches a full-screen program
+  whose `C` was lost to a flood of other output.
+
+Nothing else counts. `ichor` cannot see the process table from inside the
+emulator, so a pane on the primary screen with no shell integration is taken to
+be idle: a `make` running under a shell without integration closes without a
+question. Install shell integration if you want the exact rule; `ichor` would
+rather close quietly than ask every time.
+
+The decision is made on what the panes are doing at that instant: a close drains
+every pane's pending output first, so a command that has only just started still
+stops the close.
+
+Closing a tab or the window asks once, counting every busy pane in what would
+close. [With tmux enabled](#circulation), closing the window only detaches and
+every shell keeps running, so nothing is lost and nothing is asked; closing a
+pane or a tab stops its shell for real and still asks.
+
+A tab is named in the question, shortened to 28 columns, because the `×` of a
+tab you are not looking at closes work the panel is covering — and a title is the
+child's to choose, so it is never allowed to push the buttons off the window. The running count stays live: a command that
+finishes while the question is up stops being claimed. The question still waits
+until you answer it, even once nothing is running — a panel that closed itself
+would hand your next keystroke to a shell you were not looking at.
+
+| Key | Action |
+|---|---|
+| `Enter` | Close (or quit), stopping what is running |
+| `Esc` | Cancel and change nothing |
+
+Only a bare, fresh press counts: `Cmd+Shift+Enter` is the zoom shortcut, and an
+auto-repeat from a key you were already holding when the question appeared is
+not an answer. `Cancel` and `Close` buttons do the same with the pointer. While
+the question is up, no keystroke, paste or click reaches the shell underneath
+it — not even the release of the key that answered it, and a click on the vein
+bar hands the keyboard straight back to the question; output keeps arriving and
+keeps scrolling behind the panel. The panel is drawn in the active serum's
+colours, and under `motion = full` it fades in over `140 ms`; under `calm` and
+`still` it is simply there. In a window too short for the roomy layout it
+tightens up and drops the key hint, so the buttons are always reachable.
+
+Answering `Enter` on the window's question quits exactly as closing the window
+always did, session snapshot included. Cancelling writes nothing at all.
+
 ### Search
 
 Press `Cmd+F` to search the focused pane’s screen and scrollback, or
@@ -456,7 +520,7 @@ contain at least one character and cannot span rows.
 
 When your shell emits FinalTerm / OSC 133 semantic prompt marks (`A` prompt
 start, `B` command input start, `C` command execution / output start, `D;<code>`
-command finished), `ichor` enables three features:
+command finished), `ichor` enables four features:
 
 - **Prompt jumping** (`Cmd+Up` / `Cmd+Down`): jumps across prompt rows in the
   clot and clamps cleanly at the earliest prompt and live bottom.
@@ -469,9 +533,14 @@ command finished), `ichor` enables three features:
   `calm` and `still`. Under `motion = full`, the systole pulse also flatlines at
   its baseline alpha (`0.35`, no upstroke or dicrotic notch) for `600 ms` before
   resuming its normal beat.
+- **Exact close confirmation**: a pane is known to be busy between `C` and the
+  next `A`, `B` or `D`, so
+  [closing something that is busy](#closing-something-that-is-busy) also sees a
+  command that prints nothing, not only a program that takes over the screen.
 
-Shells without OSC 133 integration are unaffected: prompt jumping and
-select-last-output degrade to strict no-ops, and the cursor behaves normally.
+Shells without OSC 133 integration keep working: prompt jumping and
+select-last-output degrade to strict no-ops, the cursor behaves normally, and the
+close confirmation is left with the alternate screen as its only evidence.
 
 Mouse and vein bar interactions:
 
@@ -568,6 +637,10 @@ The core modules live in the package root.
     vt's graphics revisions, and placement-to-rectangle geometry.
   - [`perfuse_png.blood`](perfuse_png.blood) — `vt.KittyImage` decoding and the
     PNG reader behind `f=100`.
+- [`confirm.blood`](confirm.blood) (`ichor.confirm`) — the close confirmation:
+  the `work_to_lose` predicate over `vt`'s retained OSC 133 semantic region and
+  the alternate screen, the `Confirm` panel state and its text, plus the panel's
+  own drawing, focus trapping and key handling.
 - [`heart.blood`](heart.blood) (`ichor.heart`) — `Body`, `Signal`, `draw`, `on`,
   `shell`, and `run` integrating `ui.app.Runner`, multi-vein lifecycle, vein
   bar, host font metrics, clipboard sync and the `OSC 52` clipboard policy,
