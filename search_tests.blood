@@ -31,11 +31,12 @@ test "a match that has gone hands the selection to the side you were heading" {
     s.count = 3u64
     s.current = 1u64
 
+    let prior: Vec<u64> = s.group_ids()
     let .Some(m) = s.mark() else { assert false; return }
-    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64, alt: false, order: 0u64, prev_id: 0u64, next_id: 0u64 }
+    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64, alt: false, evicted: 0u64 }
 
     // Still there: an exact restore, and the caller goes on to advance.
-    assert s.restore(m, false)
+    assert s.restore(m, false, prior.view_of())
     assert s.current == 1u64
 
     // Overwritten. Going forward lands on the match after it; going back, on
@@ -43,9 +44,9 @@ test "a match that has gone hands the selection to the side you were heading" {
     s.groups.clear()
     s.groups.push(one_group(7u64, 2u64, 0u64, 80u64, [2u64, 9u64]))
     s.count = 2u64
-    assert !s.restore(m, false)
+    assert !s.restore(m, false, prior.view_of())
     assert s.current == 1u64
-    assert !s.restore(m, true)
+    assert !s.restore(m, true, prior.view_of())
     assert s.current == 0u64
 }
 
@@ -54,16 +55,17 @@ test "a vanished last match wraps rather than sticking to the end" {
     s.groups.push(one_group(7u64, 1u64, 0u64, 80u64, [2u64, 5u64]))
     s.count = 2u64
     s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
     let .Some(last) = s.mark() else { assert false; return }
 
     s.groups.clear()
     s.groups.push(one_group(7u64, 2u64, 0u64, 80u64, [2u64]))
     s.count = 1u64
     // Forward from the end wraps to the first match, as Enter always does.
-    assert !s.restore(last, false)
+    assert !s.restore(last, false, prior.view_of())
     assert s.current == 0u64
     // And backward from the end lands on the one before it.
-    assert !s.restore(last, true)
+    assert !s.restore(last, true, prior.view_of())
     assert s.current == 0u64
 }
 
@@ -72,6 +74,7 @@ test "coordinates from another width are not treated as the same place" {
     s.groups.push(one_group(7u64, 1u64, 0u64, 80u64, [4u64, 7u64]))
     s.count = 2u64
     s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
     let .Some(m) = s.mark() else { assert false; return }
 
     // The pane is narrowed: every wrapped row moves, so row 7 at 80 columns
@@ -80,7 +83,7 @@ test "coordinates from another width are not treated as the same place" {
     s.groups.clear()
     s.groups.push(one_group(7u64, 2u64, 0u64, 40u64, [7u64, 11u64]))
     s.count = 2u64
-    assert !s.restore(m, false)
+    assert !s.restore(m, false, prior.view_of())
     assert s.current == 0u64
 }
 
@@ -94,6 +97,7 @@ test "an evicted clot does not move the match the selection is on" {
     s.current = 1u64
 
     // The mark is a lifetime row: 100 rows already dropped, plus row 9.
+    let prior: Vec<u64> = s.group_ids()
     let .Some(m) = s.mark() else { assert false; return }
     assert m.lifetime_row == 109u64
 
@@ -105,7 +109,7 @@ test "an evicted clot does not move the match the selection is on" {
     s.groups.push(Results { id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, cols: 80u64, alt: false, matches: move after })
     s.count = 1u64
     s.current = 0u64
-    assert s.restore(m, false)
+    assert s.restore(m, false, prior.view_of())
     assert s.current == 0u64
 
     // Comparing raw absolute rows would have called row 3 "before" row 9 and
@@ -123,8 +127,9 @@ test "a closed pane keeps its place in the order, so both directions still work"
     s.groups[2].first = 2u64
     s.count = 3u64
     s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
     let .Some(m) = s.mark() else { assert false; return }
-    assert m.order == 1u64
+    assert m.id == 2u64
 
     // Pane B exits. Its match sat between A's and C's, and that is where the
     // selection belongs: forward reaches C, back reaches A. Treating the
@@ -134,9 +139,9 @@ test "a closed pane keeps its place in the order, so both directions still work"
     s.groups.push(one_group(3u64, 2u64, 0u64, 80u64, [0u64]))
     s.groups[1].first = 1u64
     s.count = 2u64
-    assert !s.restore(m, false)
+    assert !s.restore(m, false, prior.view_of())
     assert s.current == 1u64
-    assert !s.restore(m, true)
+    assert !s.restore(m, true, prior.view_of())
     assert s.current == 0u64
 }
 
@@ -145,6 +150,7 @@ test "the same row on the other screen is not the same match" {
     s.groups.push(one_group(5u64, 1u64, 0u64, 80u64, [2u64, 6u64]))
     s.count = 2u64
     s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
     let .Some(m) = s.mark() else { assert false; return }
     assert !m.alt
 
@@ -155,7 +161,57 @@ test "the same row on the other screen is not the same match" {
     s.groups.clear()
     s.groups.push(move alt)
     s.count = 1u64
-    assert !s.restore(m, false)
+    assert !s.restore(m, false, prior.view_of())
+}
+
+test "a tab closing takes several panes, and the selection still goes the right way" {
+    let s = Search {}
+    // Five panes, one match each: A B C D E, with B C D sharing a tab.
+    let ids: [u64; 5] = [1u64, 2u64, 3u64, 4u64, 5u64]
+    for id in ids {
+        let g = one_group(id, 1u64, 0u64, 80u64, [0u64])
+        g.first = s.count
+        s.groups.push(move g)
+        s.count += 1u64
+    }
+    s.current = 2u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.id == 3u64
+
+    // That whole tab closes. Both of C's neighbours go with it, so only the
+    // old pane order can say that what is left of "after C" is E.
+    s.groups.clear()
+    s.count = 0u64
+    let survivors: [u64; 2] = [1u64, 5u64]
+    for id in survivors {
+        let g = one_group(id, 2u64, 0u64, 80u64, [0u64])
+        g.first = s.count
+        s.groups.push(move g)
+        s.count += 1u64
+    }
+    assert !s.restore(m, false, prior.view_of())
+    assert s.current == 1u64
+    assert !s.restore(m, true, prior.view_of())
+    assert s.current == 0u64
+}
+
+test "a hard reset makes old row numbers meaningless" {
+    let s = Search {}
+    s.groups.push(one_group(9u64, 1u64, 40u64, 80u64, [2u64]))
+    s.count = 1u64
+    s.current = 0u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.evicted == 40u64
+
+    // `reset` replaces the screen and puts the eviction count back to zero
+    // at the same width. A match that lands on the old coordinates is new
+    // text, and treating it as the same one would skip it.
+    s.groups.clear()
+    s.groups.push(one_group(9u64, 2u64, 0u64, 80u64, [42u64]))
+    s.count = 1u64
+    assert !s.restore(m, false, prior.view_of())
 }
 
 namespace ichor.heart
