@@ -836,6 +836,229 @@ test "a new tab opens where the pane it was drawn from is, with no workspace set
     }
 }
 
+test "a background pane cannot write the clipboard, and clipboard_write decides whether the focused one can" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        // The default policy, stated out loud: this test is about what ships.
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        assert m.clipboard_write == .Focused
+
+        let front: vt.Terminal = ichor.vein.build_terminal(m, 4u64, 20u64)
+        let back: vt.Terminal = ichor.vein.build_terminal(m, 4u64, 20u64)
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move front, .None))
+        veins.push(ichor.vein.Vein.new(move back, .None))
+        let body: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        assert body.active_vein == 0u64 && body.focused
+
+        // What the user copied themselves, and is about to paste.
+        body.clipboard = "user-copied"
+        body.pending_clipboard_write = .None
+
+        // A build in a tab nobody is looking at tries to replace it.
+        body.veins[1].terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.clipboard == "user-copied"
+        assert body.pending_clipboard_write.is_none()
+        assert body.clipboard_writes_denied == 1u64
+
+        // Clearing from the background is refused too: wiping the clipboard
+        // costs the user their paste just as surely as replacing it.
+        body.veins[1].terminal.feed_str("\x1b]52;c;\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.clipboard == "user-copied"
+        assert body.pending_clipboard_write.is_none()
+        assert body.clipboard_writes_denied == 2u64
+
+        // The pane in front of the user is the honest case — a remote tmux
+        // copying while they watch — and it goes through.
+        body.veins[0].terminal.feed_str("\x1b]52;c;b3duZWQ=\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.clipboard == "owned"
+        assert body.pending_clipboard_write == .Some("owned")
+        assert body.clipboard_writes_denied == 2u64
+
+        // A window the user has switched away from has no focused pane at all.
+        body.pending_clipboard_write = .None
+        body.focused = false
+        body.veins[0].terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.clipboard == "owned"
+        assert body.pending_clipboard_write.is_none()
+        assert body.clipboard_writes_denied == 3u64
+        body.focused = true
+
+        // `deny` refuses the focused pane as well.
+        body.marrow.clipboard_write = .Deny
+        body.veins[0].terminal.feed_str("\x1b]52;c;ZGVuaWVk\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.clipboard == "owned"
+        assert body.pending_clipboard_write.is_none()
+        assert body.clipboard_writes_denied == 4u64
+
+        // `allow` is the escape hatch, and it really does let a background pane
+        // write — that is what the user asked for by setting it.
+        body.marrow.clipboard_write = .Allow
+        body.veins[1].terminal.feed_str("\x1b]52;c;YmFja2dyb3VuZA==\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.clipboard == "background"
+        assert body.pending_clipboard_write == .Some("background")
+        assert body.clipboard_writes_denied == 4u64
+
+        body.clamp_all()
+
+        // Four refusals, one line on stderr: the developer whose copy stopped
+        // working learns why, and a program looping on OSC 52 cannot drown out
+        // everything else ichor has to say.
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.split("refused an OSC 52 clipboard write").len() == 2u64
+        assert err.contains("clipboard_write = focused")
+        assert err.contains("set clipboard_write = allow")
+    }
+}
+
+test "an OSC 52 clipboard read is refused under every policy and nothing goes back to the child" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        // A live child so a reply would be visible: anything ichor writes to the
+        // PTY comes straight back through `cat` and lands in the grid.
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/cat",
+            motion: .Still,
+            ..ichor.marrow.Marrow.default()
+        }
+        let live: ichor.vein.Vein = ichor.vein.Vein.spawn(m, 6u64, 40u64)?
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(move live)
+        let body: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        body.clipboard = "a-password"
+
+        let policies: [ichor.marrow.ClipboardWrite; 3] = [.Deny, .Focused, .Allow]
+        let i: u64 = 0u64
+        while i < 3u64 {
+            body.marrow.clipboard_write = policies[i]
+            // Both terminators, and the primary selection as well as the
+            // clipboard: there is no spelling of the question we answer.
+            body.veins[0].terminal.feed_str("\x1b]52;c;?\x07")
+            body.veins[0].terminal.feed_str("\x1b]52;p;?\x1b\\")
+            on(mut body, Signal.Pump, mut cmds)
+            i += 1u64
+        }
+
+        // Any reply that did come back arrives as a clipboard *write*, so refuse
+        // writes from here on: one would then be unmissable on the counter,
+        // whatever it happened to contain.
+        body.marrow.clipboard_write = .Deny
+
+        // A barrier, not a guess: bytes reach the line discipline in the order
+        // they were written, so once this newline-terminated sentinel has come
+        // back out of the PTY, anything written before it has come back too.
+        // Had ichor answered a query, the reply would have arrived here ahead
+        // of the sentinel, and our own `vt` would have read it as the `OSC 52`
+        // write that it is — landing on the counters below.
+        assert body.veins[0].write(b"ichor-no-reply-sentinel\n").is_ok()
+        let seen_sentinel: bool = false
+        let deadline: u64 = std.perf.now_ns() + START_DEADLINE_NS
+        while !seen_sentinel && std.perf.now_ns() < deadline {
+            let _ = body.veins[0].pump_within(std.time.millis(20i64))
+            let row: u64 = 0u64
+            while row < body.veins[0].terminal.rows() {
+                if body.veins[0].terminal.row_text(row).contains("ichor-no-reply-sentinel") {
+                    seen_sentinel = true
+                }
+                row += 1u64
+            }
+        }
+        assert seen_sentinel
+        on(mut body, Signal.Pump, mut cmds)
+
+        // Refused, counted, and never mistaken for a write: a reply coming back
+        // through the child would have shown up as a `Set` and moved these.
+        assert body.clipboard_reads_denied == 6u64
+        assert body.clipboard_writes_denied == 0u64
+        assert body.clipboard == "a-password"
+        assert body.pending_clipboard_write.is_none()
+
+        // And nothing resembling a reply is anywhere in the grid either, by
+        // echo or by the child, printable or escaped.
+        let seen: str = ""
+        let r: u64 = 0u64
+        while r < body.veins[0].terminal.rows() {
+            seen = seen.concat(body.veins[0].terminal.row_text(r))
+            r += 1u64
+        }
+        // `YS1wYXNzd29yZA==` is "a-password" in base64 — the shape a reply takes.
+        assert !seen.contains("YS1wYXNzd29yZA==")
+        assert !seen.contains("a-password")
+        assert !seen.contains("52;")
+
+        body.clamp_all()
+
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.split("refused an OSC 52 clipboard read").len() == 2u64
+        assert err.contains("never reports the clipboard to a child process")
+    }
+}
+
+test "a pane promoted by its neighbour dying does not get the write it queued while hidden" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        // `pump_all` clamps a flatlined vein in the middle of its own loop,
+        // which promotes a neighbour to active and shifts every index after it.
+        // The pane behind the dying one must still be judged as the background
+        // pane it was when it asked, not as the active pane it has just become.
+        let args: Vec<str> = Vec.new<str>()
+        args.push("dying")
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/echo",
+            shell_args: move args,
+            motion: .Still,
+            ..ichor.marrow.Marrow.default()
+        }
+        assert m.clipboard_write == .Focused
+
+        let dying: ichor.vein.Vein = ichor.vein.Vein.spawn(m, 4u64, 24u64)?
+        let hidden: vt.Terminal = ichor.vein.build_terminal(m, 4u64, 24u64)
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(move dying)
+        veins.push(ichor.vein.Vein.new(move hidden, .None))
+        let body: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        assert body.active_vein == 0u64 && body.focused
+        body.clipboard = "user-copied"
+        body.pending_clipboard_write = .None
+
+        // Wait out here for `/bin/echo` to be gone, so the single pump below is
+        // the one that both clamps it and drains the pane behind it. A write
+        // refused by the PTY is how a dead child looks from outside the vein.
+        let gone: bool = false
+        let deadline: u64 = std.perf.now_ns() + START_DEADLINE_NS
+        while !gone && std.perf.now_ns() < deadline {
+            let _ = body.veins[0].pump_within(std.time.millis(20i64))
+            if body.veins[0].write(b"probe") == .Err(.BrokenPipe) { gone = true }
+        }
+        assert gone
+
+        // Queued while still hidden, drained after the promotion.
+        body.veins[1].terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
+        on(mut body, Signal.Pump, mut cmds)
+
+        assert body.veins.len() == 1u64
+        assert body.active_vein == 0u64
+        assert body.clipboard == "user-copied"
+        assert body.pending_clipboard_write.is_none()
+        assert body.clipboard_writes_denied == 1u64
+
+        // The promotion is not permanent punishment: the next pump judges the
+        // pane by where it is now, and the user can see it now.
+        body.veins[0].terminal.feed_str("\x1b]52;c;b3duZWQ=\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.clipboard == "owned"
+        assert body.clipboard_writes_denied == 1u64
+
+        body.clamp_all()
+    }
+}
+
 /// Up to `want` bytes of newline-terminated text, in whole 64-byte lines.
 priv fn paste_text(want: u64) -> str {
     let unit: str = "ichor-paste-filler-line-0123456789abcdefghijklmnopqrstuvwxyz-01\n"

@@ -33,6 +33,22 @@ pub const MAX_FLUSH_BYTES: u64 = 262144u64
 /// on every small write would make draining a large paste quadratic.
 priv const OUTBOX_COMPACT_BYTES: u64 = 65536u64
 
+/// How many interrupted reads in a row `pump_within` retries before it leaves
+/// the rest of the output to the next pump. A signal arriving mid-read is
+/// ordinary and the retry is nearly free, but the bound is what keeps a signal
+/// storm from spinning one pane's read loop for the whole frame.
+pub const MAX_READ_RETRIES: u64 = 4u64
+
+/// How many consecutive failed reads a vein tolerates before its output is
+/// declared over. A read that fails once and then succeeds says nothing about
+/// the child, so a single unexplained failure must not end a pane that is
+/// still alive; a failure that repeats this many times without one successful
+/// read in between is no longer transient. Interrupted reads are counted into
+/// the same run deliberately: an interrupt alone never ends a vein, but this
+/// many reads in a row that carried nothing, for any mix of reasons, is not a
+/// PTY anyone is still talking to.
+pub const MAX_READ_FAILURES: u64 = 8u64
+
 /// Clipboard transfusion requested by the child via `OSC 52`.
 @derive(Eq, Show)
 pub enum ClipboardRequest {
@@ -41,7 +57,12 @@ pub enum ClipboardRequest {
     /// Explicitly clear the named clipboard selection (`OSC 52;Pc;`).
     Clear { selection: str },
     /// Query the named clipboard selection (`OSC 52;Pc;?`), preserving the
-    /// OSC terminator (`Bel` or `St`) for formatting any reply.
+    /// OSC terminator (`Bel` or `St`) in case a reply is ever formatted.
+    ///
+    /// Ichor never formats one: `ichor.heart` refuses every clipboard read,
+    /// because a reply would hand whatever the user last copied to whatever
+    /// printed the query. The terminator is carried anyway so the vein reports
+    /// the request faithfully and the policy lives in one place.
     Query { selection: str, terminator: vt.OscTerminator },
 }
 
@@ -95,6 +116,20 @@ priv struct Outbox {
     head: u64,
 }
 
+/// Why a vein stopped carrying output, recorded so a pane that goes quiet can
+/// say what silenced it instead of merely looking frozen.
+@derive(Copy, Eq, Show)
+pub enum Occlusion {
+    /// The vein was built with no PTY attached, so it never carried anything.
+    Detached,
+    /// The child closed its end of the PTY: a read returned zero bytes, or the
+    /// PTY reports EOF.
+    Hangup,
+    /// Reads kept failing with `kind` until `MAX_READ_FAILURES` of them had run
+    /// together, or failed with a kind no later read can recover from.
+    ReadFailed(std.sys.IoKind),
+}
+
 /// Live terminal vessel bridging one `pty.Pty` and one `vt.Terminal`.
 ///
 /// Structurally linear because it owns an `Option<pty.Pty>`: consume with
@@ -109,6 +144,8 @@ pub struct Vein {
     priv exit_status: Option<pty.ExitStatus>,
     priv exit_emitted: bool,
     priv eof: bool,
+    priv read_failures: u64,
+    priv occluded_by: Option<Occlusion>,
 }
 
 /// Clamp `(rows, cols)` into `vt.Terminal`'s valid grid bounds (`1..=4096`).
@@ -481,6 +518,8 @@ pub fn Vein.new(move terminal: vt.Terminal, move child: Option<pty.Pty>) -> Vein
         exit_status: .None,
         exit_emitted: false,
         eof: !has_pty,
+        read_failures: 0u64,
+        occluded_by: if has_pty { .None } else { .Some(.Detached) },
     }
     if v.pty is .Some(p) {
         set_nonblocking(p)
@@ -488,11 +527,101 @@ pub fn Vein.new(move terminal: vt.Terminal, move child: Option<pty.Pty>) -> Vein
     move v
 }
 
+/// Why this vein stopped carrying output, or `.None` while it still flows.
+pub fn Vein.occlusion(v: Vein) -> Option<Occlusion> {
+    v.occluded_by
+}
+
 /// Pollable OS handle for the PTY master if attached.
 pub fn Vein.wait_handle(v: Vein) -> Option<pty.WaitHandle> {
     match v.pty {
         .Some(p) => .Some(p.wait_handle()),
         .None => .None,
+    }
+}
+
+/// What `Vein.pump_within` should do about a PTY read that failed.
+@derive(Copy, Eq, Show)
+pub enum ReadVerdict {
+    /// Read again straight away: the call was interrupted, the child was not.
+    Retry,
+    /// Stop reading for this pump and try again on the next one. The vein stays
+    /// alive, so a pane whose read failed once still catches up a frame later.
+    Quiet,
+    /// The vein's output is over and it should be marked finished.
+    Ended,
+}
+
+/// Decide what a failed PTY read means, given how many reads in a row have now
+/// failed (this one included, as `next_failure_count` counts them).
+///
+/// This is the whole read-error policy, kept pure and apart from
+/// `Vein.pump_within` so it can be checked against every `std.sys.IoKind`
+/// without a live child on the other end of a PTY.
+pub fn read_verdict(kind: std.sys.IoKind, consecutive_failures: u64) -> ReadVerdict {
+    if is_idle_read_error(kind) {
+        return .Quiet
+    }
+    // A signal interrupting the read says nothing at all about the child, so it
+    // is never terminal however often it happens; it is bounded only so the
+    // retries cannot outlast the caller's frame.
+    if kind.is_interrupted() {
+        return if consecutive_failures <= MAX_READ_RETRIES { .Retry } else { .Quiet }
+    }
+    if is_terminal_read_error(kind) {
+        return .Ended
+    }
+    // Anything else is a kind a PTY master is not supposed to raise. Retrying it
+    // immediately would spin, and believing it the first time would freeze a
+    // live pane, so the vein goes quiet until the failures have repeated.
+    if consecutive_failures >= MAX_READ_FAILURES {
+        .Ended
+    } else {
+        .Quiet
+    }
+}
+
+/// True when `kind` reports that nothing was ready to read rather than that
+/// reading failed: `pty.Pty.read_within` raises `TimedOut` when its timeout
+/// expires, and `WouldBlock` when a non-blocking master has nothing buffered.
+priv fn is_idle_read_error(kind: std.sys.IoKind) -> bool {
+    kind is .TimedOut | .WouldBlock
+}
+
+/// True when no later read can succeed either, so waiting out `MAX_READ_FAILURES`
+/// of them would only hold a finished pane open.
+priv fn is_terminal_read_error(kind: std.sys.IoKind) -> bool {
+    match kind {
+        // The other end of the PTY is gone; the master will never carry bytes
+        // again, which is exactly the EOF the vein is looking for.
+        .BrokenPipe => true,
+        // The stream ended inside the read, with nothing behind it to re-read.
+        .UnexpectedEof => true,
+        .Other { code } => {
+            // `EBADF`: the descriptor is closed or not ours, so every later read
+            // fails the same way. `EIO`: the hangup a PTY master reports in place
+            // of a zero-length read - `pty.Pty.read_within` already translates it
+            // into EOF for us, and this arm keeps the meaning if that ever stops
+            // being true.
+            code == std.os.EBADF || code == std.os.EIO
+        },
+        _ => false,
+    }
+}
+
+/// The count of consecutive failed reads after one failed with `kind`. An idle
+/// PTY leaves the count alone: a pane that waits out its timeout all day has
+/// not failed once, and counting those waits would make the next real failure
+/// look like the end of a long run.
+priv fn next_failure_count(kind: std.sys.IoKind, consecutive_failures: u64) -> u64 {
+    if is_idle_read_error(kind) {
+        consecutive_failures
+    } else if consecutive_failures >= MAX_READ_FAILURES {
+        // Held at the threshold rather than counted up forever, so a vein that
+        // is never pumped again cannot wrap the counter.
+        consecutive_failures
+    } else {
+        consecutive_failures + 1u64
     }
 }
 
@@ -506,6 +635,9 @@ pub fn Vein.pump(mut v: Vein) -> u64 needs { pty.PtySys, std.os.Libc } {
 /// Wait at most `timeout` for the first chunk of PTY output, then drain any
 /// immediately available bytes (up to `MAX_PUMP_BYTES`) and feed them into
 /// `v.terminal`. Returns total bytes moved; never traps on EOF or dead/closed PTY.
+/// A read that fails goes through `read_verdict` instead of being taken for EOF,
+/// so a transient failure costs this pump its bytes rather than costing the pane
+/// the rest of its output; `Vein.occlusion` reports whatever did end a vein.
 pub fn Vein.pump_within(
     mut v: Vein,
     timeout: std.time.Duration,
@@ -529,27 +661,42 @@ pub fn Vein.pump_within(
                     .Bytes(n)
                 }
             } catch {
-                std.sys.IoError { kind, .. } => {
-                    if kind is .TimedOut | .WouldBlock {
-                        .Quiet
-                    } else {
-                        .Eof
-                    }
-                },
+                std.sys.IoError { kind, .. } => .Failed(kind),
             }
             match outcome {
                 .Bytes(n) => {
                     v.terminal.feed(v.read_buf.view_of())
                     v.read_buf.clear()
                     total += n
+                    // The child is plainly alive, so whatever failed before it
+                    // was transient and the run of failures starts over.
+                    v.read_failures = 0u64
                     step_timeout = std.time.nanos(0u64)
-                },
-                .Quiet => {
-                    break
                 },
                 .Eof => {
                     v.eof = true
+                    v.occluded_by = first_occlusion(v.occluded_by, .Hangup)
                     break
+                },
+                .Failed(kind) => {
+                    v.read_failures = next_failure_count(kind, v.read_failures)
+                    match read_verdict(kind, v.read_failures) {
+                        .Retry => {
+                            // The caller's timeout is a budget for the whole
+                            // pump, not for each attempt, so the retry polls
+                            // what the interrupted read was about to hand over
+                            // instead of buying a second wait.
+                            step_timeout = std.time.nanos(0u64)
+                        },
+                        .Quiet => {
+                            break
+                        },
+                        .Ended => {
+                            v.eof = true
+                            v.occluded_by = first_occlusion(v.occluded_by, .ReadFailed(kind))
+                            break
+                        },
+                    }
                 },
             }
         }
@@ -557,6 +704,7 @@ pub fn Vein.pump_within(
 
     if p.is_eof() {
         v.eof = true
+        v.occluded_by = first_occlusion(v.occluded_by, .Hangup)
     }
     if v.exit_status.is_none() {
         if p.try_wait() is .Some(status) {
@@ -786,8 +934,20 @@ pub fn Vein.close(move v: Vein) -> pty.ExitStatus needs { pty.PtySys, std.os.Lib
 @derive(Copy)
 priv enum ReadStep {
     Bytes(u64),
-    Quiet,
     Eof,
+    Failed(std.sys.IoKind),
+}
+
+/// The occlusion to record once `reason` has ended a vein, keeping whichever
+/// reason got there first: a vein ended by a read failure also sees the PTY at
+/// EOF on the very next check, and that plain hangup must not paper over what
+/// actually happened.
+priv fn first_occlusion(current: Option<Occlusion>, reason: Occlusion) -> Option<Occlusion> {
+    if current.is_some() {
+        current
+    } else {
+        .Some(reason)
+    }
 }
 
 priv fn Outbox.new() -> Outbox {
@@ -871,6 +1031,7 @@ priv fn Vein.write_barrier(mut v: Vein) -> Option<WriteError> needs { pty.PtySys
     let .Some(p) = opt_pty else {
         v.pty = .None
         v.outbox.clear()
+        v.occluded_by = first_occlusion(v.occluded_by, .Detached)
         return .Some(.Closed)
     }
 
@@ -881,6 +1042,7 @@ priv fn Vein.write_barrier(mut v: Vein) -> Option<WriteError> needs { pty.PtySys
         .Some(.BrokenPipe)
     } else if v.eof || p.is_eof() {
         v.eof = true
+        v.occluded_by = first_occlusion(v.occluded_by, .Hangup)
         .Some(.BrokenPipe)
     } else {
         .None
@@ -1051,6 +1213,11 @@ priv fn translate_osc_ext(move ext: vt.OscExtEvent, mut out_symptoms: Vec<Sympto
                 },
             }
         },
+        // Everything else here is reported by `vt` and not yet acted on. That
+        // includes `OSC 5522`, the Kitty multi-MIME clipboard protocol: it does
+        // not become a `Transfusion`, so it is not a second road to the system
+        // clipboard that would walk around `marrow.clipboard_write`. Wiring it
+        // up later means giving it the same policy, not a new one.
         _ => {},
     }
 }
@@ -1234,6 +1401,127 @@ test "resize_terminal keeps terminal size, pixel size, and WinSize in sync" {
     }
 }
 
+test "read_verdict classifies every IoKind both on a first failure and on a run" {
+    // Every `std.sys.IoKind` variant appears here, so a read failure can never
+    // reach `pump_within` without this test having said what it should mean.
+    // The columns are the verdict on the first consecutive failure and the
+    // verdict once `MAX_READ_FAILURES` of them have run together.
+    let table: Vec<(std.sys.IoKind, ReadVerdict, ReadVerdict)> =
+        Vec.new<(std.sys.IoKind, ReadVerdict, ReadVerdict)>()
+
+    // Nothing was ready: not a failure, and never fatal however long it lasts.
+    table.push((.TimedOut, .Quiet, .Quiet))
+    table.push((.WouldBlock, .Quiet, .Quiet))
+
+    // Interrupted: retried while the retries stay bounded, never terminal.
+    table.push((.Other { code: std.os.EINTR }, .Retry, .Quiet))
+
+    // The read can never succeed again, so the vein ends on the spot.
+    table.push((.BrokenPipe, .Ended, .Ended))
+    table.push((.UnexpectedEof, .Ended, .Ended))
+    table.push((.Other { code: std.os.EBADF }, .Ended, .Ended))
+    table.push((.Other { code: std.os.EIO }, .Ended, .Ended))
+
+    // Kinds a PTY master has no business raising: tolerated once, ended only
+    // after they have repeated without a single successful read in between.
+    table.push((.NotFound, .Quiet, .Ended))
+    table.push((.Denied, .Quiet, .Ended))
+    table.push((.Exists, .Quiet, .Ended))
+    table.push((.NotDir, .Quiet, .Ended))
+    table.push((.IsDir, .Quiet, .Ended))
+    table.push((.Invalid, .Quiet, .Ended))
+    table.push((.NotEmpty, .Quiet, .Ended))
+    table.push((.NotPermitted, .Quiet, .Ended))
+    table.push((.Other { code: std.os.ENOMEM }, .Quiet, .Ended))
+    table.push((.Other { code: std.os.ENOTTY }, .Quiet, .Ended))
+
+    for row in table {
+        assert read_verdict(row.0, 1u64) == row.1
+        assert read_verdict(row.0, MAX_READ_FAILURES) == row.2
+    }
+    assert table.len() == 17u64
+}
+
+test "read_verdict retries an interrupted read up to MAX_READ_RETRIES and never ends on one" {
+    let eintr: std.sys.IoKind = .Other { code: std.os.EINTR }
+    assert eintr.is_interrupted()
+
+    // Every attempt inside the bound retries, including the first.
+    for n in 1u64..=MAX_READ_RETRIES {
+        assert read_verdict(eintr, n) == .Retry
+    }
+
+    // Past the bound a signal storm stops costing retries, and still never
+    // costs the pane: the next pump reads again from a live child.
+    assert read_verdict(eintr, MAX_READ_RETRIES + 1u64) == .Quiet
+    assert read_verdict(eintr, MAX_READ_FAILURES) == .Quiet
+    assert read_verdict(eintr, MAX_READ_FAILURES * 1000u64) == .Quiet
+}
+
+test "read_verdict ends an unexpected failure only once MAX_READ_FAILURES have run together" {
+    let kind: std.sys.IoKind = .Invalid
+
+    // One unexplained failure must never be a permanent EOF: that is the bug
+    // this policy exists to stop.
+    assert read_verdict(kind, 1u64) == .Quiet
+    for n in 1u64..MAX_READ_FAILURES {
+        assert read_verdict(kind, n) == .Quiet
+    }
+    assert read_verdict(kind, MAX_READ_FAILURES) == .Ended
+    assert read_verdict(kind, MAX_READ_FAILURES + 1u64) == .Ended
+}
+
+test "next_failure_count counts real failures, holds at the threshold, and ignores an idle PTY" {
+    // Waiting out a timeout is not a failure, so an idle pane never walks the
+    // counter toward the threshold.
+    assert next_failure_count(.TimedOut, 0u64) == 0u64
+    assert next_failure_count(.TimedOut, 3u64) == 3u64
+    assert next_failure_count(.WouldBlock, 3u64) == 3u64
+
+    assert next_failure_count(.Invalid, 0u64) == 1u64
+    assert next_failure_count(.Other { code: std.os.EINTR }, 1u64) == 2u64
+    assert next_failure_count(.BrokenPipe, 6u64) == 7u64
+
+    // The count stops at the threshold rather than running away.
+    assert next_failure_count(.Invalid, MAX_READ_FAILURES) == MAX_READ_FAILURES
+    assert next_failure_count(.Invalid, MAX_READ_FAILURES + 5u64) == MAX_READ_FAILURES + 5u64
+}
+
+test "a successful read between failures keeps a vein alive forever" {
+    // Replays what `pump_within` does with its counter: count the failure,
+    // ask for a verdict, and reset the count whenever a read returns bytes.
+    let kind: std.sys.IoKind = .Other { code: std.os.ENOMEM }
+    let failures: u64 = 0u64
+    let verdict: ReadVerdict = .Quiet
+
+    // Twice as many failures as the threshold, with one good read after each.
+    for _ in 0u64..(MAX_READ_FAILURES * 2u64) {
+        failures = next_failure_count(kind, failures)
+        verdict = read_verdict(kind, failures)
+        assert verdict == .Quiet
+        assert failures == 1u64
+        failures = 0u64 // a read returned bytes
+    }
+
+    // The same failure, uninterrupted this time, does end the vein.
+    for _ in 0u64..MAX_READ_FAILURES {
+        failures = next_failure_count(kind, failures)
+        verdict = read_verdict(kind, failures)
+    }
+    assert failures == MAX_READ_FAILURES
+    assert verdict == .Ended
+}
+
+test "first_occlusion keeps the reason that ended a vein first" {
+    assert first_occlusion(.None, .Hangup) == .Some(.Hangup)
+
+    // A vein ended by a read failure sees the PTY at EOF on the next check,
+    // and must still report the failure rather than a bare hangup.
+    let failed: Occlusion = .ReadFailed(.Other { code: std.os.ENOMEM })
+    assert first_occlusion(.Some(failed), .Hangup) == .Some(failed)
+    assert first_occlusion(.Some(.Detached), .Hangup) == .Some(.Detached)
+}
+
 test "detached vein survives write, pump, resize, drain, and close without trapping" {
     provide { pty.PtySys, std.os.Libc } {
         let term: vt.Terminal = build_terminal(ichor.marrow.Marrow.default(), 24u64, 80u64)
@@ -1241,6 +1529,7 @@ test "detached vein survives write, pump, resize, drain, and close without trapp
 
         assert v.pty.is_none()
         assert v.eof
+        assert v.occlusion() == .Some(.Detached)
         assert v.exit_status.is_none()
         assert v.wait_handle().is_none()
         assert v.terminal.size() == vt.GridSize { rows: 24u64, cols: 80u64 }
@@ -1301,6 +1590,7 @@ test "spawn /bin/echo pumps output, emits Flatline once, and survives post-exit 
 
         assert total > 0u64
         assert v.eof
+        assert v.occlusion() == .Some(.Hangup)
         assert v.terminal.row_text(0u64).contains("ichor-echo-ok")
 
         let symptoms: Vec<Symptom> = v.drain()
@@ -1332,6 +1622,7 @@ test "spawn /bin/cat round-trips write, pump, resize, and close" {
 
         let v: Vein = Vein.spawn(m, 24u64, 80u64)?
         assert v.pty.is_some() && v.exit_status.is_none()
+        assert v.occlusion().is_none()
         assert v.wait_handle().is_some()
 
         // Resize live PTY and Terminal together.
@@ -1344,6 +1635,11 @@ test "spawn /bin/cat round-trips write, pump, resize, and close" {
         let written: Result<u64, WriteError> = v.write(b"ping\n")
         assert written == .Ok(5u64)
 
+        // Stand the vein one failure short of the threshold: the echoed bytes
+        // below must put the run back to zero, or a pane that fails now and
+        // then would still reach `MAX_READ_FAILURES` and freeze eventually.
+        v.read_failures = MAX_READ_FAILURES - 1u64
+
         let seen: bool = false
         let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
         while !seen && std.perf.now_ns() < deadline {
@@ -1353,6 +1649,8 @@ test "spawn /bin/cat round-trips write, pump, resize, and close" {
             }
         }
         assert seen
+        assert v.read_failures == 0u64
+        assert v.occlusion().is_none()
 
         let final_status: pty.ExitStatus = v.close()
         assert !final_status.is_success()

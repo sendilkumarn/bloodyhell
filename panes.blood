@@ -232,9 +232,16 @@ pub fn Layout.drag(mut l: Layout, d: Divider, x: f32, y: f32) {
 
 /// Choose the nearest facing edge with perpendicular overlap. Break ties
 /// by distance between centers, then by tree order.
-pub fn Layout.neighbor(l: Layout, id: u64, dx: i64, dy: i64) -> u64 {
+///
+/// `w` and `h` must be the size the panes are actually laid out at. Dividers
+/// are a fixed six points wide, so adjacency at some invented size is not
+/// adjacency on screen: at 10,000 points a divider is a rounding error, while
+/// at 600 it is enough to separate two panes whose split ratios differ by half
+/// a percent. Answering from the real frame is the only way the result matches
+/// what the eye sees.
+pub fn Layout.neighbor(l: Layout, id: u64, dx: i64, dy: i64, w: f32, h: f32) -> u64 {
     if (dx == 0i64) == (dy == 0i64) { return id }
-    let f = layout_frame(l, id, 10000.0f32, 10000.0f32, false)
+    let f = layout_frame(l, id, w, h, false)
     let best = id
     let distance = 20000.0f32
     let offset = 20000.0f32

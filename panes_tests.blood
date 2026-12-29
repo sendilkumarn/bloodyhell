@@ -21,11 +21,11 @@ test "panes nested splits hit test and directional focus stay in one tab" {
     assert f.hit(406.0f32, 299.0f32) == 30u64
     assert f.hit(406.0f32, 306.0f32) == 40u64
     assert f.hit(806.0f32, 306.0f32) == 0u64
-    assert l.neighbor(10u64, 1i64, 0i64) == 30u64
-    assert l.neighbor(30u64, 0i64, 1i64) == 40u64
-    assert l.neighbor(40u64, 0i64, -1i64) == 30u64
-    assert l.neighbor(40u64, -1i64, 0i64) == 10u64
-    assert l.neighbor(40u64, 1i64, 0i64) == 40u64
+    assert l.neighbor(10u64, 1i64, 0i64, 806.0f32, 606.0f32) == 30u64
+    assert l.neighbor(30u64, 0i64, 1i64, 806.0f32, 606.0f32) == 40u64
+    assert l.neighbor(40u64, 0i64, -1i64, 806.0f32, 606.0f32) == 30u64
+    assert l.neighbor(40u64, -1i64, 0i64, 806.0f32, 606.0f32) == 10u64
+    assert l.neighbor(40u64, 1i64, 0i64, 806.0f32, 606.0f32) == 40u64
     l.focus(30u64)
     l.toggle(30u64)
     assert l.maximized(30u64)
@@ -76,4 +76,87 @@ test "panes closing promotes only the sibling subtree and preserves tab order" {
     assert l.tab(20u64) == 0u64
     assert l.close(20u64) == 0u64
     assert l.count() == 0u64
+}
+
+/// The rectangle `id` occupies in `f`, or a zero rect when it is not there.
+priv fn rect_of(f: Frame, id: u64) -> Rect {
+    for p in f.panes {
+        if p.id == id { return p.rect }
+    }
+    Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+}
+
+priv fn overlaps_perpendicular(a: Rect, b: Rect, horizontal: bool) -> bool {
+    if horizontal {
+        !(a.y >= b.y + b.h || b.y >= a.y + a.h)
+    } else {
+        !(a.x >= b.x + b.w || b.x >= a.x + a.w)
+    }
+}
+
+/// Drive the divider belonging to `node` to `ratio` thousandths, the way a
+/// person dragging it would. `Layout.drag` is the only way to set a ratio.
+priv fn drag_ratio(mut l: Layout, id: u64, w: f32, h: f32, node: u64, ratio: f32) {
+    let f = l.frame(id, w, h)
+    for d in f.dividers {
+        if d.node != node { continue }
+        let gap = if d.side_by_side { d.rect.w } else { d.rect.h }
+        let span = if d.side_by_side { d.bounds.w } else { d.bounds.h }
+        let pos = ratio * (span - gap) / 1000.0f32 + gap * 0.5f32
+        if d.side_by_side {
+            l.drag(d, d.bounds.x + pos, d.bounds.y)
+        } else {
+            l.drag(d, d.bounds.x, d.bounds.y + pos)
+        }
+    }
+}
+
+/// Two columns of three panes whose splits differ by half a percent, which is
+/// less than a divider is thick. Left: 1 over 4 over 3, the first split at
+/// 80% of the upper half. Right: 2 over 5 over 6, split at 49.5% then 10%.
+priv fn near_miss(w: f32, h: f32) -> Layout {
+    let l = Layout.new()
+    l.add(1u64)
+    l.split(1u64, 2u64, true)
+    l.split(1u64, 3u64, false)
+    l.split(1u64, 4u64, false)
+    l.split(2u64, 5u64, false)
+    l.split(5u64, 6u64, false)
+    drag_ratio(mut l, 1u64, w, h, 2u64, 800.0f32)
+    drag_ratio(mut l, 1u64, w, h, 6u64, 495.0f32)
+    drag_ratio(mut l, 1u64, w, h, 8u64, 100.0f32)
+    l
+}
+
+test "directional focus answers from the frame the panes are drawn at" {
+    let w: f32 = 600.0f32
+    let h: f32 = 600.0f32
+    let l = near_miss(w, h)
+    let f = l.frame(1u64, w, h)
+
+    // The middle-left pane ends just above where the middle-right pane begins:
+    // 297.0 against 300.03, a gap no wider than the divider between columns.
+    let middle_left = rect_of(f, 4u64)
+    let middle_right = rect_of(f, 5u64)
+    assert middle_left.y + middle_left.h < middle_right.y
+    assert !overlaps_perpendicular(middle_left, middle_right, true)
+
+    // So moving right from the middle-left pane lands on the upper-right one,
+    // which is the pane actually facing it. Measured at 10,000 points, where
+    // the same divider is a rounding error, these two would overlap and the
+    // middle-right pane would win.
+    assert l.neighbor(4u64, 1i64, 0i64, w, h) == 2u64
+
+    // Whatever the layout, the pane we land on must be one the eye would call
+    // adjacent: it has to share some span across the direction we moved.
+    let ids: [u64; 6] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64]
+    let dirs: [(i64, i64); 4] = [(1i64, 0i64), (-1i64, 0i64), (0i64, 1i64), (0i64, -1i64)]
+    for id in ids {
+        for dir in dirs {
+            let (dx, dy) = dir
+            let got = l.neighbor(id, dx, dy, w, h)
+            if got == id { continue }
+            assert overlaps_perpendicular(rect_of(f, id), rect_of(f, got), dx != 0i64)
+        }
+    }
 }
