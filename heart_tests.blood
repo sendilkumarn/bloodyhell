@@ -556,10 +556,13 @@ test "recovery opens fresh shells in tab order and keeps the selected tab and hi
             version: 1u64, active: 1u64, tabs: move tabs,
         }
         let live: Vec<u64> = Vec.new<u64>()
-        let body: Body = restore(config.marrow, ichor.serum.arterial(), saved, live.view_of())?
+        let origin: ichor.circulation.Origin = ichor.circulation.Origin { home: "/usr/share" }
+        let body: Body = restore(config.marrow, ichor.serum.arterial(), saved, live.view_of(), origin)?
         assert body.marrow.save_session
         assert body.veins.len() == 2u64 && body.active_vein == 1u64
-        assert body.vein_cwds[0] == "/tmp" && body.vein_cwds[1].is_empty()
+        // The saved directory that still exists is used; the one that has gone
+        // falls back to where a fresh shell would open, not to nowhere.
+        assert body.vein_cwds[0] == "/tmp" && body.vein_cwds[1] == "/usr/share"
         assert body.veins[0].terminal.row_text(0u64).contains("previous output")
         assert body.veins[1].terminal.row_text(0u64).contains("other tab")
         let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
@@ -620,7 +623,7 @@ test "tmux recovery orders sparse IDs numerically and only explicit tab close st
         let layout: ichor.circulation.Snapshot = ichor.circulation.Snapshot {
             version: 1u64, active: 1u64, tabs: move tabs,
         }
-        let body: Body = restore(m, ichor.serum.arterial(), layout, live.view_of())?
+        let body: Body = restore(m, ichor.serum.arterial(), layout, live.view_of(), ichor.circulation.Origin {})?
         assert body.active_vein_id() == 10u64 && body.next_vein_id == 11u64
         let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
         on(mut body, Signal.ClampVeinAt(0u64), mut cmds)
@@ -658,7 +661,7 @@ test "pointer mapping shares the terminal stack's origin and adds no chrome offs
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
         let ser = ichor.serum.arterial()
-        let b = Body.new(m, ser)?
+        let b = Body.new(m, ser, ichor.circulation.Origin {})?
         let cmds = ui.Cmds.new<Signal>()
         let shift = ui.Mods { cmd: true, shift: true }
 
@@ -693,7 +696,7 @@ test "split panes share a tab, route input locally, drag, zoom and restore in a 
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
         let ser = ichor.serum.arterial()
-        let b = Body.new(m, ser)?
+        let b = Body.new(m, ser, ichor.circulation.Origin {})?
         let cmds = ui.Cmds.new<Signal>()
         let cmd = ui.Mods { cmd: true }
         let shift = ui.Mods { cmd: true, shift: true }
@@ -735,7 +738,7 @@ test "split panes share a tab, route input locally, drag, zoom and restore in a 
         assert snap.tabs[2].text.is_empty()
         b.clamp_all()
         let live = Vec.new<u64>()
-        let fresh = restore(m, ser, snap, live.view_of())?
+        let fresh = restore(m, ser, snap, live.view_of(), ichor.circulation.Origin {})?
         assert fresh.layout.count() == 1u64 && fresh.active_vein == 2u64
         assert fresh.veins[1].terminal.size().cols < half.cols
         on(mut fresh, .Reflex(.Clamp), mut cmds)
@@ -753,7 +756,7 @@ test "split panes share a tab, route input locally, drag, zoom and restore in a 
 test "Quick Terminal hides and returns with the same active shell and contents" {
     provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
         let m = ichor.marrow.Marrow { shell: "/bin/cat" }
-        let b = Body.new(m, ichor.serum.arterial())?
+        let b = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
         let cmds = ui.Cmds.new<Signal>()
         let id = b.active_vein_id()
         on(mut b, .ToggleQuick, mut cmds)
@@ -770,6 +773,65 @@ test "Quick Terminal hides and returns with the same active shell and contents" 
         on(mut b, .ToggleQuick, mut cmds)
         assert b.quick_visible && b.active_vein_id() == id
         assert b.veins[0].terminal.row_text(0u64).contains("while-hidden")
+        b.clamp_all()
+    }
+}
+
+priv const START_DEADLINE_NS: u64 = 10u64 * 1000u64 * 1000u64 * 1000u64
+
+/// Run the child until it prints something, or the deadline passes.
+priv fn pump_until_output(mut b: Body, idx: u64) needs { pty.PtySys, std.os.Libc } {
+    let deadline: u64 = std.perf.now_ns() + START_DEADLINE_NS
+    while b.veins[idx].terminal.row_text(0u64).trim().is_empty()
+        && std.perf.now_ns() < deadline {
+        let _ = b.veins[idx].pump_within(std.time.millis(20i64))
+    }
+}
+
+test "the first shell opens in $HOME when ichor was started from nowhere useful" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        // Exactly what a Dock or Finder launch looks like: cwd "/".
+        let origin = ichor.circulation.Origin { launch_dir: "/", home: "/usr/share" }
+        let m = ichor.marrow.Marrow { shell: "/bin/pwd", motion: .Still }
+        let b = Body.new(m, ichor.serum.arterial(), origin)?
+        pump_until_output(mut b, 0u64)
+        assert b.veins[0].terminal.row_text(0u64).contains("/usr/share")
+        b.clamp_all()
+    }
+}
+
+test "the first shell prefers the directory ichor was started in" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let origin = ichor.circulation.Origin { launch_dir: "/usr/lib", home: "/usr/share" }
+        let m = ichor.marrow.Marrow { shell: "/bin/pwd", motion: .Still }
+        let b = Body.new(m, ichor.serum.arterial(), origin)?
+        pump_until_output(mut b, 0u64)
+        let shown: str = b.veins[0].terminal.row_text(0u64)
+        assert shown.contains("/usr/lib")
+        assert !shown.contains("/usr/share")
+        b.clamp_all()
+    }
+}
+
+test "a new tab opens where the pane it was drawn from is, with no workspace set" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let origin = ichor.circulation.Origin { launch_dir: "/", home: "/usr/share" }
+        let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b = Body.new(m, ichor.serum.arterial(), origin)?
+        assert b.workspace.is_empty()
+
+        // The shell in the first pane has reported where it is (OSC 7).
+        b.vein_cwds[0] = "/usr/lib"
+        let cmds = ui.Cmds.new<Signal>()
+        on(mut b, Signal.Reflex(.Draw), mut cmds)
+        assert b.veins.len() == 2u64
+        // Inherited, not reset to $HOME, and without needing a named workspace.
+        assert b.vein_cwds[b.active_vein] == "/usr/lib"
+
+        // A split already did this; a tab now agrees with it.
+        on(mut b, Signal.Reflex(.Split(true)), mut cmds)
+        assert b.veins.len() == 3u64
+        assert b.vein_cwds[b.active_vein] == "/usr/lib"
         b.clamp_all()
     }
 }

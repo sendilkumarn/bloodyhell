@@ -17,6 +17,209 @@ pub struct Snapshot {
     pub ids: Vec<u64> = Vec.new<u64>(),
 }
 
+/// Where ichor was started, which is what decides where a fresh shell opens
+/// when nothing better is known.
+@derive(Eq, Show)
+pub struct Origin {
+    /// The directory ichor itself was started in, or `""` when unknown.
+    pub launch_dir: str = "",
+    /// `$HOME`, or `""` when unset.
+    pub home: str = "",
+    /// When set, no directory is chosen for a pane and the child inherits
+    /// ichor's own, as every build before directories were chosen did.
+    ///
+    /// The configured command is then something other than a plain
+    /// interactive shell — `shell_args = -c "cd src && make"`, or a relative
+    /// program we had no launch directory to anchor — and such a command can
+    /// mean a different file in a different directory. Moving it is not ours
+    /// to do.
+    pub inherit_only: bool = false,
+}
+
+/// True when the configured arguments are those of a plain interactive shell,
+/// which is the only command whose meaning does not depend on where it runs.
+pub fn is_plain_interactive(shell_args: [str]) -> bool {
+    shell_args.is_empty() || (shell_args.len() == 1u64 && shell_args[0] == "-l")
+}
+
+/// A path that is a working directory worth starting a shell in.
+///
+/// `/` is not: it is what a Finder, Dock or launchd start reports, and nobody
+/// who double-clicks an app means "open a shell in the root of the disk".
+priv fn usable_start(path: str) -> bool {
+    !path.is_empty() && path != "/"
+}
+
+/// The directory a fresh shell should start in, given whatever directory the
+/// pane it came from is known to be in (an OSC 7 report, or `""`).
+///
+/// Prefer that known directory, then the directory ichor was started in, then
+/// `$HOME`. An empty answer means "inherit ichor's own working directory",
+/// which is only reached when ichor knows nothing at all.
+pub fn Origin.start_directory(o: Origin, known: str) -> str {
+    if o.inherit_only { return "" }
+    let k: str = local_directory(known)
+    if usable_start(k) { return k }
+    if usable_start(o.launch_dir) { return o.launch_dir.clone() }
+    if usable_start(o.home) { return o.home.clone() }
+    ""
+}
+
+/// `start_directory`, but every candidate must be a directory we can still
+/// open. A shell told to start in a directory that has been deleted or
+/// unmounted does not start at all, so a stale OSC 7 report must not be the
+/// end of the ladder.
+pub fn Origin.openable_start_directory(o: Origin, known: str) -> str
+    needs { std.os.Libc } {
+    if o.inherit_only { return "" }
+    let k: str = local_directory(known)
+    if usable_start(k) && is_open_dir(k) { return k }
+    if usable_start(o.launch_dir) && is_open_dir(o.launch_dir) { return o.launch_dir.clone() }
+    if usable_start(o.home) && is_open_dir(o.home) { return o.home.clone() }
+    ""
+}
+
+/// True when `path` names a directory a child could actually `chdir` into.
+///
+/// Opening it is not enough: `O_DIRECTORY | O_RDONLY` succeeds on a directory
+/// that is readable but not searchable (mode `0400`), and `chdir` into one of
+/// those fails. Ask for the execute bit that applies to us.
+pub fn is_open_dir(path: str) -> bool needs { std.os.Libc } {
+    match try std.os.DirFd.open_dir(path) {
+        .Ok(dir) => {
+            let searchable: bool = dir.access_bytes(b".", std.os.X_OK)
+            dir.close_quiet()
+            searchable
+        },
+        .Err(_) => false,
+    }
+}
+
+/// True for a word the child would resolve against its working directory:
+/// a relative path with a slash in it, such as `./my-shell` or `bin/sh`.
+///
+/// A bare name is not one — as a program it is a `PATH` lookup, and as an
+/// argument it is usually not a path at all.
+pub fn is_relative_path(word: str) -> bool {
+    !word.is_empty() && !word.starts_with("/") && word.contains("/")
+}
+
+/// A path that survives being run from another directory.
+///
+/// `./my-shell` means "relative to where ichor was started", not to whichever
+/// directory the pane that opened the tab happens to be in. Anything that is
+/// not a relative path, and anything we have no launch directory to anchor to,
+/// is returned unchanged.
+pub fn anchored_path(word: str, launch_dir: str) -> str {
+    if !is_relative_path(word) || launch_dir.is_empty() { return word.clone() }
+    let rel: str = if word.starts_with("./") { word[2..word.len()].clone() } else { word.clone() }
+    if rel.is_empty() { return word.clone() }
+    let base: str = if launch_dir.ends_with("/") {
+        launch_dir[0..launch_dir.len() - 1u64].clone()
+    } else {
+        launch_dir.clone()
+    }
+    "$base/$rel"
+}
+
+/// True when a `PATH` *value* would resolve a bare program name differently in
+/// a different directory: a relative entry such as `./bin`, or an empty one.
+///
+/// A `PATH` set to the empty string is one empty entry, which means "here" —
+/// `execvp` and `env` both search the working directory for it. That is not
+/// the same as an unset `PATH`, where the C library's absolute default
+/// applies; `read_path_env` tells the two apart.
+pub fn path_depends_on_cwd(path_env: str) -> bool {
+    if path_env.is_empty() { return true }
+    for part in path_env.split(":") {
+        if !part.starts_with("/") { return true }
+    }
+    false
+}
+
+/// How `PATH` reads for the purpose of moving a pane.
+@derive(Copy, Eq, Show)
+pub enum PathEnv {
+    /// Every entry is absolute, or `PATH` is unset and the C library's own
+    /// absolute default applies.
+    Absolute,
+    /// At least one entry is relative or empty, so a bare name resolves
+    /// differently in a different directory.
+    CwdRelative,
+    /// `PATH` is set to something we cannot read as text. The child inherits
+    /// the raw value and searches it anyway, so assume the worst.
+    Undecodable,
+}
+
+/// True when the configured program names the same file from any directory.
+pub fn program_is_portable(shell: str, launch_dir: str, path_env: PathEnv) -> bool {
+    if shell.starts_with("/") { return true }
+    // A relative path is portable once we have somewhere to anchor it.
+    if is_relative_path(shell) { return !launch_dir.is_empty() }
+    // A bare name is a PATH lookup, which is only cwd-independent if PATH is.
+    path_env == .Absolute
+}
+
+/// Read `PATH` as one of the three answers that matter here.
+pub fn read_path_env() -> PathEnv needs { std.sys.Env } {
+    match try std.sys.Env.var_strict("PATH") {
+        .Ok(.Some(value)) => {
+            if path_depends_on_cwd(value) { .CwdRelative } else { .Absolute }
+        },
+        .Ok(.None) => .Absolute,
+        .Err(_) => .Undecodable,
+    }
+}
+
+/// True when `dir/rel` is something this process could execute.
+priv fn is_executable_in(dir: str, rel: str) -> bool needs { std.os.Libc } {
+    match try std.os.DirFd.open_dir(dir) {
+        .Ok(d) => {
+            let ok: bool = d.access_bytes(std.bytes.of_str(rel), std.os.X_OK)
+            d.close_quiet()
+            ok
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Decide whether panes may be given directories of their own, and pin the
+/// program if so.
+///
+/// Arguments are left exactly as written — `-c "exec zsh"` is a command, not
+/// a path, and rewriting it would break the shell. So anything but a plain
+/// interactive shell keeps ichor's own working directory, and an argument
+/// like `startup.sh` goes on meaning the file it always meant. The program is
+/// anchored only when the command may move at all, so a command that stays
+/// put keeps the `argv[0]` it was configured with.
+pub fn anchor_command(mut m: ichor.marrow.Marrow, mut o: Origin, path_env: PathEnv)
+    needs { std.os.Libc } {
+    let movable: bool = is_plain_interactive(m.shell_args.view_of())
+        && program_is_portable(m.shell, o.launch_dir, path_env)
+    if !movable {
+        o.inherit_only = true
+        return
+    }
+    if is_relative_path(m.shell) {
+        // Only anchor to a program that is there and executable. If it is
+        // not, the configured path means something we cannot see from here,
+        // and inheriting ichor's directory is closer to what was asked for.
+        let anchored: str = anchored_path(m.shell, o.launch_dir)
+        if is_executable_in(o.launch_dir, trimmed_relative(m.shell)) {
+            m.shell = move anchored
+        } else {
+            o.inherit_only = true
+            return
+        }
+    }
+    o.inherit_only = false
+}
+
+/// A relative path without its leading `./`.
+priv fn trimmed_relative(word: str) -> str {
+    if word.starts_with("./") { word[2..word.len()].clone() } else { word.clone() }
+}
+
 pub fn local_directory(raw: str) -> str {
     if raw.starts_with("/") && !raw.contains("\x00") { return raw.clone() }
     let path: str = if raw.starts_with("file://localhost/") {

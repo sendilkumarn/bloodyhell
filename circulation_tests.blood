@@ -155,3 +155,187 @@ test "pre-split session JSON still restores as ordinary tabs" {
         assert load(tmp.path()).is_some()
     }
 }
+
+test "a fresh shell opens where we know, then where ichor started, then $HOME" {
+    let full: Origin = Origin { launch_dir: "/var/log", home: "/usr/share" }
+
+    // A directory the pane actually reports wins, including as an OSC 7 URL.
+    assert full.start_directory("/etc") == "/etc"
+    assert full.start_directory("file://localhost/usr/lib") == "/usr/lib"
+
+    // Nothing known: the directory ichor was started in.
+    assert full.start_directory("") == "/var/log"
+    // A cwd we cannot make sense of counts as nothing known.
+    assert full.start_directory("not-a-path") == "/var/log"
+    assert full.start_directory("file://elsewhere/etc") == "/var/log"
+
+    // A Dock, Finder or launchd start reports "/", which nobody means.
+    let dock: Origin = Origin { launch_dir: "/", home: "/usr/share" }
+    assert dock.start_directory("") == "/usr/share"
+    assert dock.start_directory("/etc") == "/etc"
+
+    // $HOME is the last resort, and "/" is refused there too.
+    let homeless: Origin = Origin { launch_dir: "", home: "" }
+    assert homeless.start_directory("").is_empty()
+    assert (Origin { launch_dir: "/", home: "/" }).start_directory("").is_empty()
+    assert (Origin {}).start_directory("/srv") == "/srv"
+}
+
+test "a directory that has gone is not the end of the ladder" {
+    provide { std.os.Libc } {
+        let origin: Origin = Origin { launch_dir: "/usr/lib", home: "/usr/share" }
+        // A directory that exists is used as it stands.
+        assert origin.openable_start_directory("/etc") == "/etc"
+        // One that does not falls through to the next candidate, as a stale
+        // OSC 7 report does after the directory is deleted or unmounted.
+        assert origin.openable_start_directory("/no-such-ichor-directory") == "/usr/lib"
+        // And on down the ladder when the launch directory has gone too.
+        let gone: Origin = Origin { launch_dir: "/no-such-ichor-directory", home: "/usr/share" }
+        assert gone.openable_start_directory("/also-not-here") == "/usr/share"
+        // Nothing openable anywhere means "inherit", not a doomed chdir.
+        let nowhere: Origin = Origin { launch_dir: "/nope-a", home: "/nope-b" }
+        assert nowhere.openable_start_directory("/nope-c").is_empty()
+        // A file is not a directory.
+        assert (Origin {}).openable_start_directory("/etc/hosts").is_empty()
+    }
+}
+
+test "a relative path in the command is pinned to where ichor was started" {
+    // A pane's own directory must not change which file the command names.
+    assert anchored_path("./my-shell", "/home/me/project") == "/home/me/project/my-shell"
+    assert anchored_path("bin/sh", "/home/me/project") == "/home/me/project/bin/sh"
+    assert anchored_path("bin/sh", "/") == "/bin/sh"
+
+    // A bare name stays a PATH lookup as a program, and a plain word as an
+    // argument; an absolute path is already pinned.
+    assert anchored_path("zsh", "/home/me") == "zsh"
+    assert anchored_path("-l", "/home/me") == "-l"
+    assert anchored_path("prod", "/home/me") == "prod"
+    assert anchored_path("/bin/zsh", "/home/me") == "/bin/zsh"
+    // Nothing to pin it to, or nothing to pin.
+    assert anchored_path("./my-shell", "") == "./my-shell"
+    assert anchored_path("", "/home/me") == ""
+    assert anchored_path("./", "/home/me") == "./"
+}
+
+priv fn words(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+priv fn command_origin(
+    shell: str,
+    move args: Vec<str>,
+    launch_dir: str,
+    path_env: PathEnv,
+) -> (ichor.marrow.Marrow, Origin) needs { std.os.Libc } {
+    let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        shell: shell.clone(),
+        shell_args: move args,
+        ..ichor.marrow.Marrow.default()
+    }
+    let o: Origin = Origin { launch_dir: launch_dir.clone(), home: "/home/me" }
+    anchor_command(mut m, mut o, path_env)
+    (move m, move o)
+}
+
+test "arguments are never rewritten, because they are not all paths" {
+    provide { std.os.Libc } {
+        // `-c` takes a command, not a path. Rewriting it would break the shell.
+        let argv: [str; 2] = ["-c", "exec /bin/zsh -l"]
+        let (m, o) = command_origin("/bin/sh", words(argv), "/usr/share", .Absolute)
+        assert m.shell == "/bin/sh"
+        assert m.shell_args[0] == "-c"
+        assert m.shell_args[1] == "exec /bin/zsh -l"
+        // Instead, a command that is not a plain interactive shell keeps
+        // ichor's own working directory, so nothing in it can change meaning.
+        assert o.inherit_only
+        assert o.openable_start_directory("/usr/share").is_empty()
+        assert o.start_directory("/usr/share").is_empty()
+        // $HOME survives for workspace cycling even then.
+        assert o.home == "/home/me"
+    }
+}
+
+test "a script operand keeps the directory it was written against" {
+    provide { std.os.Libc } {
+        // `startup.sh` has no slash, so there is nothing to pin — but it is
+        // still resolved by the child, so the directory must not move.
+        let argv: [str; 1] = ["startup.sh"]
+        let (m, o) = command_origin("/bin/sh", words(argv), "/usr/share", .Absolute)
+        assert m.shell_args[0] == "startup.sh"
+        assert o.inherit_only
+        assert o.openable_start_directory("/usr/share").is_empty()
+    }
+}
+
+test "a plain interactive shell is the one command panes may move" {
+    provide { std.os.Libc } {
+        let none: [str; 0] = []
+        let (m, o) = command_origin("/bin/sh", words(none), "/usr/share", .Absolute)
+        assert !o.inherit_only
+        assert m.shell == "/bin/sh"
+        assert o.start_directory("/usr/lib") == "/usr/lib"
+
+        let login: [str; 1] = ["-l"]
+        let (_, with_login) = command_origin("/bin/sh", words(login), "/usr/share", .Absolute)
+        assert !with_login.inherit_only
+
+        // A relative program that is really there is pinned, and then the
+        // pane may move after all.
+        let (rel, rel_origin) = command_origin("./sh", words(none), "/bin", .Absolute)
+        assert rel.shell == "/bin/sh"
+        assert !rel_origin.inherit_only
+
+        // One that is not stays as configured, and the pane stays put.
+        let (missing, missing_origin) = command_origin("./no-such-shell", words(none), "/bin", .Absolute)
+        assert missing.shell == "./no-such-shell"
+        assert missing_origin.inherit_only
+
+        // With no launch directory to pin it to, the pane stays where ichor is.
+        let (adrift, adrift_origin) = command_origin("./sh", words(none), "", .Absolute)
+        assert adrift.shell == "./sh"
+        assert adrift_origin.inherit_only
+    }
+}
+
+test "a bare program name only moves when PATH does not depend on where we are" {
+    assert !path_depends_on_cwd("/usr/bin:/bin")
+    // A PATH set to "" is one empty entry, which means the working directory.
+    assert path_depends_on_cwd("")
+    assert path_depends_on_cwd("./bin:/usr/bin")
+    assert path_depends_on_cwd("/usr/bin:")
+    assert path_depends_on_cwd(":/usr/bin")
+    assert path_depends_on_cwd("/usr/bin:bin")
+
+    assert program_is_portable("/bin/zsh", "", .CwdRelative)
+    assert program_is_portable("zsh", "", .Absolute)
+    assert !program_is_portable("zsh", "/home/me", .CwdRelative)
+    // A PATH we cannot read is searched by the child regardless, so a bare
+    // name is not safe to move.
+    assert !program_is_portable("zsh", "/home/me", .Undecodable)
+    assert program_is_portable("/bin/zsh", "", .Undecodable)
+    assert program_is_portable("./my-shell", "/home/me", .CwdRelative)
+    assert !program_is_portable("./my-shell", "", .Absolute)
+
+    provide { std.os.Libc } {
+        // With a relative PATH entry, `sh` could be the project's own binary,
+        // so the pane stays where ichor is and argv[0] is left alone.
+        let none: [str; 0] = []
+        let (m, o) = command_origin("sh", words(none), "/usr/share", .CwdRelative)
+        assert m.shell == "sh"
+        assert o.inherit_only
+    }
+}
+
+test "a command that cannot move keeps the argv[0] it was configured with" {
+    provide { std.os.Libc } {
+        // Anchoring a program we are not going to move would change argv[0]
+        // for no reason, and go stale if the launch directory is renamed.
+        let argv: [str; 2] = ["-c", "echo \"$0\""]
+        let (m, o) = command_origin("./sh", words(argv), "/bin", .Absolute)
+        assert m.shell == "./sh"
+        assert o.inherit_only
+    }
+}
