@@ -49,6 +49,57 @@ pub fn Motion.is_still(m: Motion) -> bool {
 
 pub const DEFAULT_MOTION: Motion = .Full
 
+/// Who may replace the system clipboard through `OSC 52`.
+///
+/// Anything that can print to a terminal can print `OSC 52`: a `cat` of a file
+/// someone else wrote, a remote host on the other end of an `ssh`, a build
+/// running in a tab nobody is looking at. Without a policy every one of them
+/// can silently replace what the user is about to paste, which is a nuisance at
+/// best and a way to feed an attacker's command into a shell at worst.
+@derive(Copy, Eq, Hash, Show)
+pub enum ClipboardWrite {
+    /// No program may write the clipboard. Only the user's own copy reflex can.
+    Deny,
+    /// Only the pane the user is actually looking at may write the clipboard.
+    Focused,
+    /// Any pane may write the clipboard, foreground or background alike.
+    Allow,
+}
+
+/// Ichor's clipboard-write policy out of the box.
+///
+/// `Focused` rather than `Deny` because `OSC 52` has one overwhelmingly common
+/// honest use — a `tmux` or an editor on a remote host copying into the local
+/// clipboard while the user watches it happen — and `Deny` would break it for
+/// everyone to stop an attack that `Focused` already stops. `Focused` rather
+/// than `Allow` because nothing legitimate writes the clipboard from a pane the
+/// user is not looking at: a copy the user did not ask for, in a tab they
+/// cannot see, is the exact shape of the problem.
+pub const DEFAULT_CLIPBOARD_WRITE: ClipboardWrite = .Focused
+
+/// True when a pane may write the clipboard under `c`.
+///
+/// `from_focused_pane` means the request came from the pane that had the user's
+/// attention when its output was read — their window was focused and this was
+/// the active pane inside it.
+pub fn ClipboardWrite.permits(c: ClipboardWrite, from_focused_pane: bool) -> bool {
+    match c {
+        .Deny => false,
+        .Focused => from_focused_pane,
+        .Allow => true,
+    }
+}
+
+/// The marrow value that selects `c`, for diagnostics that must name the
+/// setting a user would have to change.
+pub fn ClipboardWrite.name(c: ClipboardWrite) -> str {
+    match c {
+        .Deny => "deny",
+        .Focused => "focused",
+        .Allow => "allow",
+    }
+}
+
 pub const MIN_FONT_SIZE: f32 = 4.0f32
 pub const MAX_FONT_SIZE: f32 = 256.0f32
 pub const MAX_WINDOW_PADDING: f32 = 256.0f32
@@ -75,6 +126,9 @@ pub struct Marrow {
     pub save_session: bool = false,
     pub confirm_on_close: bool = DEFAULT_CONFIRM_ON_CLOSE,
     pub motion: Motion = DEFAULT_MOTION,
+    /// Who may replace the system clipboard through `OSC 52`. Clipboard *reads*
+    /// (`OSC 52;Pc;?`) have no setting: ichor never answers one.
+    pub clipboard_write: ClipboardWrite = DEFAULT_CLIPBOARD_WRITE,
 }
 
 /// Build a `Marrow` populated with all defaults.
@@ -288,6 +342,12 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
                 .Ok(v) => { m.motion = v },
                 .Err(e) => { errors.push(e) },
             }
+        } else if norm_key == "clipboard_write" || norm_key == "osc52_write"
+            || norm_key == "transfusion_write" {
+            match try setting_clipboard_write(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.clipboard_write = v },
+                .Err(e) => { errors.push(e) },
+            }
         } else {
             warnings.push(MarrowWarning {
                 line: line_no,
@@ -394,6 +454,11 @@ priv fn setting_option_as_alt(raw: str, line: u64, key: str) -> vt.OptionAsAlt f
 priv fn setting_motion(raw: str, line: u64, key: str) -> Motion fails { ParseError } {
     let v: str = unquote_value(raw, line, key)?
     parse_motion(v, line, key)?
+}
+
+priv fn setting_clipboard_write(raw: str, line: u64, key: str) -> ClipboardWrite fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    parse_clipboard_write(v, line, key)?
 }
 
 /// Read and parse a marrow file from disk.
@@ -683,6 +748,24 @@ priv fn parse_motion(s: str, line: u64, key: str) -> Motion fails { ParseError }
     }
 }
 
+priv fn parse_clipboard_write(s: str, line: u64, key: str) -> ClipboardWrite fails { ParseError } {
+    let lower: str = std.text.ascii_lower_str(s).replace("-", "_")
+    // `false` and `true` are accepted because the setting reads like a switch
+    // and someone will write one. They land on the safe side and the permissive
+    // side respectively, rather than being rejected — a rejected line keeps the
+    // policy it already had, which is the wrong answer to a person who plainly
+    // meant to turn the thing off.
+    if lower == "deny" || lower == "never" || lower == "off" || lower == "false" || lower == "none" {
+        .Deny
+    } else if lower == "focused" || lower == "focused_only" || lower == "active" {
+        .Focused
+    } else if lower == "allow" || lower == "always" || lower == "on" || lower == "true" {
+        .Allow
+    } else {
+        fail bad_value(line, key, s, "expected clipboard_write (deny, focused, allow)")
+    }
+}
+
 test "marrow defaults" {
     let m: Marrow = Marrow.default()
     assert m.font_family == "Menlo"
@@ -700,6 +783,98 @@ test "marrow defaults" {
     assert m.motion.allows_systole()
     assert m.motion.allows_effects()
     assert !m.motion.is_still()
+    // Out of the box a background pane cannot touch the clipboard and the pane
+    // in front of the user can.
+    assert m.clipboard_write == .Focused
+    assert !m.clipboard_write.permits(false)
+    assert m.clipboard_write.permits(true)
+}
+
+test "clipboard_write permits exactly the panes each policy names" {
+    assert !ClipboardWrite.Deny.permits(false)
+    assert !ClipboardWrite.Deny.permits(true)
+    assert !ClipboardWrite.Focused.permits(false)
+    assert ClipboardWrite.Focused.permits(true)
+    assert ClipboardWrite.Allow.permits(false)
+    assert ClipboardWrite.Allow.permits(true)
+
+    // The diagnostic that names the setting has to name a value the parser
+    // accepts, or the advice it gives is wrong.
+    assert ClipboardWrite.Deny.name() == "deny"
+    assert ClipboardWrite.Focused.name() == "focused"
+    assert ClipboardWrite.Allow.name() == "allow"
+    let round: ParseResult = parse("clipboard_write = ${ClipboardWrite.Deny.name()}\n")
+    assert round.is_clean()
+    assert round.marrow.clipboard_write == .Deny
+}
+
+test "clipboard_write accepts every documented value, alias, and key spelling" {
+    let deny: [str; 5] = ["deny", "NEVER", "off", "false", "None"]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let v: str = deny[i]
+        let r: ParseResult = parse("clipboard_write = $v\n")
+        assert r.is_clean()
+        assert r.marrow.clipboard_write == .Deny
+        i += 1u64
+    }
+
+    let focused: [str; 4] = ["focused", "Focused_Only", "focused-only", "active"]
+    i = 0u64
+    while i < 4u64 {
+        let v: str = focused[i]
+        let r: ParseResult = parse("clipboard_write = $v\n")
+        assert r.is_clean()
+        assert r.marrow.clipboard_write == .Focused
+        i += 1u64
+    }
+
+    let allow: [str; 4] = ["allow", "ALWAYS", "on", "true"]
+    i = 0u64
+    while i < 4u64 {
+        let v: str = allow[i]
+        let r: ParseResult = parse("clipboard_write = $v\n")
+        assert r.is_clean()
+        assert r.marrow.clipboard_write == .Allow
+        i += 1u64
+    }
+
+    // Both aliases, the hyphenated spelling of the key, and a quoted value.
+    let keys: [str; 5] = ["clipboard_write", "clipboard-write", "osc52_write", "osc52-write", "transfusion_write"]
+    i = 0u64
+    while i < 5u64 {
+        let k: str = keys[i]
+        let r: ParseResult = parse("$k = \"allow\"\n")
+        assert r.is_clean()
+        assert r.warnings.is_empty()
+        assert r.marrow.clipboard_write == .Allow
+        i += 1u64
+    }
+}
+
+test "an unreadable clipboard_write keeps the policy it had" {
+    // A typo must not quietly open the clipboard up: the line is rejected and
+    // the setting keeps the value it already had, like every other setting.
+    let r: ParseResult = parse("clipboard_write = yes-please\nserum = oxide\n")
+    assert r.errors.len() == 1u64
+    assert r.errors[0].line == 1u64
+    assert r.errors[0].key == "clipboard_write"
+    assert r.errors[0].kind == .InvalidValue
+    assert r.errors[0].detail == "expected clipboard_write (deny, focused, allow)"
+    assert r.marrow.clipboard_write == DEFAULT_CLIPBOARD_WRITE
+    // The rest of the file still applies.
+    assert r.marrow.serum == "oxide"
+
+    // Rejected on top of a stricter base, the stricter base survives.
+    let strict: Marrow = Marrow { clipboard_write: .Deny, ..Marrow.default() }
+    let over: ParseResult = parse_over(move strict, "clipboard_write = sometimes\n")
+    assert over.errors.len() == 1u64
+    assert over.marrow.clipboard_write == .Deny
+
+    // An empty value is a value error, not an accidental `Allow`.
+    let empty: ParseResult = parse("clipboard_write =\n")
+    assert empty.errors.len() == 1u64
+    assert empty.marrow.clipboard_write == DEFAULT_CLIPBOARD_WRITE
 }
 
 test "parse empty and comment-only marrow yields defaults" {
