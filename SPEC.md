@@ -50,12 +50,15 @@ PTY on one side of it and a window on the other.
    `PrevVein`, `Dilate`, `Constrict`, `Normalize`, scroll page/top/bottom,
    `Flush`).
 
-5. `perfuse.blood` — `ichor.perfuse`
+5. `perfuse*.blood` — `ichor.perfuse`
    Perfuses the viewport: one pass over rows building styled runs of equal style,
    then cursor, then selection. Uses `PerfusionCache` with
    `Terminal.dirty_words`/`generation` so a quiet frame draws nothing new. Cell
    metrics come from the measured font; grid size is derived from window size
-   minus padding.
+   minus padding. Split by concern across one namespace: `perfuse.blood`
+   (metrics, styles, runs, cache), `perfuse_paint.blood` (the paint pass),
+   `perfuse_motion.blood` (the motion curves), `perfuse_images.blood` (the GPU
+   image cache and placement geometry) and `perfuse_png.blood` (decoding).
 
 6. `heart.blood` — `ichor.heart`
    `ui.app` wiring: `Body` (veins, active vein, marrow, palette, font size),

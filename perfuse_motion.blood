@@ -1,0 +1,406 @@
+namespace ichor.perfuse
+
+// Cardiac and reactive motion: the exact curves DESIGN.md specifies, as pure
+// functions of elapsed nanoseconds. Nothing here touches a terminal, a font or
+// a window, which is why the timings can be pinned to the millisecond in tests.
+
+/// Motion timings from DESIGN.md (exact values in milliseconds and nanoseconds).
+///
+/// 1. Systole: 72 bpm cardiac cursor alpha curve (833 ms cycle, piecewise linear
+///    with dicrotic notch at 320 ms).
+pub const SYSTOLE_PERIOD_MS: u64 = 833u64
+pub const SYSTOLE_PERIOD_NS: u64 = 833_000_000u64
+pub const SYSTOLE_UPSTROKE_NS: u64 = 90_000_000u64
+pub const SYSTOLE_TROUGH_NS: u64 = 260_000_000u64
+pub const SYSTOLE_NOTCH_NS: u64 = 320_000_000u64
+pub const SYSTOLE_DECAY_END_NS: u64 = 620_000_000u64
+pub const SYSTOLE_MIN_ALPHA: f32 = 0.35f32
+pub const SYSTOLE_PEAK_ALPHA: f32 = 1.0f32
+pub const SYSTOLE_TROUGH_ALPHA: f32 = 0.55f32
+pub const SYSTOLE_NOTCH_ALPHA: f32 = 0.68f32
+
+/// 2. Bleed: freshly written cells settle from fresh `#F0434F` over 180 ms, ease-out cubic.
+pub const BLEED_DURATION_MS: u64 = 180u64
+pub const BLEED_DURATION_NS: u64 = 180_000_000u64
+
+/// 3. Flush: ground warms toward `venous` and back over 420 ms, ease-in-out.
+pub const FLUSH_DURATION_MS: u64 = 420u64
+pub const FLUSH_DURATION_NS: u64 = 420_000_000u64
+pub const FLUSH_HALF_NS: u64 = 210_000_000u64
+
+/// 4. Clamp: active vein underline slides over 160 ms, ease-out.
+pub const CLAMP_DURATION_MS: u64 = 160u64
+pub const CLAMP_DURATION_NS: u64 = 160_000_000u64
+
+/// 5. Flatline: non-zero OSC 133 command exit holds the systole envelope flat
+///    at baseline alpha (0.35 — no upstroke, no notch) for 600 ms under
+///    `motion = full`, then resumes the normal 833 ms cardiac beat.
+pub const FLATLINE_DURATION_MS: u64 = 600u64
+pub const FLATLINE_DURATION_NS: u64 = 600_000_000u64
+pub const FLATLINE_ALPHA: f32 = SYSTOLE_MIN_ALPHA
+
+/// Clamp `t` to `[0.0, 1.0]`, returning `0.0` for NaN.
+priv fn clamp01(t: f32) -> f32 {
+    if !std.f32.is_finite(t) || t <= 0.0f32 {
+        0.0f32
+    } else if t >= 1.0f32 {
+        1.0f32
+    } else {
+        t
+    }
+}
+
+/// Saturating elapsed nanoseconds `now_ns - start_ns`.
+pub fn elapsed_ns_since(now_ns: u64, start_ns: u64) -> u64 {
+    if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+}
+
+/// Standard ease-out cubic curve mapping `[0, 1] -> [0, 1]`: `1 - (1 - t)^3`.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u: f32 = clamp01(t)
+    let inv: f32 = 1.0f32 - u
+    1.0f32 - (inv * inv * inv)
+}
+
+/// Standard ease-in-out cubic curve mapping `[0, 1] -> [0, 1]`.
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let u: f32 = clamp01(t)
+    if u < 0.5f32 {
+        4.0f32 * u * u * u
+    } else {
+        let k: f32 = (-2.0f32 * u) + 2.0f32
+        1.0f32 - ((k * k * k) / 2.0f32)
+    }
+}
+
+/// Pure Systole cursor alpha envelope at `phase_ns` over the 833 ms cardiac cycle.
+///
+/// Piecewise linear breakpoints from DESIGN.md:
+/// - `0 ms`   -> `0.35`
+/// - `90 ms`  -> `1.00` (systolic upstroke)
+/// - `260 ms` -> `0.55` (systolic fall)
+/// - `320 ms` -> `0.68` (dicrotic notch — aortic valve closure)
+/// - `620 ms` -> `0.35` (diastolic decay)
+/// - `620..833 ms` -> hold `0.35`
+pub fn systole_alpha(phase_ns: u64) -> f32 {
+    let p: u64 = phase_ns % SYSTOLE_PERIOD_NS
+    if p < SYSTOLE_UPSTROKE_NS {
+        let t: f32 = p.to_f32() / SYSTOLE_UPSTROKE_NS.to_f32()
+        SYSTOLE_MIN_ALPHA + ((SYSTOLE_PEAK_ALPHA - SYSTOLE_MIN_ALPHA) * t)
+    } else if p < SYSTOLE_TROUGH_NS {
+        let span: f32 = (SYSTOLE_TROUGH_NS - SYSTOLE_UPSTROKE_NS).to_f32()
+        let t: f32 = (p - SYSTOLE_UPSTROKE_NS).to_f32() / span
+        SYSTOLE_PEAK_ALPHA + ((SYSTOLE_TROUGH_ALPHA - SYSTOLE_PEAK_ALPHA) * t)
+    } else if p < SYSTOLE_NOTCH_NS {
+        let span: f32 = (SYSTOLE_NOTCH_NS - SYSTOLE_TROUGH_NS).to_f32()
+        let t: f32 = (p - SYSTOLE_TROUGH_NS).to_f32() / span
+        SYSTOLE_TROUGH_ALPHA + ((SYSTOLE_NOTCH_ALPHA - SYSTOLE_TROUGH_ALPHA) * t)
+    } else if p < SYSTOLE_DECAY_END_NS {
+        let span: f32 = (SYSTOLE_DECAY_END_NS - SYSTOLE_NOTCH_NS).to_f32()
+        let t: f32 = (p - SYSTOLE_NOTCH_NS).to_f32() / span
+        SYSTOLE_NOTCH_ALPHA + ((SYSTOLE_MIN_ALPHA - SYSTOLE_NOTCH_ALPHA) * t)
+    } else {
+        SYSTOLE_MIN_ALPHA
+    }
+}
+
+/// Focus and blink mode for resolving Systole cursor alpha.
+@derive(Copy, Eq, Show)
+pub enum CursorPulseMode {
+    /// Window is unfocused: cursor is dimmed/hollow and does not beat.
+    Unfocused,
+    /// Window is focused with a steady cursor (blink disabled).
+    FocusedSteady,
+    /// Window is focused with a beating cursor (subject to `Motion`).
+    FocusedBeating,
+}
+
+/// Resolve the effective cursor alpha honouring `motion` and `mode`.
+pub fn cursor_alpha_for_motion(
+    motion: ichor.marrow.Motion,
+    phase_ns: u64,
+    mode: CursorPulseMode,
+) -> f32 {
+    match mode {
+        .Unfocused => 0.55f32,
+        .FocusedSteady => 1.0f32,
+        .FocusedBeating => {
+            if motion.allows_systole() {
+                systole_alpha(phase_ns)
+            } else {
+                1.0f32
+            }
+        },
+    }
+}
+
+/// Pure Flatline cursor alpha envelope at `elapsed_ns` since a non-zero command exit.
+///
+/// Holds `FLATLINE_ALPHA` (`0.35`, no upstroke and no dicrotic notch) for
+/// `0 <= elapsed_ns < 600 ms`, then resumes the normal 833 ms Systole cardiac
+/// beat continuously from phase `0` (`0.35` at `600 ms`, `1.00` at `690 ms`,
+/// `0.55` at `860 ms`, `0.68` at `920 ms`, `0.35` at `1220 ms`).
+pub fn flatline_alpha(elapsed_ns: u64) -> f32 {
+    if elapsed_ns < FLATLINE_DURATION_NS {
+        FLATLINE_ALPHA
+    } else {
+        systole_alpha(elapsed_ns - FLATLINE_DURATION_NS)
+    }
+}
+
+/// Resolve effective cursor alpha honouring `motion`, `mode`, `phase_ns`, and
+/// optional elapsed time since a non-zero command exit (`flatline_elapsed_ns`).
+///
+/// - Under `motion = full`: an active flatline (`< 600 ms`) holds `FLATLINE_ALPHA`
+///   (`0.35`) when beating; once `>= 600 ms`, normal Systole resumes.
+/// - Under `motion = calm`: flatline motion is disabled; Systole beats normally.
+/// - Under `motion = still`: flatline and Systole are both disabled; focused
+///   cursor stays steady at `1.0`.
+pub fn cursor_alpha_for_motion_with_flatline(
+    motion: ichor.marrow.Motion,
+    phase_ns: u64,
+    mode: CursorPulseMode,
+    flatline_elapsed_ns: Option<u64>,
+) -> f32 {
+    if mode == .FocusedBeating && motion.allows_effects() {
+        if flatline_elapsed_ns is .Some(el) {
+            return flatline_alpha(el)
+        }
+    }
+    cursor_alpha_for_motion(motion, phase_ns, mode)
+}
+
+/// Bleed settle progress in `[0.0, 1.0]` over 180 ms (ease-out cubic).
+/// `0.0` = freshly arrived (`#F0434F`); `1.0` = fully settled to true colour.
+pub fn bleed_progress(elapsed_ns: u64) -> f32 {
+    if elapsed_ns >= BLEED_DURATION_NS {
+        1.0f32
+    } else {
+        ease_out_cubic(elapsed_ns.to_f32() / BLEED_DURATION_NS.to_f32())
+    }
+}
+
+/// Remaining `fresh` `#F0434F` weight in `[0.0, 1.0]` (`1.0` at `t=0`, `0.0` at `t>=180 ms`).
+pub fn bleed_fresh_weight(elapsed_ns: u64) -> f32 {
+    1.0f32 - bleed_progress(elapsed_ns)
+}
+
+/// Compute a bleeding cell's foreground color at `elapsed_ns` since it was written.
+pub fn bleed_color(true_fg: ui.Color, fresh_fg: ui.Color, elapsed_ns: u64) -> ui.Color {
+    let fresh_w: f32 = bleed_fresh_weight(elapsed_ns)
+    if fresh_w <= 0.0f32 {
+        true_fg
+    } else {
+        ui.Color.mix_srgb(fresh_fg.with_alpha(true_fg.a), true_fg, 1.0f32 - fresh_w)
+    }
+}
+
+/// Flush intensity in `[0.0, 1.0]` over 420 ms, warming toward `venous` (0..210 ms)
+/// and returning to ground (210..420 ms), ease-in-out on both halves.
+pub fn flush_amount(elapsed_ns: u64) -> f32 {
+    if elapsed_ns >= FLUSH_DURATION_NS {
+        0.0f32
+    } else if elapsed_ns <= FLUSH_HALF_NS {
+        ease_in_out_cubic(elapsed_ns.to_f32() / FLUSH_HALF_NS.to_f32())
+    } else {
+        let down: f32 = (elapsed_ns - FLUSH_HALF_NS).to_f32() / FLUSH_HALF_NS.to_f32()
+        1.0f32 - ease_in_out_cubic(down)
+    }
+}
+
+/// Compute the ground color during a Flush bell response.
+pub fn flush_ground_color(bg: ui.Color, venous: ui.Color, elapsed_ns: u64) -> ui.Color {
+    let a: f32 = flush_amount(elapsed_ns)
+    if a <= 0.0f32 {
+        bg
+    } else {
+        ui.Color.mix_srgb(bg, venous, a)
+    }
+}
+
+/// Clamp underline slide progress in `[0.0, 1.0]` over 160 ms, ease-out cubic.
+pub fn clamp_progress(elapsed_ns: u64) -> f32 {
+    if elapsed_ns >= CLAMP_DURATION_NS {
+        1.0f32
+    } else {
+        ease_out_cubic(elapsed_ns.to_f32() / CLAMP_DURATION_NS.to_f32())
+    }
+}
+
+/// Interpolate a scalar (position or width) for the Clamp active-vein underline slide.
+pub fn clamp_lerp(from: f32, to: f32, elapsed_ns: u64) -> f32 {
+    let p: f32 = clamp_progress(elapsed_ns)
+    from + ((to - from) * p)
+}
+priv fn approx_f32(actual: f32, expected: f32, tol: f32) -> bool {
+    std.f32.abs(actual - expected) <= tol
+}
+
+test "systole_alpha follows exact DESIGN.md 833ms cardiac breakpoints including dicrotic notch" {
+    let eps: f32 = 1e-4f32
+
+    // t = 0 ms: baseline diastolic floor 0.35
+    assert approx_f32(systole_alpha(0u64), 0.35f32, eps)
+    // Mid-upstroke (45 ms): halfway between 0.35 and 1.0 = 0.675
+    assert approx_f32(systole_alpha(45_000_000u64), 0.675f32, eps)
+    // t = 90 ms: systolic upstroke peak 1.0
+    assert approx_f32(systole_alpha(90_000_000u64), 1.0f32, eps)
+    // Mid-fall (175 ms): halfway between 1.0 and 0.55 = 0.775
+    assert approx_f32(systole_alpha(175_000_000u64), 0.775f32, eps)
+    // t = 260 ms: pre-notch trough 0.55
+    assert approx_f32(systole_alpha(260_000_000u64), 0.55f32, eps)
+    // Mid-notch rise (290 ms): halfway between 0.55 and 0.68 = 0.615
+    assert approx_f32(systole_alpha(290_000_000u64), 0.615f32, eps)
+    // t = 320 ms: dicrotic notch secondary peak 0.68
+    assert approx_f32(systole_alpha(320_000_000u64), 0.68f32, eps)
+    // Mid-decay (470 ms): halfway between 0.68 and 0.35 = 0.515
+    assert approx_f32(systole_alpha(470_000_000u64), 0.515f32, eps)
+    // t = 620 ms: decay reaches diastolic hold 0.35
+    assert approx_f32(systole_alpha(620_000_000u64), 0.35f32, eps)
+    // Hold through end of cycle (750 ms and 832 ms)
+    assert approx_f32(systole_alpha(750_000_000u64), 0.35f32, eps)
+    assert approx_f32(systole_alpha(832_000_000u64), 0.35f32, eps)
+    // Wrap at 833 ms and 833+90 ms (second beat)
+    assert approx_f32(systole_alpha(833_000_000u64), 0.35f32, eps)
+    assert approx_f32(systole_alpha(923_000_000u64), 1.0f32, eps)
+    assert approx_f32(systole_alpha(1_153_000_000u64), 0.68f32, eps)
+
+    // Motion.Still always holds cursor steady at 1.0 regardless of phase.
+    assert cursor_alpha_for_motion(.Still, 0u64, .FocusedBeating) == 1.0f32
+    assert cursor_alpha_for_motion(.Still, 320_000_000u64, .FocusedBeating) == 1.0f32
+    assert cursor_alpha_for_motion(.Full, 0u64, .FocusedSteady) == 1.0f32
+    assert cursor_alpha_for_motion(.Full, 90_000_000u64, .Unfocused) == 0.55f32
+    // Calm and Full both run systole when focused + beating.
+    assert approx_f32(cursor_alpha_for_motion(.Calm, 320_000_000u64, .FocusedBeating), 0.68f32, eps)
+    assert approx_f32(cursor_alpha_for_motion(.Full, 90_000_000u64, .FocusedBeating), 1.0f32, eps)
+}
+
+test "bleed, flush, and clamp motion curves hit exact DESIGN.md breakpoints" {
+    let eps: f32 = 1e-4f32
+    let s: ichor.serum.Serum = ichor.serum.arterial()
+    let fresh_ui: ui.Color = rgb_to_ui(ichor.serum.FRESH_RGB)
+    let fg_ui: ui.Color = rgb_to_ui(s.fg)
+    let bg_ui: ui.Color = rgb_to_ui(s.bg)
+    let venous_ui: ui.Color = rgb_to_ui(s.venous)
+
+    // Bleed: 180 ms ease-out cubic (progress 0 -> 1, fresh weight 1 -> 0).
+    assert approx_f32(bleed_progress(0u64), 0.0f32, eps)
+    assert approx_f32(bleed_fresh_weight(0u64), 1.0f32, eps)
+    assert bleed_color(fg_ui, fresh_ui, 0u64) == fresh_ui
+    // Midpoint (90 ms): 1 - 0.5^3 = 0.875 progress, 0.125 fresh remaining.
+    assert approx_f32(bleed_progress(90_000_000u64), 0.875f32, eps)
+    assert approx_f32(bleed_fresh_weight(90_000_000u64), 0.125f32, eps)
+    // End of bleed (180 ms) and past end (500 ms): settled to true colour.
+    assert approx_f32(bleed_progress(180_000_000u64), 1.0f32, eps)
+    assert approx_f32(bleed_fresh_weight(180_000_000u64), 0.0f32, eps)
+    assert bleed_color(fg_ui, fresh_ui, 180_000_000u64) == fg_ui
+    assert bleed_color(fg_ui, fresh_ui, 500_000_000u64) == fg_ui
+
+    // Flush: 420 ms ease-in-out out to venous (210 ms) and back to ground (420 ms).
+    assert approx_f32(flush_amount(0u64), 0.0f32, eps)
+    assert flush_ground_color(bg_ui, venous_ui, 0u64) == bg_ui
+    // Quarter (105 ms): halfway up -> 0.5
+    assert approx_f32(flush_amount(105_000_000u64), 0.5f32, eps)
+    // Peak (210 ms): full venous -> 1.0
+    assert approx_f32(flush_amount(210_000_000u64), 1.0f32, eps)
+    assert flush_ground_color(bg_ui, venous_ui, 210_000_000u64) == venous_ui
+    // Three-quarter (315 ms): halfway back -> 0.5
+    assert approx_f32(flush_amount(315_000_000u64), 0.5f32, eps)
+    // End (420 ms) and beyond: back to ground -> 0.0
+    assert approx_f32(flush_amount(420_000_000u64), 0.0f32, eps)
+    assert flush_ground_color(bg_ui, venous_ui, 420_000_000u64) == bg_ui
+    assert approx_f32(flush_amount(900_000_000u64), 0.0f32, eps)
+
+    // Clamp: 160 ms ease-out cubic underline slide.
+    assert approx_f32(clamp_progress(0u64), 0.0f32, eps)
+    assert approx_f32(clamp_lerp(10.0f32, 110.0f32, 0u64), 10.0f32, eps)
+    // Midpoint (80 ms): ease-out cubic = 0.875 -> 10 + 87.5 = 97.5
+    assert approx_f32(clamp_progress(80_000_000u64), 0.875f32, eps)
+    assert approx_f32(clamp_lerp(10.0f32, 110.0f32, 80_000_000u64), 97.5f32, eps)
+    // End (160 ms) and beyond: exact target.
+    assert approx_f32(clamp_progress(160_000_000u64), 1.0f32, eps)
+    assert approx_f32(clamp_lerp(10.0f32, 110.0f32, 160_000_000u64), 110.0f32, eps)
+    assert approx_f32(clamp_lerp(10.0f32, 110.0f32, 300_000_000u64), 110.0f32, eps)
+}
+
+test "flatline_alpha holds constant 0.35 for 600 ms then resumes systole continuously across motion modes" {
+    let eps: f32 = 1e-4f32
+
+    // Pure flatline_alpha breakpoints:
+    // 0..600 ms: flat at 0.35 (no 90 ms upstroke, no 320 ms dicrotic notch).
+    assert approx_f32(flatline_alpha(0u64), 0.35f32, eps)
+    assert approx_f32(flatline_alpha(90_000_000u64), 0.35f32, eps)
+    assert approx_f32(flatline_alpha(260_000_000u64), 0.35f32, eps)
+    assert approx_f32(flatline_alpha(320_000_000u64), 0.35f32, eps)
+    assert approx_f32(flatline_alpha(599_000_000u64), 0.35f32, eps)
+    // At 600 ms: continuous handoff to systole phase 0 (0.35), then normal beat resumes.
+    assert approx_f32(flatline_alpha(600_000_000u64), 0.35f32, eps)
+    assert approx_f32(flatline_alpha(690_000_000u64), 1.00f32, eps)  // +90 ms systolic peak
+    assert approx_f32(flatline_alpha(860_000_000u64), 0.55f32, eps)  // +260 ms trough
+    assert approx_f32(flatline_alpha(920_000_000u64), 0.68f32, eps)  // +320 ms dicrotic notch
+    assert approx_f32(flatline_alpha(1_220_000_000u64), 0.35f32, eps) // +620 ms diastolic baseline
+
+    // Motion = Full: flatlines during < 600 ms, resumes systole after 600 ms.
+    assert approx_f32(
+        cursor_alpha_for_motion_with_flatline(.Full, 90_000_000u64, .FocusedBeating, .Some(90_000_000u64)),
+        0.35f32,
+        eps,
+    )
+    assert approx_f32(
+        cursor_alpha_for_motion_with_flatline(.Full, 320_000_000u64, .FocusedBeating, .Some(599_000_000u64)),
+        0.35f32,
+        eps,
+    )
+    assert approx_f32(
+        cursor_alpha_for_motion_with_flatline(.Full, 0u64, .FocusedBeating, .Some(690_000_000u64)),
+        1.00f32,
+        eps,
+    )
+
+    // Motion = Calm: systole beats normally even when flatline_elapsed_ns is present.
+    assert approx_f32(
+        cursor_alpha_for_motion_with_flatline(.Calm, 90_000_000u64, .FocusedBeating, .Some(90_000_000u64)),
+        1.00f32,
+        eps,
+    )
+    assert approx_f32(
+        cursor_alpha_for_motion_with_flatline(.Calm, 320_000_000u64, .FocusedBeating, .Some(320_000_000u64)),
+        0.68f32,
+        eps,
+    )
+
+    // Motion = Still: static 1.0 regardless of flatline_elapsed_ns.
+    assert approx_f32(
+        cursor_alpha_for_motion_with_flatline(.Still, 90_000_000u64, .FocusedBeating, .Some(90_000_000u64)),
+        1.00f32,
+        eps,
+    )
+    assert approx_f32(
+        cursor_alpha_for_motion_with_flatline(.Still, 0u64, .FocusedBeating, .Some(300_000_000u64)),
+        1.00f32,
+        eps,
+    )
+
+    // cursor_color_override invalidates frame_stamp even when cursor_alpha is static (still mode).
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let cache: PerfusionCache = PerfusionCache.new()
+    let _ = cache.sync_and_clear(mut term, pal)
+    let base_opts: PerfusionOptions = PerfusionOptions {
+        metrics: fallback_cell_metrics(14.0f32),
+        cursor_alpha: 1.0f32,
+        motion: .Still,
+        selection_bg: rgb_to_ui(ser.selection_bg),
+        selection_fg: rgb_to_ui(ser.selection_fg),
+    }
+    let tinted_opts: PerfusionOptions = PerfusionOptions {
+        cursor_color_override: .Some(ser.venous),
+        ..base_opts
+    }
+    let s_base: u64 = frame_stamp(cache, term, base_opts)
+    let s_tinted: u64 = frame_stamp(cache, term, tinted_opts)
+    assert s_base != s_tinted
+    // Same tinted options produce identical frame stamp (idle fast path preserved).
+    assert s_tinted == frame_stamp(cache, term, tinted_opts)
+}

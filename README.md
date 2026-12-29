@@ -485,11 +485,23 @@ The core modules live in the package root.
   `Reflex` matching, `Impulse` routing, modifier/key/pointer translation, and
   `handle_input_event` routing through `vt.Terminal.encode_key`, `encode_mouse`,
   and `encode_focus`.
-- [`perfuse.blood`](perfuse.blood) (`ichor.perfuse`) — font/cell metrics,
-  window-to-grid sizing, SGR style resolution (`map_style`), per-row styled run
-  coalescing (`coalesce_row`), incremental `PerfusionCache` keyed by
-  `vt.Terminal.generation()` and `dirty_words()`, selection rectangles, cursor
-  geometry, and memoized `ui.View` painting (`draw_viewport_cached`).
+- `ichor.perfuse` — everything between a `vt.Terminal` and the window, in five
+  files of one namespace:
+  - [`perfuse.blood`](perfuse.blood) — font/cell metrics, window-to-grid
+    sizing, SGR style resolution (`map_style`), per-row styled run coalescing
+    (`coalesce_row`), the incremental `PerfusionCache` keyed by
+    `vt.Terminal.generation()` and `dirty_words()`, selection rectangles and
+    cursor geometry.
+  - [`perfuse_paint.blood`](perfuse_paint.blood) — the paint pass itself:
+    memoized `ui.View` painting (`draw_viewport_cached`), backgrounds, text,
+    decorations, cursor and image layers.
+  - [`perfuse_motion.blood`](perfuse_motion.blood) — the cardiac and reactive
+    curves (systole, bleed, flush, clamp, flatline) as pure functions of
+    elapsed nanoseconds.
+  - [`perfuse_images.blood`](perfuse_images.blood) — the `ImageCache` keyed on
+    vt's graphics revisions, and placement-to-rectangle geometry.
+  - [`perfuse_png.blood`](perfuse_png.blood) — `vt.KittyImage` decoding and the
+    PNG reader behind `f=100`.
 - [`heart.blood`](heart.blood) (`ichor.heart`) — `Body`, `Signal`, `draw`, `on`,
   `shell`, and `run` integrating `ui.app.Runner`, multi-vein lifecycle, vein
   bar, host font metrics, clipboard sync, pointer selection/clot scrolling, and

@@ -9,3 +9,6 @@
 /ichor
 /Ichor.app/
 /dist/
+
+# Agent worktrees and local Claude Code state
+.claude/
