@@ -26,9 +26,13 @@ pub fn Results.lifetime_row(g: Results, i: u64) -> u64 {
     g.evicted.wrapping_add(g.matches[i].abs_row)
 }
 
-/// Rows this pane has dropped from its clot. The alternate screen has none.
+/// Rows the pane's active screen has dropped off the top.
+///
+/// The alternate screen has no scrollback, but shrinking the window still
+/// discards populated rows from the top of it and counts them — so a match
+/// there moves up by exactly as much, and its own counter is the one to use.
 pub fn evicted_rows(t: vt.Terminal) -> u64 {
-    if t.is_alt_screen() { 0u64 } else { t.primary.evicted_rows }
+    if t.is_alt_screen() { t.alt.evicted_rows } else { t.primary.evicted_rows }
 }
 
 /// True when a group's coordinates still describe what `generation` shows.
@@ -57,9 +61,12 @@ pub struct Mark {
     pub cols: u64,
     /// Whether the match was on the alternate screen.
     pub alt: bool,
-    /// Which pane this was, counted among the panes that had results. If the
-    /// pane itself closes, this is what says where it used to be.
+    /// Which pane this was, counted among the panes that had results, with
+    /// the ids of the panes either side of it. If the pane itself closes,
+    /// these are what say where its matches used to sit.
     pub order: u64,
+    pub prev_id: u64,
+    pub next_id: u64,
 }
 
 pub struct Search {
@@ -155,6 +162,8 @@ pub fn Search.mark(s: Search) -> Option<Mark> {
                 cols: g.cols,
                 alt: g.alt,
                 order: o,
+                prev_id: if o == 0u64 { 0u64 } else { s.groups[o - 1u64].id },
+                next_id: if o + 1u64 < s.groups.len() { s.groups[o + 1u64].id } else { 0u64 },
             })
         }
     }
@@ -232,6 +241,16 @@ priv fn Search.locate(s: Search, m: Mark) -> Placement {
     // either side of it, and that is where the selection belongs: treating a
     // closed middle pane as the last one sends both Enter and Shift+Enter to
     // the wrong end of the list.
+    //
+    // The neighbours say where that is even when several panes closed at
+    // once, as they do when a tab with two panes in it is closed; the ordinal
+    // is only a last resort, for when neither neighbour is left either.
+    for g in s.groups {
+        if m.next_id != 0u64 && g.id == m.next_id { return .After(g.first) }
+    }
+    for g in s.groups {
+        if m.prev_id != 0u64 && g.id == m.prev_id { return .After(g.first + g.matches.len()) }
+    }
     for o in 0u64..s.groups.len() {
         if o >= m.order { return .After(s.groups[o].first) }
     }
@@ -323,7 +342,7 @@ priv fn Search.scan(
     while i < veins.len() {
         if i == active || s.all {
             let kept: Option<Vec<vt.SearchMatch>> = if reuse {
-                reusable_matches(previous, ids[i], veins[i].terminal)
+                take_reusable_matches(mut previous, ids[i], veins[i].terminal)
             } else {
                 .None
             }
@@ -355,10 +374,22 @@ priv fn Search.scan(
     }
 }
 
-/// The matches already held for pane `id`, when they still describe it.
-priv fn reusable_matches(previous: Vec<Results>, id: u64, t: vt.Terminal) -> Option<Vec<vt.SearchMatch>> {
-    for g in previous {
-        if g.id == id && g.describes(t) { return .Some(g.matches.clone()) }
+/// Take the matches already held for pane `id`, when they still describe it.
+///
+/// Taken rather than copied: under Find All with a one-character query a
+/// quiet pane can hold a great many matches, and duplicating all of them on
+/// every refresh — on the UI thread, for panes that did not change — is the
+/// cost this reuse exists to avoid.
+priv fn take_reusable_matches(
+    mut previous: Vec<Results>,
+    id: u64,
+    t: vt.Terminal,
+) -> Option<Vec<vt.SearchMatch>> {
+    for i in 0u64..previous.len() {
+        if previous[i].id == id && previous[i].describes(t) {
+            let taken: Results = previous.remove(i) ?? return .None
+            return .Some(move taken.matches)
+        }
     }
     .None
 }

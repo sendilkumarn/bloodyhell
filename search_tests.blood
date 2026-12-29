@@ -32,7 +32,7 @@ test "a match that has gone hands the selection to the side you were heading" {
     s.current = 1u64
 
     let .Some(m) = s.mark() else { assert false; return }
-    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64, alt: false, order: 0u64 }
+    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64, alt: false, order: 0u64, prev_id: 0u64, next_id: 0u64 }
 
     // Still there: an exact restore, and the caller goes on to advance.
     assert s.restore(m, false)
