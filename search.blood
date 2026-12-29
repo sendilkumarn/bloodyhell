@@ -209,7 +209,9 @@ pub fn Search.rebuild(mut s: Search, mut veins: Vec<ichor.vein.Vein>, ids: Vec<u
         let matcher: regex.Matcher = try {
             regex.Matcher.compile(pattern, regex.CompileOptions {})?
         } catch {
-            _ => { s.invalid = true; return },
+            // A pattern still being typed is refused on nearly every keystroke;
+            // that is the bar saying "Invalid regex", not an error to report.
+            regex.Refused { .. } => { s.invalid = true; return },
         }
         compiled = .Some(move matcher)
     }
