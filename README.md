@@ -34,7 +34,9 @@ afterthought. If you want a terminal to actually use day to day, use Ghostty.
 **no source code, assets, configuration format or branding** with Ghostty — only
 the ambition. The two necessarily agree on the public terminal standards (ECMA-48 / DEC VT /
 xterm sequences, the Kitty keyboard protocol, OSC 8 / 52 / 133), because those
-are open specifications that every terminal implements.
+are open specifications that every terminal implements. What a terminal does
+with `OSC 52` once it has parsed it is a policy question, and ichor answers it
+its own way: see [Clipboard Access](#clipboard-access-osc-52).
 
 Ghostty is MIT licensed; none of it is vendored, copied or translated here.
 
@@ -133,6 +135,10 @@ clipboard), `Cwd` (OSC 7), `Prompt` (OSC 133 prompt/command lifecycle and exit
 codes), and `Flatline` when the child exits. Replies the terminal owes the
 child, such as cursor-position reports, are written straight back to the PTY
 and never surface to the app.
+
+A `Transfusion` is a request, not an instruction: `heart` judges it against
+[`clipboard_write`](#clipboard-access-osc-52) before any of it reaches the
+system clipboard, and never answers a clipboard *read*.
 
 ## Building and Running
 
@@ -284,6 +290,7 @@ quietly.
 | `save_session` | — | `false` | Save a local transcript and tab layout on clean window close |
 | `confirm_on_close` | `confirm_on_clamp` | `true` | Boolean: `true`/`yes`/`on`/`1` or `false`/`no`/`off`/`0` *(parsed and stored in `Marrow`; clamping a vein or closing a window currently completes immediately)* |
 | `motion` | — | `full` | `full` (systole, bleed, flush and clamp), `calm` (systole cursor beat only), `still` (no animation at all) |
+| `clipboard_write` | `osc52_write`, `transfusion_write` | `focused` | `deny` (aliases `never`, `off`, `false`, `none`), `focused` (aliases `focused_only`, `active`), `allow` (aliases `always`, `on`, `true`) — who may replace the system clipboard through `OSC 52`. Clipboard *reads* are always refused and have no setting. See [Clipboard Access](#clipboard-access-osc-52) |
 
 Example marrow file:
 
@@ -300,6 +307,7 @@ shell = /bin/zsh
 shell_args = -l
 option_as_alt = left
 motion = full
+clipboard_write = focused
 ```
 
 ## The mark
@@ -466,6 +474,55 @@ Mouse and vein bar interactions:
   mouse wheel scrolls the clot by 3 lines per notch.
 - The vein bar has clickable tab titles, a `×` to close each tab and a `+` to create a tab.
 
+### Clipboard Access (OSC 52)
+
+`OSC 52` lets a program ask the terminal to put something on the system
+clipboard, or to hand the clipboard back. Both halves are a security problem,
+because anything that can print to a terminal can print `OSC 52`: a `cat` of a
+file someone else wrote, a prompt built from a branch name, a remote host at the
+far end of an `ssh`, a build running in a tab nobody is looking at.
+
+**Writes** are governed by [`clipboard_write`](#supported-keys):
+
+| Value | Who may replace the clipboard |
+|---|---|
+| `deny` | Nobody. Only your own `Cmd+C` (`Aspirate`) writes the clipboard |
+| `focused` *(default)* | Only the pane you are looking at: ichor's window has keyboard focus **and** the request came from the active pane inside it |
+| `allow` | Any pane, foreground or background |
+
+The default is `focused` rather than `deny` because `OSC 52` has one
+overwhelmingly common honest use — a `tmux` or an editor on a remote host
+copying into your local clipboard while you watch it happen — and `deny` would
+break it for everyone to stop an attack that `focused` already stops. It is
+`focused` rather than `allow` because nothing legitimate writes your clipboard
+from a pane you cannot see. An explicit clear (`OSC 52;Pc;`) counts as a write:
+wiping what you were about to paste costs you just as much as replacing it.
+
+"Focused" is settled by stable pane identity, not by position: a pane that
+flatlines is closed while its neighbours are still being read, which promotes
+one of them and renumbers the rest. A write that neighbour queued while it was
+still in the background stays refused — it is judged against the pane that had
+your attention when the read began, not against the promotion you have not seen
+yet.
+
+A refused write is counted on `Body.clipboard_writes_denied` and reported once
+per run on `stderr`, naming the current policy — enough for whoever is debugging
+a remote copy that stopped working, and quiet enough that a program looping on
+`OSC 52` cannot bury every other message.
+
+**Reads** (`OSC 52;Pc;?`, a program asking the terminal to send the clipboard
+back) are refused always, from every pane, with no setting to turn them on. A
+reply would hand whatever you last copied — a password, a token, a recovery
+phrase — to whatever printed the query, and over `ssh` that is a machine you may
+not own. A write at worst costs you a paste; a read is exfiltration. `vt`
+reports the request and never answers one itself, so the refusal is silence:
+nothing is written back to the child. Refusals are counted on
+`Body.clipboard_reads_denied` and reported once per run on `stderr`.
+
+`OSC 5522` (the Kitty multi-MIME clipboard protocol) is parsed by `vt` and
+deliberately not wired to the system clipboard at all, so it is not a way around
+either rule.
+
 ## Module Layout
 
 The core modules live in the package root.
@@ -504,8 +561,8 @@ The core modules live in the package root.
     PNG reader behind `f=100`.
 - [`heart.blood`](heart.blood) (`ichor.heart`) — `Body`, `Signal`, `draw`, `on`,
   `shell`, and `run` integrating `ui.app.Runner`, multi-vein lifecycle, vein
-  bar, host font metrics, clipboard sync, pointer selection/clot scrolling, and
-  PTY fd / timer wakeups.
+  bar, host font metrics, clipboard sync and the `OSC 52` clipboard policy,
+  pointer selection/clot scrolling, and PTY fd / timer wakeups.
 - [`main.blood`](main.blood) (`ichor`) — marrow path resolution
   (`resolve_marrow_path`), marrow loading (`load_marrow`), serum resolution
   (`resolve_serum`), and `main`.

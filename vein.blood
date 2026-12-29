@@ -37,7 +37,12 @@ pub enum ClipboardRequest {
     /// Explicitly clear the named clipboard selection (`OSC 52;Pc;`).
     Clear { selection: str },
     /// Query the named clipboard selection (`OSC 52;Pc;?`), preserving the
-    /// OSC terminator (`Bel` or `St`) for formatting any reply.
+    /// OSC terminator (`Bel` or `St`) in case a reply is ever formatted.
+    ///
+    /// Ichor never formats one: `ichor.heart` refuses every clipboard read,
+    /// because a reply would hand whatever the user last copied to whatever
+    /// printed the query. The terminator is carried anyway so the vein reports
+    /// the request faithfully and the policy lives in one place.
     Query { selection: str, terminator: vt.OscTerminator },
 }
 
@@ -960,6 +965,11 @@ priv fn translate_osc_ext(move ext: vt.OscExtEvent, mut out_symptoms: Vec<Sympto
                 },
             }
         },
+        // Everything else here is reported by `vt` and not yet acted on. That
+        // includes `OSC 5522`, the Kitty multi-MIME clipboard protocol: it does
+        // not become a `Transfusion`, so it is not a second road to the system
+        // clipboard that would walk around `marrow.clipboard_write`. Wiring it
+        // up later means giving it the same policy, not a new one.
         _ => {},
     }
 }

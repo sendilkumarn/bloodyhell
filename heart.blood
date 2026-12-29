@@ -114,6 +114,10 @@ pub struct Body {
     pub scale: f32,
     pub palpitation_count: u64,
     pub clipboard: str,
+    /// `OSC 52` clipboard writes refused by `marrow.clipboard_write` this run.
+    pub clipboard_writes_denied: u64 = 0u64,
+    /// `OSC 52` clipboard reads refused this run, which is every one received.
+    pub clipboard_reads_denied: u64 = 0u64,
     pub should_quit: bool,
     pub needs_redraw: bool,
     pub vein_caches: Vec<ichor.perfuse.PerfusionCache>,
@@ -143,6 +147,8 @@ pub struct Body {
     priv metrics_dirty: bool,
     priv pending_clipboard_write: Option<str>,
     priv pending_transfuse_request: bool,
+    priv write_denial_reported: bool = false,
+    priv read_denial_reported: bool = false,
 }
 
 /// Construct initial organism state and draw the first terminal vein.
@@ -681,6 +687,17 @@ pub fn Body.pump_all(
 ) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
     let any_bytes: bool = false
     let any_visual: bool = false
+    // Which pane had the user's attention when this pump began, by stable id
+    // rather than by index. Indices move underneath us: a vein that flatlines
+    // is clamped mid-loop, which shifts the ones after it and promotes a
+    // neighbour to active. A clipboard write that neighbour queued while it was
+    // still in the background must not be let through on the strength of a
+    // promotion the user has not even seen yet.
+    let focused_id: Option<u64> = if b.focused && b.active_vein < b.vein_ids.len() {
+        .Some(b.vein_ids[b.active_vein])
+    } else {
+        .None
+    }
     let i: u64 = 0u64
 
     while i < b.veins.len() {
@@ -712,7 +729,12 @@ pub fn Body.pump_all(
                     }
                 },
                 .Transfusion(req) => {
-                    apply_transfusion_symptom(mut b, move req)
+                    let from_focused: bool = if focused_id is .Some(fid) {
+                        i < b.vein_ids.len() && b.vein_ids[i] == fid
+                    } else {
+                        false
+                    }
+                    apply_transfusion_symptom(mut b, from_focused, move req)
                 },
                 .Prompt(pe) => {
                     if apply_prompt_symptom(mut b, i, pe) && i == b.active_vein {
@@ -2124,19 +2146,79 @@ priv fn apply_prompt_symptom(mut b: Body, idx: u64, pe: vt.PromptEvent) -> bool 
     }
 }
 
-priv fn apply_transfusion_symptom(mut b: Body, move req: ichor.vein.ClipboardRequest) {
+/// Apply one `OSC 52` request under `marrow.clipboard_write`.
+///
+/// Every byte a child prints is attacker-controlled as soon as the child reads
+/// anything it did not write: a `cat` of a downloaded file, a prompt built from
+/// a branch name, a remote host at the far end of an `ssh`. So the request is
+/// judged by where it came from, not by what it asks for. `from_focused` is
+/// that judgement, made by the caller against the pane the user was looking at
+/// when the pump began — see `Body.pump_all`.
+priv fn apply_transfusion_symptom(
+    mut b: Body,
+    from_focused: bool,
+    move req: ichor.vein.ClipboardRequest,
+) needs { std.sys.Stdio } {
+    let may_write: bool = b.marrow.clipboard_write.permits(from_focused)
     match move req {
         .Set { data, .. } => {
-            let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move data)
-            let text: str = bytes.into_str_lossy()
-            b.clipboard = text.clone()
-            b.pending_clipboard_write = .Some(move text)
+            if may_write {
+                let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move data)
+                let text: str = bytes.into_str_lossy()
+                b.clipboard = text.clone()
+                b.pending_clipboard_write = .Some(move text)
+            } else {
+                deny_clipboard_write(mut b)
+            }
         },
         .Clear { .. } => {
-            b.clipboard = ""
-            b.pending_clipboard_write = .Some("")
+            // Clearing is a write. It destroys what the user was about to paste
+            // just as thoroughly as replacing it would, so it is governed by the
+            // same setting.
+            if may_write {
+                b.clipboard = ""
+                b.pending_clipboard_write = .Some("")
+            } else {
+                deny_clipboard_write(mut b)
+            }
         },
-        .Query { .. } => {},
+        .Query { .. } => {
+            // Reads are refused always, from every pane, with no setting to
+            // turn them back on. A reply hands whatever the user last copied —
+            // a password, a token, a recovery phrase — to whatever printed the
+            // query, and across an `ssh` that is a machine they may not own.
+            // Writes at least only cost the user a paste; a read is
+            // exfiltration, and no amount of it is worth a feature.
+            //
+            // The refusal is silence: `vt` reports the request and never
+            // answers one itself, so not replying here is the whole of it. This
+            // arm exists to say that on purpose rather than by omission.
+            b.clipboard_reads_denied += 1u64
+            if !b.read_denial_reported {
+                b.read_denial_reported = true
+                std.sys.Stdio.eprintln(
+                    "ichor: refused an OSC 52 clipboard read; ichor never reports the clipboard to a child process"
+                )
+            }
+        },
+    }
+}
+
+/// Record a clipboard write the policy refused.
+///
+/// The count is what tests and diagnostics read. The single line on `stderr` is
+/// for the developer whose remote `tmux` copy stopped working, and it names the
+/// setting and its current value so the next step is obvious. It is printed
+/// once per run and never again: a program that writes the clipboard in a loop
+/// would otherwise bury every other message ichor has to give.
+priv fn deny_clipboard_write(mut b: Body) needs { std.sys.Stdio } {
+    b.clipboard_writes_denied += 1u64
+    if !b.write_denial_reported {
+        b.write_denial_reported = true
+        let policy: str = b.marrow.clipboard_write.name()
+        std.sys.Stdio.eprintln(
+            "ichor: refused an OSC 52 clipboard write (clipboard_write = $policy); set clipboard_write = allow in marrow to permit writes from any pane"
+        )
     }
 }
 

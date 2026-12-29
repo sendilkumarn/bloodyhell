@@ -31,7 +31,7 @@ priv fn assert_parse_invariants(input: str, move base: Marrow) {
 }
 
 priv fn build_hostile_config(mut t: std.Tape) -> str {
-    let keys: [str; 16] = [
+    let keys: [str; 17] = [
         "font_family",
         "font_size",
         "serum",
@@ -47,9 +47,10 @@ priv fn build_hostile_config(mut t: std.Tape) -> str {
         "option_as_alt",
         "confirm_on_close",
         "motion",
+        "clipboard_write",
         "unknown-custom-key",
     ]
-    let vals: [str; 22] = [
+    let vals: [str; 24] = [
         "",
         "   ",
         "\"\"",
@@ -71,6 +72,8 @@ priv fn build_hostile_config(mut t: std.Tape) -> str {
         "9999999999",
         "true",
         "still",
+        "focused",
+        "deny",
         "-l -c \"echo # not comment\" 'a b'",
     ]
     let out: std.text.Builder = std.text.Builder.new()
@@ -80,8 +83,8 @@ priv fn build_hostile_config(mut t: std.Tape) -> str {
         let form: u64 = t.pick(6u64)
         if form == 0u64 {
             // Known or unknown key = interesting edge value + optional inline comment.
-            let k: str = keys[t.pick(16u64)]
-            let v: str = vals[t.pick(22u64)]
+            let k: str = keys[t.pick(17u64)]
+            let v: str = vals[t.pick(24u64)]
             out.push_str(k)
             out.push_str(" = ")
             out.push_str(v)
@@ -229,6 +232,7 @@ priv const README_EXAMPLE: str = "# ~/.config/ichor/marrow\n"
     .concat("shell_args = -l\n")
     .concat("option_as_alt = left\n")
     .concat("motion = full\n")
+    .concat("clipboard_write = focused\n")
 
 priv const README_REMAINING_KEYS: str = "tmux_path = /opt/homebrew/bin/tmux\n"
     .concat("save_session = true\n")
@@ -237,6 +241,8 @@ priv const README_REMAINING_KEYS: str = "tmux_path = /opt/homebrew/bin/tmux\n"
     .concat("clot = 500\n")
     .concat("scrollback_lines = 500\n")
     .concat("confirm_on_clamp = false\n")
+    .concat("osc52_write = deny\n")
+    .concat("transfusion_write = allow\n")
 
 test "the marrow example we publish parses clean and names a serum that exists" {
     let res: ParseResult = parse(README_EXAMPLE)
@@ -257,6 +263,7 @@ test "the marrow example we publish parses clean and names a serum that exists" 
     assert res.marrow.shell_args[0] == "-l"
     assert res.marrow.option_as_alt == .Left
     assert res.marrow.motion == .Full
+    assert res.marrow.clipboard_write == .Focused
 }
 
 test "every key and alias the README documents is a key the parser knows" {
@@ -270,6 +277,8 @@ test "every key and alias the README documents is a key the parser knows" {
     assert res.marrow.serum == "plasma"
     assert res.marrow.clot_lines == 500u64
     assert !res.marrow.confirm_on_close
+    // Both clipboard aliases reach the same setting; the last line wins.
+    assert res.marrow.clipboard_write == .Allow
 }
 
 test "the serums the README tabulates are exactly the serums the code ships" {
@@ -284,6 +293,8 @@ test "the serums the README tabulates are exactly the serums the code ships" {
     // Every default the marrow table prints.
     assert Marrow.default().font_family == "Menlo"
     assert Marrow.default().window_padding == 12.0f32
+    assert Marrow.default().clipboard_write == DEFAULT_CLIPBOARD_WRITE
+    assert DEFAULT_CLIPBOARD_WRITE.name() == "focused"
 }
 
 test "a rejected shell takes its arguments down with it" {
