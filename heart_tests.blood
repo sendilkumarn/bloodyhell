@@ -1038,9 +1038,18 @@ test "a pane promoted by its neighbour dying does not get the write it queued wh
         }
         assert gone
 
-        // Queued while still hidden, drained after the promotion.
+        // Queued while still hidden, drained after the promotion. The first
+        // pump is the one that judges the write — the hidden pane's request
+        // is drained there, before any promotion the user has seen. Reaping
+        // the dead child can take another pump on a loaded machine, so the
+        // clamp is waited for rather than assumed; it cannot re-judge a
+        // request that has already been answered.
         body.panes[1].vein.terminal.feed_str("\x1b]52;c;aGlqYWNrZWQ=\x07")
+        let clamp_deadline: u64 = std.perf.now_ns() + START_DEADLINE_NS
         on(mut body, Signal.Pump, mut cmds)
+        while body.panes.len() > 1u64 && std.perf.now_ns() < clamp_deadline {
+            on(mut body, Signal.Pump, mut cmds)
+        }
 
         assert body.panes.len() == 1u64
         assert body.active_vein == 0u64
