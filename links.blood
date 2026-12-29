@@ -1,0 +1,266 @@
+namespace ichor.links
+
+// Links in terminal output: the ones a program declared with OSC 8, and the
+// ones that are only text until someone looks at them. Everything here is a
+// pure function over a row of text, so what counts as a link — and what is
+// refused — can be pinned by tests rather than discovered by clicking.
+
+/// Schemes ichor will hand to the desktop. Everything else is text.
+///
+/// A terminal shows bytes that any program, any file and any remote host can
+/// choose. Opening those bytes is handing a stranger the keyboard, so the list
+/// is short and deliberate: `file:` can open anything on disk, `javascript:`
+/// and `data:` execute, and a scheme nobody recognises is whatever happens to
+/// be registered for it on this machine.
+pub const OPENABLE_SCHEMES: [str; 4] = ["http://", "https://", "mailto:", "ftp://"]
+
+/// Where a link sits on one row, as byte offsets into that row's text.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// True when `url` begins with a scheme we are willing to open, and has
+/// something after it.
+pub fn is_openable(url: str) -> bool {
+    scheme_len_at(url, 0u64) > 0u64 && url.len() > scheme_len_at(url, 0u64)
+}
+
+/// The length of the openable scheme at `at`, or `0`.
+///
+/// Compares the bytes in place, against one bounded prefix at a time: a row
+/// of a terminal is scanned at every boundary, and copying the rest of the
+/// row to lowercase at each one would make finding no links at all cost
+/// quadratic time and a great deal of garbage.
+priv fn scheme_len_at(line: str, at: u64) -> u64 {
+    for scheme in OPENABLE_SCHEMES {
+        if matches_ascii_icase(line, at, scheme) { return scheme.len() }
+    }
+    0u64
+}
+
+/// True when `line` holds `needle` at `at`, ignoring ASCII case. `needle` is
+/// always lowercase here.
+priv fn matches_ascii_icase(line: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > line.len() { return false }
+    let i: u64 = 0u64
+    while i < needle.len() {
+        if ascii_lower_byte(line.byte(at + i)) != needle.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+/// True for a byte that can sit inside a URL without ending it.
+///
+/// This is the printable ASCII a URL may contain, minus the characters that
+/// terminals and prose put *around* links: quotes, angle brackets, backticks
+/// and whitespace. Bytes above 0x7E are allowed through so an IRI pasted into
+/// a terminal survives; the opener quotes the whole thing anyway.
+priv fn is_url_byte(b: u8) -> bool {
+    if b <= 0x20u8 || b == 0x7Fu8 { return false }
+    b != 0x22u8 && b != 0x27u8 && b != 0x3Cu8 && b != 0x3Eu8 && b != 0x60u8 && b != 0x5Cu8
+}
+
+/// True for a byte a scheme name may contain (RFC 3986: letters, digits,
+/// `+`, `-`, `.`). A link cannot begin straight after one of these, because
+/// then it is the tail of a longer word.
+priv fn is_scheme_byte(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x2Bu8 || b == 0x2Du8 || b == 0x2Eu8
+}
+
+/// True for punctuation that ends a sentence rather than a URL.
+priv fn is_trailing_punctuation(b: u8) -> bool {
+    b == 0x2Eu8 || b == 0x2Cu8 || b == 0x3Bu8 || b == 0x3Au8 || b == 0x21u8 || b == 0x3Fu8
+}
+
+/// Trim the characters that follow a URL in prose rather than belong to it.
+///
+/// A sentence ending in a link leaves a full stop on it; a link in brackets
+/// leaves a `)`. Closing brackets are only trimmed when the URL does not open
+/// one itself, because a Wikipedia path may legitimately end in `)`.
+priv fn trim_url_end(line: str, start: u64, end: u64) -> u64 {
+    let stop: u64 = end
+    while stop > start {
+        let b: u8 = line.byte(stop - 1u64)
+        if is_trailing_punctuation(b) {
+            stop -= 1u64
+        } else if b == 0x29u8 && count_byte(line, start, stop, 0x28u8) < count_byte(line, start, stop, 0x29u8) {
+            stop -= 1u64
+        } else if b == 0x5Du8 && count_byte(line, start, stop, 0x5Bu8) < count_byte(line, start, stop, 0x5Du8) {
+            stop -= 1u64
+        } else {
+            break
+        }
+    }
+    stop
+}
+
+priv fn count_byte(line: str, start: u64, end: u64, target: u8) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        if line.byte(i) == target { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+/// Every openable URL in one row of text, in the order they appear.
+///
+/// Matching starts at a scheme rather than at a word, so `see https://a/b` and
+/// `(https://a/b)` both find the same link, and a bare `example.com` finds
+/// none: guessing that a word is a host is how a terminal opens a browser at
+/// something the user only meant to read.
+pub fn find_urls(line: str) -> Vec<Span> {
+    let out: Vec<Span> = Vec.new<Span>()
+    let i: u64 = 0u64
+    let n: u64 = line.len()
+    while i < n {
+        let start: u64 = scheme_start_at(line, i)
+        if start == n { break }
+        let end: u64 = start
+        while end < n && is_url_byte(line.byte(end)) { end += 1u64 }
+        let stop: u64 = trim_url_end(line, start, end)
+        if stop > start && is_openable(line[start..stop].clone()) {
+            out.push(Span { start, end: stop })
+        }
+        i = if end > start { end } else { start + 1u64 }
+    }
+    out
+}
+
+/// The offset of the next scheme at or after `from`, or `line.len()`.
+priv fn scheme_start_at(line: str, from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = line.len()
+    while i < n {
+        // A scheme only starts a link where a scheme could start:
+        // `xhttps://` is part of a word, while `path=https://` is not. The
+        // cheap test comes first, so most positions cost one comparison.
+        if i == 0u64 || !is_scheme_byte(line.byte(i - 1u64)) {
+            let len: u64 = scheme_len_at(line, i)
+            if len > 0u64 && i + len < n { return i }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// The URL covering byte offset `at` in `line`, if any.
+pub fn url_at(line: str, at: u64) -> Option<str> {
+    for span in find_urls(line) {
+        if at >= span.start && at < span.end {
+            return .Some(line[span.start..span.end].clone())
+        }
+    }
+    .None
+}
+
+/// The command that hands `url` to the desktop, as a program and its one
+/// argument. `.None` when the scheme is not one we open.
+///
+/// The URL is passed as an argument, never as part of a command line: no
+/// shell is involved at any point, so a URL containing `;` or `$(...)` is a
+/// URL and nothing else.
+pub fn open_command(url: str) -> Option<(str, str)> {
+    if !is_openable(url) { return .None }
+    match std.os.target() {
+        .MacOs => .Some(("/usr/bin/open", url.clone())),
+        .Linux => .Some(("xdg-open", url.clone())),
+        _ => .None,
+    }
+}
+
+/// The byte offset in `line` where display column `col` begins.
+///
+/// Terminal columns are display cells, not bytes and not scalars: a wide
+/// glyph covers two, a combining mark none. Clicking anywhere on a wide glyph
+/// lands on the glyph.
+pub fn byte_at_col(line: str, col: u64) -> u64 {
+    let width: u64 = 0u64
+    let i: u64 = 0u64
+    while i < line.len() {
+        let j: u64 = next_boundary(line, i)
+        let w: u64 = std.text.str_width_range(line, i, j)
+        if width + w > col { return i }
+        width += w
+        i = j
+    }
+    line.len()
+}
+
+/// The next character boundary at or after `i + 1`.
+priv fn next_boundary(line: str, i: u64) -> u64 {
+    let j: u64 = i + 1u64
+    while j < line.len() && !line.is_char_boundary(j) { j += 1u64 }
+    j
+}
+
+namespace ichor.heart
+
+/// The link under the pointer, if there is one.
+///
+/// A hyperlink the program declared with `OSC 8` wins: it says what it means,
+/// including where the visible text says something else. Failing that the row
+/// is read for a URL, which is how most output carries one.
+priv fn link_at_point(b: Body, x: f32, y: f32) -> Option<str> {
+    if b.active_vein >= b.panes.len() { return .None }
+    let .Some(pt) = point_to_abs_cell(b, x, y) else { return .None }
+    let top: u64 = ichor.perfuse.viewport_top_abs_row(b.panes[b.active_vein].vein.terminal)
+    if pt.abs_row < top { return .None }
+    let row: u64 = pt.abs_row - top
+    if b.panes[b.active_vein].vein.terminal.size().rows <= row { return .None }
+
+    if b.panes[b.active_vein].vein.terminal.hyperlink_at(row, pt.col) is .Some(link) {
+        if ichor.links.is_openable(link.uri) { return .Some(link.uri.clone()) }
+        // A declared link we will not open is still a link: reading the row
+        // for one underneath it would open something the program did not mean.
+        return .None
+    }
+
+    let line: str = b.panes[b.active_vein].vein.terminal.row_text(row)
+    ichor.links.url_at(line, ichor.links.byte_at_col(line, pt.col))
+}
+
+/// Open the link under the pointer, answering whether there was one.
+///
+/// The URL is remembered rather than opened here: handing it to the desktop
+/// means running a program, and the input path has no business doing that.
+/// `run` picks it up on its way round the loop.
+priv fn open_link_at(mut b: Body, x: f32, y: f32) -> bool {
+    let .Some(url) = link_at_point(b, x, y) else { return false }
+    b.pending_open = .Some(move url)
+    b.needs_redraw = true
+    true
+}
+
+/// Hand a link the user clicked to the desktop.
+///
+/// Nothing here goes near a shell: the program is named outright and the URL
+/// is one argument, so a URL holding `;` or `$(…)` is a URL. The scheme was
+/// checked when the link was found and is checked again here, because this is
+/// the last place that can refuse it.
+priv fn flush_pending_open(mut b: Body) needs { std.sys.Process, std.sys.Stdio } {
+    let taken: Option<str> = move b.pending_open
+    b.pending_open = .None
+    let .Some(url) = move taken else { return }
+    let .Some((program, arg)) = ichor.links.open_command(url) else { return }
+    let cmd: std.sys.Command = std.sys.command(program)
+    std.sys.arg(mut cmd, arg)
+    // A desktop opener answers in milliseconds; the budget is only so that one
+    // that does not cannot hold the frame.
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if done.is_none() {
+        std.sys.Stdio.eprintln("ichor: could not open $url")
+    }
+}

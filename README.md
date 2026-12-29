@@ -499,6 +499,22 @@ tightens up and drops the key hint, so the buttons are always reachable.
 Answering `Enter` on the window's question quits exactly as closing the window
 always did, session snapshot included. Cancelling writes nothing at all.
 
+### Links
+
+`Cmd`+click opens the link under the pointer: the hyperlink a program declared
+with OSC 8 if there is one, otherwise a URL read out of the row. It works while
+a program is tracking the mouse, because that is the only way to say it.
+
+Only `http`, `https`, `mailto` and `ftp` are opened. `file:` reaches anything on
+disk, `data:` and `javascript:` execute, and a scheme nobody recognises is
+whatever happens to be registered for it on this machine — so a link a program
+printed cannot talk ichor into any of them. A bare `example.com` is text, not a
+link: guessing that a word is a host is how a terminal opens a browser at
+something you only meant to read.
+
+The URL is handed to `open` (macOS) or `xdg-open` (Linux) as a single argument.
+No shell is involved at any point.
+
 ### Search
 
 Press `Cmd+F` to search the focused pane’s screen and scrollback, or
@@ -608,6 +624,10 @@ The core modules live in the package root.
 - [`marrow.blood`](marrow.blood) (`ichor.marrow`) — `Marrow` defaults,
   `key = value` parser (`parse`, `parse_over`, `load_file`), warning collection,
   and typed `ParseError`.
+- [`links.blood`](links.blood) (`ichor.links`) — what counts as a link in a
+  row of terminal text, which schemes may be opened, and the column-to-byte
+  mapping a click needs; plus the `ichor.heart` glue that resolves the link
+  under the pointer and hands it to the desktop.
 - [`serum.blood`](serum.blood) (`ichor.serum`) — `Serum` definition,
   `vt.Palette` conversion, built-in serums (`arterial`, `venous`, `plasma`,
   `oxide`), `names`, and `lookup`.
