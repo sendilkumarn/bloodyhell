@@ -1,0 +1,184 @@
+namespace ichor.bench
+
+// Benchmarks for the two paths that decide whether Ichor feels fast: bytes
+// arriving from the child, and a frame being built from the grid. The README
+// said for a long time that performance had not been measured under load;
+// this is the measurement.
+//
+//   blood bench                    every benchmark
+//   blood bench -k feed            only the feed path
+//   blood bench --save main        record a baseline
+//   blood bench --compare main     fail if it regressed
+//
+// A benchmark may not declare `needs`, so nothing here spawns a PTY or opens
+// a window. Everything runs against a `vt.Terminal` built in memory, which is
+// the same object the real application feeds and renders from.
+
+/// A window nearer the one someone actually uses than the traditional 24x80.
+priv const ROWS: u64 = 50u64
+priv const COLS: u64 = 160u64
+
+/// Lines per feed iteration: enough that per-iteration overhead is noise
+/// against the work being measured.
+priv const FEED_LINES: u64 = 256u64
+
+/// Plain ASCII log lines, the shape of `cat` on a build log.
+priv fn plain_payload() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < FEED_LINES {
+        out.push_str("2026-12-29T13:24:17Z  INFO  worker ")
+        out.push_hex(i, 4u64, .Lower)
+        out.push_str(" processed a batch of records in 14ms\r\n")
+        i += 1u64
+    }
+    out
+}
+
+/// The same volume of text carrying colour, the shape of a test runner or
+/// `ls --color`. Every SGR escape is a state change the parser cannot skip.
+priv fn sgr_payload() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < FEED_LINES {
+        out.push_str("\x1b[32mok\x1b[0m \x1b[1;34msrc/module")
+        out.push_hex(i, 3u64, .Lower)
+        out.push_str(".blood\x1b[0m \x1b[90m(")
+        out.push_hex(i, 2u64, .Lower)
+        out.push_str("ms)\x1b[0m\r\n")
+        i += 1u64
+    }
+    out
+}
+
+/// Wide and combining scalars, which take the grid's slower path: a wide cell
+/// occupies two columns and writes a spacer beside itself.
+priv fn wide_payload() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < FEED_LINES {
+        out.push_str("日本語のテキスト 🚀 👍🏽 👨‍👩‍👧‍👦 🇯🇵 mixed with ascii ")
+        out.push_hex(i, 3u64, .Lower)
+        out.push_str("\r\n")
+        i += 1u64
+    }
+    out
+}
+
+priv fn fresh_terminal() -> vt.Terminal {
+    ichor.vein.build_terminal(ichor.marrow.Marrow.default(), ROWS, COLS)
+}
+
+/// Feeding is driven by the terminal's own cursor afterwards, so the work
+/// cannot be elided as dead. The read is negligible beside 256 lines of parse.
+priv fn feed_bench(mut b: std.perf.Bencher, payload: Vec<u8>) -> u64 {
+    let term: vt.Terminal = fresh_terminal()
+    b.set_bytes_per_iter(payload.len())
+    let acc: u64 = 0u64
+    while b.step() {
+        term.feed(payload.view_of())
+        acc = acc.wrapping_add(term.cursor().row)
+    }
+    acc
+}
+
+pub fn bench_feed_plain(mut b: std.perf.Bencher) -> u64 {
+    feed_bench(mut b, plain_payload())
+}
+
+pub fn bench_feed_sgr(mut b: std.perf.Bencher) -> u64 {
+    feed_bench(mut b, sgr_payload())
+}
+
+pub fn bench_feed_wide(mut b: std.perf.Bencher) -> u64 {
+    feed_bench(mut b, wide_payload())
+}
+
+/// Coalescing turns a grid of cells into the styled runs the renderer draws.
+/// It runs for every frame that is not fully cached, so its cost is the floor
+/// on frame time.
+pub fn bench_render_coalesce_viewport(mut b: std.perf.Bencher) -> u64 {
+    let term: vt.Terminal = fresh_terminal()
+    let pal: vt.Palette = ichor.serum.arterial().to_palette()
+    // set_palette takes ownership, so the terminal gets its own copy and `pal`
+    // stays usable for the render calls below.
+    term.set_palette(ichor.serum.arterial().to_palette())
+    term.feed(sgr_payload().view_of())
+
+    let acc: u64 = 0u64
+    while b.step() {
+        let rows: Vec<ichor.perfuse.RowRuns> = ichor.perfuse.coalesce_viewport(term, pal)
+        acc = acc.wrapping_add(rows.len())
+    }
+    acc
+}
+
+/// The idle frame. The README claims dirty-word tracking means an idle frame
+/// rebuilds nothing; this is what makes that claim a number rather than a
+/// promise. It should be far cheaper than the two benchmarks around it.
+pub fn bench_render_cache_sync_idle(mut b: std.perf.Bencher) -> u64 {
+    let term: vt.Terminal = fresh_terminal()
+    let pal: vt.Palette = ichor.serum.arterial().to_palette()
+    // set_palette takes ownership, so the terminal gets its own copy and `pal`
+    // stays usable for the render calls below.
+    term.set_palette(ichor.serum.arterial().to_palette())
+    term.feed(sgr_payload().view_of())
+
+    let cache: ichor.perfuse.PerfusionCache = ichor.perfuse.PerfusionCache.new()
+    // Settle the cache and clear the dirty words, so the loop measures the
+    // steady state rather than the first build.
+    let _ = cache.sync_and_clear(mut term, pal)
+
+    let acc: u64 = 0u64
+    while b.step() {
+        if cache.sync(term, pal) {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}
+
+/// A frame after a single line of output: the common case while a command
+/// runs. The gap between this and the idle benchmark is what dirty tracking
+/// is worth.
+pub fn bench_render_cache_sync_after_one_line(mut b: std.perf.Bencher) -> u64 {
+    let term: vt.Terminal = fresh_terminal()
+    let pal: vt.Palette = ichor.serum.arterial().to_palette()
+    // set_palette takes ownership, so the terminal gets its own copy and `pal`
+    // stays usable for the render calls below.
+    term.set_palette(ichor.serum.arterial().to_palette())
+    term.feed(sgr_payload().view_of())
+
+    let cache: ichor.perfuse.PerfusionCache = ichor.perfuse.PerfusionCache.new()
+    let _ = cache.sync_and_clear(mut term, pal)
+
+    let line: Vec<u8> = Vec.new<u8>()
+    line.push_str("\x1b[33mwarn\x1b[0m something happened on this line\r\n")
+
+    let acc: u64 = 0u64
+    while b.step() {
+        term.feed(line.view_of())
+        if cache.sync_and_clear(mut term, pal) {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}
+
+/// One keystroke, from the UI event to the bytes the child receives. Cheap by
+/// construction, but it sits on the latency path where nothing else does.
+pub fn bench_key_encode(mut b: std.perf.Bencher) -> u64 {
+    let term: vt.Terminal = fresh_terminal()
+    let mods: ui.Mods = ui.Mods { cmd: false, shift: false, opt: false, ctrl: false }
+
+    let acc: u64 = 0u64
+    while b.step() {
+        match ichor.pulse.key_to_vt_event(.Enter, mods, .Press) {
+            .Some(ev) => {
+                acc = acc.wrapping_add(term.encode_key(ev, .None).len())
+            },
+            .None => {},
+        }
+    }
+    acc
+}
