@@ -177,7 +177,7 @@ priv fn request_close(
     intent: ichor.confirm.Intent,
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    let busy: u64 = b.busy_pane_count(intent)
+    let busy: u64 = if takes_work_with_it(b, intent) { b.busy_pane_count(intent) } else { 0u64 }
     if !b.marrow.confirm_on_close || busy == 0u64 {
         b.confirm = ichor.confirm.Confirm {}
         apply_close(mut b, intent, mut cmds)
@@ -189,12 +189,29 @@ priv fn request_close(
         busy,
         opened_ns: b.now_ns,
     }
+    // The question is answered at the terminal viewport, which is where `on`
+    // reads keys from. Without this, clicking a tab's `×` leaves the focus on
+    // that button and neither Enter nor Esc would ever reach the panel.
+    cmds.focus(terminal_view_id())
     // A half-finished drag must not survive behind the panel: the pointer stops
     // reaching the terminal and the divider here, so nothing would ever end it.
     b.dragging = .None
     b.selecting = false
     b.pointer.reset()
     b.needs_redraw = true
+}
+
+/// Whether carrying out `intent` would really stop what is running.
+///
+/// It would not under tmux: there, closing the window only detaches the clients
+/// and every shell keeps running inside the tmux server, ready to be reattached
+/// (see Circulation in the README). Asking then would be a question about
+/// nothing, and tmux's own alternate screen would make it a question on every
+/// window close. Closing a pane or a tab still queues `kill-session`, so those
+/// really do stop work and still ask.
+priv fn takes_work_with_it(b: Body, intent: ichor.confirm.Intent) -> bool {
+    if intent is .Window { return b.marrow.tmux_path.is_empty() }
+    true
 }
 
 /// Carry out a close that has either been confirmed or never needed asking.
@@ -218,6 +235,39 @@ priv fn apply_close(
             b.should_quit = true
             cmds.quit()
         },
+    }
+}
+
+/// Keep a pending question pointing at something that still exists, just before
+/// the vein at `idx` is removed.
+///
+/// A `.Tab` question names one of the tab's panes; if that pane exits on its own
+/// the id stops resolving and answering yes would close nothing while the rest
+/// of the tab stayed open. Point the question at a surviving pane of the same
+/// tab instead, and take it down when the last thing it named is gone.
+priv fn retarget_confirm_before_close(mut b: Body, idx: u64) {
+    if !b.confirm.open || idx >= b.vein_ids.len() { return }
+    let gone: u64 = b.vein_ids[idx]
+    match b.confirm.intent {
+        .Pane(id) => {
+            if id == gone {
+                b.confirm = ichor.confirm.Confirm {}
+                b.needs_redraw = true
+            }
+        },
+        .Tab(id) => {
+            if id != gone { return }
+            let tab: u64 = b.layout.tab(gone)
+            for vid in b.vein_ids {
+                if vid != gone && b.layout.tab(vid) == tab {
+                    b.confirm.intent = .Tab(vid)
+                    return
+                }
+            }
+            b.confirm = ichor.confirm.Confirm {}
+            b.needs_redraw = true
+        },
+        .Window => {},
     }
 }
 
@@ -258,21 +308,64 @@ priv fn cancel_close(mut b: Body, mut cmds: ui.Cmds<Signal>) {
     cmds.focus(terminal_view_id())
 }
 
+/// Whether `mods` carries any modifier at all.
+///
+/// A destructive close is only ever answered by a bare key: `Cmd+Shift+Enter` is
+/// the zoom shortcut, and treating it as approval to stop someone's work would
+/// be the worst kind of surprise.
+priv fn any_modifier(mods: ui.Mods) -> bool {
+    mods.cmd || mods.ctrl || mods.opt || mods.shift
+}
+
 /// Handle one key press while the question is up. Returns `true` whenever the
 /// question is up, because every other key is swallowed: a question on screen
 /// must never be answered by the program underneath it.
+///
+/// Only a deliberate, bare, fresh press answers it. An auto-repeat from a key
+/// that was already held down when the question went up is not an answer, and
+/// the key that does answer is held until its release so neither its repeats nor
+/// its key-up reach the child afterwards.
 priv fn confirm_key(
     mut b: Body,
     key: ui.KeyIn,
+    mods: ui.Mods,
+    repeat: bool,
     mut cmds: ui.Cmds<Signal>,
 ) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if b.answered_key is .Some(answered) {
+        // Swallow the auto-repeats of the press that answered the last question;
+        // a fresh press of the same key is the user's own again, so release the
+        // hold rather than risk a key that never works after a lost key-up.
+        if key == answered && repeat { return true }
+        b.answered_key = .None
+    }
     if !b.confirm.open { return false }
+    if repeat || any_modifier(mods) { return true }
     if key is .Enter {
+        b.answered_key = .Some(key)
         confirm_close(mut b, mut cmds)
     } else if key is .Escape {
+        b.answered_key = .Some(key)
         cancel_close(mut b, mut cmds)
     }
     true
+}
+
+/// Handle one key release, swallowing the release of the key that answered the
+/// question. Returns `true` when the release must not reach the child.
+///
+/// A shell in the Kitty keyboard protocol's event-reporting mode sees releases,
+/// and an Enter release with no matching press — in another pane, after the
+/// question closed one — is a keyboard state the child cannot make sense of.
+priv fn confirm_key_up(mut b: Body, key: ui.KeyIn) -> bool {
+    if b.confirm.open { return true }
+    if b.answered_key is .Some(answered) {
+        if key == answered {
+            b.answered_key = .None
+            return true
+        }
+    }
+    false
 }
 
 /// Draw the pending close confirmation over the terminal: a scrim in the

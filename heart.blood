@@ -188,6 +188,9 @@ pub struct Body {
     priv drain_moving: bool = true,
     priv write_denial_reported: bool = false,
     priv read_denial_reported: bool = false,
+    /// The bare key that answered the last close question, held until its
+    /// release so neither its repeats nor its key-up reach the child.
+    priv answered_key: Option<ui.KeyIn> = .None,
 }
 
 /// Construct initial organism state and draw the first terminal vein.
@@ -1161,7 +1164,7 @@ pub fn on(
             transfuse_text_into_active(mut b, text)
         },
         .KeyDown { key, mods, repeat } => {
-            if confirm_key(mut b, key, mut cmds) { return }
+            if confirm_key(mut b, key, mods, repeat, mut cmds) { return }
             if workspace_key(b, key, mods) {
                 if !repeat { b.cycle_backwards = .Some(key is .Left) }
                 return
@@ -1174,7 +1177,7 @@ pub fn on(
             )
         },
         .KeyUp { key, mods } => {
-            if b.confirm.open || b.search.open || workspace_key(b, key, mods) { return }
+            if confirm_key_up(mut b, key) || b.search.open || workspace_key(b, key, mods) { return }
             dispatch_pulse(
                 mut b,
                 make_input_event(.KeyUp { key }, 0.0f32, 0.0f32, mods),
@@ -2080,6 +2083,7 @@ priv fn clamp_vein_at(
     if idx >= b.veins.len() {
         return
     }
+    retarget_confirm_before_close(mut b, idx)
     let was_split = b.layout.count() < b.veins.len()
     let closing_active = idx == b.active_vein
     let fallback = b.layout.close(b.vein_ids[idx])

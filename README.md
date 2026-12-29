@@ -457,18 +457,25 @@ shell sitting at its prompt closes as quietly as it always did.
   want the exact rule; `ichor` would rather close quietly than ask every time.
 
 Closing a tab or the window asks once, counting every busy pane in what would
-close. The question stays up until you answer it:
+close. [With tmux enabled](#circulation), closing the window only detaches and
+every shell keeps running, so nothing is lost and nothing is asked; closing a
+pane or a tab stops its shell for real and still asks.
+
+The question stays up until you answer it:
 
 | Key | Action |
 |---|---|
 | `Enter` | Close (or quit), stopping what is running |
 | `Esc` | Cancel and change nothing |
 
-`Cancel` and `Close` buttons do the same with the pointer. While the question is
-up, no keystroke, paste or click reaches the shell underneath it; output keeps
-arriving and keeps scrolling behind the panel. The panel is drawn in the active
-serum's colours, and under `motion = full` it fades in over `140 ms`; under
-`calm` and `still` it is simply there.
+Only a bare, fresh press counts: `Cmd+Shift+Enter` is the zoom shortcut, and an
+auto-repeat from a key you were already holding when the question appeared is
+not an answer. `Cancel` and `Close` buttons do the same with the pointer. While
+the question is up, no keystroke, paste or click reaches the shell underneath
+it — not even the release of the key that answered it; output keeps arriving and
+keeps scrolling behind the panel. The panel is drawn in the active serum's
+colours, and under `motion = full` it fades in over `140 ms`; under `calm` and
+`still` it is simply there.
 
 Answering `Enter` on the window's question quits exactly as closing the window
 always did, session snapshot included. Cancelling writes nothing at all.
