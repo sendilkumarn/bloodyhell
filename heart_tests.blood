@@ -605,8 +605,13 @@ test "tmux recovery orders sparse IDs numerically and only explicit tab close st
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let .Some(bin) = std.sys.Env.var_non_empty("ICHOR_TEST_TMUX") else { return }
         let pid: u32 = std.os.current_pid()
+        // A tmux client lives on the alternate screen, which is exactly the
+        // evidence the close question looks for, so every close here would
+        // stop and ask. This test is about which shells tmux keeps, not about
+        // being asked, so it answers the question in advance.
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
             tmux_path: move bin, tmux_socket: "ichor-tabs-test-$pid", shell: "/bin/sh",
+            confirm_on_close: false,
         }
         let names: [str; 3] = ["vein-10", "vein-2", "vein-02"]
         for name in names {
