@@ -536,9 +536,11 @@ Remaining graphics gaps and other missing or unverified features:
   flatline failure cue), but does not auto-inject integration scripts into
   `zsh`/`bash`/`fish`; configure your shell to emit OSC 133 sequences.
 - **Ligatures and complex shaping** are untested.
-- **Mouse selection accuracy** is unverified. Pointer hit-testing offsets by the
-  window padding but not the chrome strip; this looks correct because the events
-  are viewport-relative, but nobody has confirmed it by dragging.
+- **Mouse selection** hit-testing is settled and guarded by a test: `on_input`
+  binds to the terminal stack, not the root column, so pointer coordinates and
+  pane rects share an origin and no chrome offset is wanted. What is still
+  unverified is whether the cell metrics match the advance the font renders at.
+  See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) #4.
 - **Wide CJK and emoji** are handled by `vt` but have not been checked on screen.
 - **GPU submission, font rasterization and on-screen frame time** are not
   measured. The emulator and render-plan paths are: see

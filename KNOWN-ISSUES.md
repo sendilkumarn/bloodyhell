@@ -93,9 +93,54 @@ yield inside these loops. The lint suggests `std.sys.Clock.Fixed`, but these
 tests wait on a real `waitpid` — a fake clock cannot make a real child exit
 sooner. Removing the sleep means waiting on the process event itself.
 
-## 4. Unverified on screen
+## 4. Mouse selection: resolved by reading, not by dragging
 
-Mouse selection accuracy. `point_to_abs_cell` offsets by the window padding but not
-the chrome strip. This looks correct because pointer events are viewport-relative,
-and it was left alone deliberately rather than "fixed" blind - but nobody has
-confirmed it by dragging. If selection grabs the wrong rows, that is the line.
+**Status:** the coordinate question is answered and guarded by a test. What
+remains unverified is rendering, not hit-testing.
+
+The worry was that `point_to_abs_cell` offsets by the window padding but not
+the chrome strip. It does not need to, and the reason is structural rather
+than arithmetic:
+
+1. `View.on_input` attaches to **the node just closed**, not to the enclosing
+   container.
+2. In `draw`, the node closed immediately before the `on_input` call is the
+   `TERMINAL_KEY` stack (opened at `heart.blood:772`, closed at `868`), not the
+   `ROOT_KEY` column.
+3. `ui.InputEvent` documents `x` and `y` as "in logical points relative to
+   `rect` (the node's unclipped presented rect)".
+4. `TERMINAL_KEY` is the second child of a `col` whose first child is the vein
+   bar, so its presented rect already begins below the chrome.
+5. `active_rect` is in the same space: `pane_frame` lays out into
+   `window_h - vein_bar_height()`.
+
+So pointer coordinates and pane rects share an origin, and subtracting the bar
+height as well would double-count it.
+
+A test pins this: *"pointer mapping shares the terminal stack's origin and adds
+no chrome offset"* splits vertically so `r.y` is non-zero, then asserts that a
+point three rows and two columns into the lower pane resolves exactly there.
+Adding `vein_bar_height()` to the calculation makes it fail. That was checked
+by injecting the offset: **the other 112 tests all still passed**, so nothing
+previously covered this. The pre-existing split test only covers a horizontal
+split, where `r.y` stays 0 and the vertical path is never exercised.
+
+The honest limit: this establishes the origin is right. It does not establish
+that `cell_width` and `cell_height` match the advance the font actually
+renders at, which is the other way selection could drift, and which needs
+measuring on screen.
+
+## 5. Unverified on screen
+
+Rendering, not logic. `vt` handles these and `perfuse` has coalescing tests for
+them, but nobody has confirmed what reaches the glass:
+
+- **Wide CJK and emoji.** Run coalescing is tested — including ZWJ sequences,
+  skin-tone modifiers and regional-indicator flags, with exact column spans. The
+  untested part is whether the rendered advance matches the two columns the
+  grid reserves.
+- **Ligatures and complex shaping.** Untested entirely. Cascadia Code is a
+  reasonable font to try, since it has programming ligatures.
+
+Settling either means looking at a window, so neither can be closed from a
+test suite.

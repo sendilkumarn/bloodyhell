@@ -638,6 +638,57 @@ test "tmux recovery orders sparse IDs numerically and only explicit tab close st
     }
 }
 
+/// KNOWN-ISSUES #4 asked whether pointer hit-testing needs to offset by the
+/// chrome strip as well as the window padding. It does not, and the reason is
+/// structural rather than arithmetic.
+///
+/// `View.on_input` attaches to "the node just closed", and in `draw` the node
+/// closed immediately before the `on_input` call is the TERMINAL_KEY stack,
+/// not the ROOT_KEY column. `ui.InputEvent` reports `x` and `y` relative to
+/// that node's presented rect, and TERMINAL_KEY is the second child of a `col`
+/// whose first child is the vein bar — so its rect already begins below the
+/// chrome. `active_rect` works in the same space, because `pane_frame` lays
+/// out into `window_h - vein_bar_height()`. The two agree, and subtracting the
+/// bar height as well would double-count it.
+///
+/// This test pins the arithmetic that conclusion rests on. The split test
+/// below covers only a horizontal split, where `r.y` stays 0 and the vertical
+/// path is never exercised.
+test "pointer mapping shares the terminal stack's origin and adds no chrome offset" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let ser = ichor.serum.arterial()
+        let b = Body.new(m, ser)?
+        let cmds = ui.Cmds.new<Signal>()
+        let shift = ui.Mods { cmd: true, shift: true }
+
+        // The chrome strip is always reserved, so a window-relative origin
+        // would have to show up in the arithmetic below.
+        assert b.vein_bar_height() > 0.0f32
+
+        // Split vertically, putting the active pane below the top of the
+        // terminal area so that r.y is non-zero.
+        on(mut b, .KeyDown { key: .Char { ch: 68u32 }, mods: shift, repeat: false }, mut cmds)
+        let r = active_rect(b)
+        assert r.y > 0.0f32
+
+        let pad = m.window_padding
+        // The pane's own top-left is its row 0, column 0.
+        assert point_to_abs_cell(b, r.x + pad, r.y + pad)
+            == .Some(vt.AbsPoint { abs_row: 0u64, col: 0u64 })
+
+        // Three rows down and two columns across resolves exactly there. This
+        // is the assertion that pins the origin: adding or removing the vein
+        // bar height would move the row and fail here.
+        let x = r.x + pad + b.metrics.cell_width * 2.5f32
+        let y = r.y + pad + b.metrics.cell_height * 3.5f32
+        assert point_to_abs_cell(b, x, y)
+            == .Some(vt.AbsPoint { abs_row: 3u64, col: 2u64 })
+
+        b.clamp_all()
+    }
+}
+
 test "split panes share a tab, route input locally, drag, zoom and restore in a fresh body" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
