@@ -450,7 +450,9 @@ evidence:
   command started running) until the next `A`, `B` or `D` (a new prompt, a line
   being read, or the command finishing). A missing `D` is not fatal — the next
   prompt ends the command too. This is the only signal that sees a command which
-  prints nothing and leaves the screen alone.
+  prints nothing and leaves the screen alone, and it is read from the emulator's
+  own retained state, so a pane that floods its output cannot lose the mark and
+  be closed without a word.
 - **The alternate screen is active**, which `vim`, `less`, `htop` and friends
   switch to and a shell at its prompt never does. This is all `ichor` has to go
   on with no shell integration at all, and it still catches a full-screen program
@@ -471,8 +473,9 @@ close. [With tmux enabled](#circulation), closing the window only detaches and
 every shell keeps running, so nothing is lost and nothing is asked; closing a
 pane or a tab stops its shell for real and still asks.
 
-A tab is named in the question, because the `×` of a tab you are not looking at
-closes work the panel is covering. The running count stays live: a command that
+A tab is named in the question, shortened to 28 columns, because the `×` of a
+tab you are not looking at closes work the panel is covering — and a title is the
+child's to choose, so it is never allowed to push the buttons off the window. The running count stays live: a command that
 finishes while the question is up stops being claimed. The question still waits
 until you answer it, even once nothing is running — a panel that closed itself
 would hand your next keystroke to a shell you were not looking at.
@@ -634,9 +637,9 @@ The core modules live in the package root.
   - [`perfuse_png.blood`](perfuse_png.blood) — `vt.KittyImage` decoding and the
     PNG reader behind `f=100`.
 - [`confirm.blood`](confirm.blood) (`ichor.confirm`) — the close confirmation:
-  `PaneWork` tracking the OSC 133 prompt/command lifecycle per pane, the
-  `work_to_lose` predicate, the `Confirm` panel state and its text, plus the
-  panel's own drawing, focus trapping and key handling.
+  the `work_to_lose` predicate over `vt`'s retained OSC 133 semantic region and
+  the alternate screen, the `Confirm` panel state and its text, plus the panel's
+  own drawing, focus trapping and key handling.
 - [`heart.blood`](heart.blood) (`ichor.heart`) — `Body`, `Signal`, `draw`, `on`,
   `shell`, and `run` integrating `ui.app.Runner`, multi-vein lifecycle, vein
   bar, host font metrics, clipboard sync and the `OSC 52` clipboard policy,

@@ -62,11 +62,11 @@ PTY on one side of it and a window on the other.
    image cache and placement geometry) and `perfuse_png.blood` (decoding).
 
 6. `confirm.blood` — `ichor.confirm`
-   The close confirmation behind `marrow.confirm_on_close`: `PaneWork` folding
-   the OSC 133 prompt/command lifecycle per pane, the `work_to_lose` predicate
-   (a running command, or the alternate screen), and the in-window panel — serum
-   colours, `motion`-aware fade, `Enter` closes and `Esc` cancels, and nothing
-   underneath it is live, keyboard included.
+   The close confirmation behind `marrow.confirm_on_close`: the `work_to_lose`
+   predicate (a running command, read from `vt`'s retained OSC 133 semantic
+   region, or the alternate screen) and the in-window panel — serum colours,
+   `motion`-aware fade, `Enter` closes and `Esc` cancels, and nothing underneath
+   it is live, keyboard included.
 
 7. `heart.blood` — `ichor.heart`
    `ui.app` wiring: `Body` (veins, active vein, marrow, palette, font size),

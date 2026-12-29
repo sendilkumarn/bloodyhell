@@ -74,10 +74,10 @@ pub enum Signal {
     WindowChanged(ui.WindowInfo),
     /// The user requested to close the window.
     WindowCloseRequested,
-    /// Answer the open close confirmation with yes and carry the close out.
-    ConfirmClose,
-    /// Answer the open close confirmation with no and leave everything running.
-    CancelClose,
+    /// Answer close confirmation `seq` with yes and carry the close out.
+    ConfirmClose(u64),
+    /// Answer close confirmation `seq` with no and leave everything running.
+    CancelClose(u64),
     ToggleQuick,
     CloseTab(u64),
     /// Execute a high-level reflex from `ichor.pulse`.
@@ -161,7 +161,6 @@ pub struct Body {
     priv vein_ids: Vec<u64>,
     priv vein_cursor_failed: Vec<bool>,
     priv vein_flatline_start: Vec<Option<u64>>,
-    priv vein_work: Vec<ichor.confirm.PaneWork>,
     priv pending_stops: Vec<u64> = Vec.new<u64>(),
     priv recent_vein_id: u64 = 0u64,
     /// When the open search last rescanned, so a flood of output cannot make
@@ -191,6 +190,9 @@ pub struct Body {
     /// Keys whose press the close question swallowed, each held until its own
     /// release so neither its repeats nor its key-up reach the child afterwards.
     priv held_keys: Vec<ui.KeyIn> = Vec.new<ui.KeyIn>(),
+    /// Serial number of the last close question raised, so an answer aimed at a
+    /// question that has been replaced cannot answer the one replacing it.
+    priv next_confirm_seq: u64 = 0u64,
 }
 
 /// Construct initial organism state and draw the first terminal vein.
@@ -321,7 +323,6 @@ pub fn Body.from_veins(
     let vein_ids: Vec<u64> = Vec.with_capacity(veins.len())
     let vein_cursor_failed: Vec<bool> = Vec.with_capacity(veins.len())
     let vein_flatline_start: Vec<Option<u64>> = Vec.with_capacity(veins.len())
-    let vein_work: Vec<ichor.confirm.PaneWork> = Vec.with_capacity(veins.len())
 
     let bleed_on: bool = marrow.motion.allows_effects()
     let i: u64 = 0u64
@@ -334,7 +335,6 @@ pub fn Body.from_veins(
         vein_ids.push(i + 1u64)
         vein_cursor_failed.push(false)
         vein_flatline_start.push(.None)
-        vein_work.push(ichor.confirm.PaneWork {})
         i += 1u64
     }
     let next_vein_id: u64 = veins.len() + 1u64
@@ -372,7 +372,6 @@ pub fn Body.from_veins(
         vein_ids: move vein_ids,
         vein_cursor_failed: move vein_cursor_failed,
         vein_flatline_start: move vein_flatline_start,
-        vein_work: move vein_work,
         next_vein_id,
         pointer: ichor.pulse.PointerState.new(),
         host_metrics: .None,
@@ -710,7 +709,6 @@ priv fn append_vein(
     b.dragging = .None
     b.vein_cursor_failed.push(false)
     b.vein_flatline_start.push(.None)
-    b.vein_work.push(ichor.confirm.PaneWork {})
     let next_idx: u64 = b.veins.len() - 1u64
     b.active_vein = next_idx
     if b.marrow.motion.allows_effects() && had_multiple && split.is_none() {
@@ -1140,11 +1138,11 @@ pub fn on(
         .WindowCloseRequested => {
             request_close(mut b, .Window, mut cmds)
         },
-        .ConfirmClose => {
-            confirm_close(mut b, mut cmds)
+        .ConfirmClose(seq) => {
+            confirm_close_seq(mut b, seq, mut cmds)
         },
-        .CancelClose => {
-            cancel_close(mut b, mut cmds)
+        .CancelClose(seq) => {
+            cancel_close_seq(mut b, seq, mut cmds)
         },
         .Reflex(reflex) => {
             if swallow_while_open(mut b, mut cmds) { return }
@@ -1193,7 +1191,10 @@ pub fn on(
             )
         },
         .TextInput(text) => {
-            if b.confirm.open { return }
+            if b.confirm.open {
+                hold_text_key(mut b, text)
+                return
+            }
             if b.search.open {
                 b.search.insert(text)
                 refresh_search(mut b, mut cmds)
@@ -2150,13 +2151,6 @@ priv fn clamp_vein_at(
             std.sys.Stdio.eprintln("ichor: failed to remove flatline state for vein $idx")
         },
     }
-    try {
-        let _ = b.vein_work.remove(idx)?
-    } catch {
-        std.NotFound => {
-            std.sys.Stdio.eprintln("ichor: failed to remove prompt lifecycle state for vein $idx")
-        },
-    }
 
     b.selecting = false
     b.pointer.reset()
@@ -2355,11 +2349,6 @@ priv fn aspirate_active(mut b: Body) {
 }
 
 priv fn apply_prompt_symptom(mut b: Body, idx: u64, pe: vt.PromptEvent) -> bool {
-    // Record the lifecycle before anything else: `confirm_on_close` reads it on
-    // a path that has nothing to do with the cursor's failure colouring.
-    if idx < b.vein_work.len() {
-        b.vein_work[idx].observe(pe)
-    }
     if idx >= b.vein_cursor_failed.len() || idx >= b.vein_flatline_start.len() {
         return false
     }
