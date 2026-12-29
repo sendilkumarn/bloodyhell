@@ -875,6 +875,23 @@ test "input ichor could not deliver is reported to the user, held, and then clea
         assert text.contains("4096 KiB")
         assert b.needs_redraw
 
+        // The same failure on the next poll is already on screen: saying it
+        // again would only bury the user under it.
+        let first_at: u64 = 1000u64
+        b.now_ns = first_at + 1000u64
+        b.needs_redraw = false
+        report_write(mut b, "paste", .Err(ichor.vein.WriteError.Backpressure {
+            queued: 4194304u64,
+            refused: 2097152u64,
+        }))
+        assert !b.needs_redraw
+        if b.notice is .Some(n) {
+            assert n.at_ns == first_at
+        } else {
+            assert false
+        }
+        b.now_ns = first_at
+
         // It holds for a fixed span, then stops being drawn, and the next pump
         // retires it and asks for the frame that takes it off the bar.
         b.now_ns = 1000u64 + NOTICE_HOLD_NS - 1u64

@@ -844,7 +844,16 @@ priv fn size_label(n: u64) -> str {
 }
 
 /// Show `text` in the vein bar and log it, replacing any notice already there.
+///
+/// A failure the poll cadence keeps hitting would otherwise repeat sixty times a
+/// second: the same message, while the one on screen is still legible, is
+/// already being said.
 priv fn notify(mut b: Body, move text: str) needs { std.sys.Stdio } {
+    if b.notice is .Some(n) {
+        if n.text == text && b.now_ns < n.at_ns + NOTICE_HOLD_NS {
+            return
+        }
+    }
     std.sys.Stdio.eprintln("ichor: $text")
     b.notice = .Some(Notice { text: move text, at_ns: b.now_ns })
     b.needs_redraw = true
