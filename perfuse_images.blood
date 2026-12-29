@@ -1,0 +1,1588 @@
+namespace ichor.perfuse
+
+// Inline images: the GPU texture cache keyed on vt's graphics revisions, and
+// the geometry that turns a vt placement into a rectangle in the viewport.
+// Decoding lives next door in perfuse_png.blood.
+
+// ============================================================================
+// Inline Images (Kitty Graphics Protocol + DEC Sixel via vt's unified store)
+// ============================================================================
+
+/// Abstract GPU image sink used by `ImageCache` so upload/reuse/replace/release
+/// decisions can be exercised deterministically without a native desktop window.
+priv trait ImageSink {
+    fn upload_image(mut s: Self, rgba: [u8], w: u64, h: u64) -> ui.ImageId
+    fn replace_image(mut s: Self, id: ui.ImageId, rgba: [u8], w: u64, h: u64) -> ui.ImageId
+    fn release_image(mut s: Self, id: ui.ImageId)
+}
+
+/// One GPU texture lifecycle action planned by `ImageCache.sync_plan`.
+@derive(Eq, Show)
+pub enum ImageAction {
+    /// Upload a newly placed image as a GPU RGBA8888 texture.
+    Upload {
+        vein_id: u64,
+        vt_image_id: u32,
+        root_gen: u64,
+        anim_gen: u64,
+        frame_num: u32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    /// Replace an already-uploaded GPU texture when `vt` updated its pixel data or active frame.
+    Replace {
+        vein_id: u64,
+        vt_image_id: u32,
+        existing_id: ui.ImageId,
+        root_gen: u64,
+        anim_gen: u64,
+        frame_num: u32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    /// Release a GPU texture whose `vt` image was evicted/unplaced or whose owning vein closed.
+    Release {
+        ui_id: ui.ImageId,
+    },
+}
+
+@derive(Copy)
+priv struct ImageCacheEntry {
+    vein_id: u64,
+    vt_image_id: u32,
+    ui_id: ui.ImageId,
+    root_gen: u64,
+    anim_gen: u64,
+    frame_num: u32,
+    width: u32,
+    height: u32,
+    failed: bool,
+}
+
+@derive(Copy)
+priv struct VeinImageRev {
+    vein_id: u64,
+    last_kitty_rev: u64,
+}
+
+/// Retained GPU image cache owned by `heart.Body`, mapping `(vein_id, vt_image_id)`
+/// to an uploaded `ui.ImageId` and keyed by `vt.Terminal.kitty_revision()` so
+/// unchanged frames perform zero uploads or scans.
+pub struct ImageCache {
+    priv entries: Vec<ImageCacheEntry>,
+    priv vein_revs: Vec<VeinImageRev>,
+    priv pending_releases: Vec<ui.ImageId>,
+    priv cache_rev: u64,
+}
+
+/// Construct an empty `ImageCache` with zero heap allocations.
+pub fn ImageCache.new() -> ImageCache {
+    ImageCache {
+        entries: Vec.new<ImageCacheEntry>(),
+        vein_revs: Vec.new<VeinImageRev>(),
+        pending_releases: Vec.new<ui.ImageId>(),
+        cache_rev: 0u64,
+    }
+}
+
+/// Monotonic revision bumped only when cached `ui.ImageId` bindings change.
+pub fn ImageCache.revision(c: ImageCache) -> u64 {
+    c.cache_rev
+}
+
+/// Number of currently live uploaded GPU images held across all veins.
+pub fn ImageCache.live_count(c: ImageCache) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if !c.entries[i].ui_id.is_none() {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Number of queued `ui.ImageId` handles waiting to be released on the host window.
+pub fn ImageCache.pending_release_count(c: ImageCache) -> u64 {
+    c.pending_releases.len()
+}
+
+/// True when at least one evicted/closed-vein GPU texture awaits host release.
+pub fn ImageCache.has_pending_releases(c: ImageCache) -> bool {
+    c.pending_release_count() > 0u64
+}
+
+/// Look up the uploaded `ui.ImageId` for `(vein_id, vt_image_id)`, or `ui.ImageId.none()`.
+pub fn ImageCache.lookup(c: ImageCache, vein_id: u64, vt_image_id: u32) -> ui.ImageId {
+    if vt_image_id == 0u32 {
+        return ui.ImageId.none()
+    }
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        let e: ImageCacheEntry = c.entries[i]
+        if e.vein_id == vein_id && e.vt_image_id == vt_image_id {
+            return e.ui_id
+        }
+        i += 1u64
+    }
+    ui.ImageId.none()
+}
+
+/// O(1) check for whether `vein_id`'s `vt.Terminal.kitty_revision()` differs from
+/// the last synced revision. Returns `false` for untouched terminals with `rev == 0`.
+pub fn ImageCache.vein_needs_sync(c: ImageCache, vein_id: u64, term: vt.Terminal) -> bool {
+    let rev: u64 = term.kitty_revision()
+    let i: u64 = 0u64
+    while i < c.vein_revs.len() {
+        if c.vein_revs[i].vein_id == vein_id {
+            return c.vein_revs[i].last_kitty_rev != rev
+        }
+        i += 1u64
+    }
+    rev != 0u64
+}
+
+/// Queue every uploaded GPU image owned by `vein_id` for release and remove all
+/// cache metadata for that vein (called when a vein closes/clamps).
+pub fn ImageCache.evict_vein(mut c: ImageCache, vein_id: u64) {
+    let changed: bool = false
+    let write_e: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        let entry: ImageCacheEntry = c.entries[i]
+        if entry.vein_id == vein_id {
+            if !entry.ui_id.is_none() {
+                c.pending_releases.push(entry.ui_id)
+                changed = true
+            }
+        } else {
+            c.entries[write_e] = entry
+            write_e += 1u64
+        }
+        i += 1u64
+    }
+    c.entries.truncate(write_e)
+
+    let write_r: u64 = 0u64
+    let j: u64 = 0u64
+    while j < c.vein_revs.len() {
+        let vr: VeinImageRev = c.vein_revs[j]
+        if vr.vein_id != vein_id {
+            c.vein_revs[write_r] = vr
+            write_r += 1u64
+        }
+        j += 1u64
+    }
+    c.vein_revs.truncate(write_r)
+
+    if changed {
+        c.cache_rev = c.cache_rev.wrapping_add(1u64)
+    }
+}
+
+/// Pure sync planner: inspect `term.kitty_revision()` and return the exact
+/// `ImageAction`s needed to keep GPU uploads in sync with `term.sink.kitty`.
+///
+/// Keyed by `kitty_revision()`: when unchanged and no releases are pending, returns
+/// an empty `Vec` immediately with zero scans and zero allocations.
+pub fn ImageCache.sync_plan(
+    mut c: ImageCache,
+    vein_id: u64,
+    term: vt.Terminal,
+) -> Vec<ImageAction> {
+    let actions: Vec<ImageAction> = Vec.new<ImageAction>()
+
+    if c.pending_releases.len() > 0u64 {
+        let p: u64 = 0u64
+        while p < c.pending_releases.len() {
+            let id: ui.ImageId = c.pending_releases[p]
+            if !id.is_none() {
+                actions.push(.Release { ui_id: id })
+            }
+            p += 1u64
+        }
+        c.pending_releases.clear()
+    }
+
+    let rev: u64 = term.kitty_revision()
+    let rev_idx: Option<u64> = find_vein_rev_index(c, vein_id)
+    match rev_idx {
+        .Some(ri) => {
+            if c.vein_revs[ri].last_kitty_rev == rev {
+                return actions
+            }
+        },
+        .None => {
+            if rev == 0u64 {
+                return actions
+            }
+        },
+    }
+
+    // 1. Collect unique image IDs referenced by active placements on either screen.
+    let placed_ids: Vec<u32> = Vec.new<u32>()
+    let pi: u64 = 0u64
+    while pi < term.sink.kitty.placements.len() {
+        let pid: u32 = term.sink.kitty.placements[pi].image_id
+        if pid != 0u32 && !vec_contains_u32(placed_ids.view_of(), pid) {
+            placed_ids.push(pid)
+        }
+        pi += 1u64
+    }
+
+    // 2. Release cached images that have been evicted/deleted from vt's store or
+    //    no longer have any active placement (e.g. scrolled out of clot or deleted).
+    let write_e: u64 = 0u64
+    let ei: u64 = 0u64
+    let evicted_any: bool = false
+    while ei < c.entries.len() {
+        let entry: ImageCacheEntry = c.entries[ei]
+        let gone: bool = entry.vein_id == vein_id
+            && (term.sink.kitty.get_image(entry.vt_image_id).is_none()
+                || !vec_contains_u32(placed_ids.view_of(), entry.vt_image_id))
+        if gone {
+            if !entry.ui_id.is_none() {
+                actions.push(.Release { ui_id: entry.ui_id })
+                evicted_any = true
+            }
+        } else {
+            c.entries[write_e] = entry
+            write_e += 1u64
+        }
+        ei += 1u64
+    }
+    c.entries.truncate(write_e)
+    if evicted_any {
+        c.cache_rev = c.cache_rev.wrapping_add(1u64)
+    }
+
+    // 3. Upload newly placed images, reuse unchanged ones, and replace mutated ones.
+    let k: u64 = 0u64
+    while k < placed_ids.len() {
+        let vt_id: u32 = placed_ids[k]
+        if term.sink.kitty.get_image(vt_id) is .Some(img_idx) {
+            let img: vt.KittyImage = term.sink.kitty.images[img_idx]
+            let root_gen: u64 = img.root_gen
+            let anim_gen: u64 = img.anim_gen
+            let frame_num: u32 = img.current_frame
+            match find_cache_entry_index(c, vein_id, vt_id) {
+                .Some(ci) => {
+                    let existing: ImageCacheEntry = c.entries[ci]
+                    if existing.root_gen != root_gen
+                        || existing.anim_gen != anim_gen
+                        || existing.frame_num != frame_num
+                    {
+                        match decode_kitty_image_rgba(img) {
+                            .Some((w, h, rgba)) => {
+                                if !existing.ui_id.is_none() {
+                                    actions.push(.Replace {
+                                        vein_id,
+                                        vt_image_id: vt_id,
+                                        existing_id: existing.ui_id,
+                                        root_gen,
+                                        anim_gen,
+                                        frame_num,
+                                        width: w,
+                                        height: h,
+                                        rgba: move rgba,
+                                    })
+                                } else {
+                                    actions.push(.Upload {
+                                        vein_id,
+                                        vt_image_id: vt_id,
+                                        root_gen,
+                                        anim_gen,
+                                        frame_num,
+                                        width: w,
+                                        height: h,
+                                        rgba: move rgba,
+                                    })
+                                }
+                            },
+                            .None => {
+                                if !existing.ui_id.is_none() {
+                                    actions.push(.Release { ui_id: existing.ui_id })
+                                    c.cache_rev = c.cache_rev.wrapping_add(1u64)
+                                }
+                                c.entries[ci] = ImageCacheEntry {
+                                    vein_id,
+                                    vt_image_id: vt_id,
+                                    ui_id: ui.ImageId.none(),
+                                    root_gen,
+                                    anim_gen,
+                                    frame_num,
+                                    width: img.width,
+                                    height: img.height,
+                                    failed: true,
+                                }
+                            },
+                        }
+                    }
+                },
+                .None => {
+                    match decode_kitty_image_rgba(img) {
+                        .Some((w, h, rgba)) => {
+                            actions.push(.Upload {
+                                vein_id,
+                                vt_image_id: vt_id,
+                                root_gen,
+                                anim_gen,
+                                frame_num,
+                                width: w,
+                                height: h,
+                                rgba: move rgba,
+                            })
+                        },
+                        .None => {
+                            c.entries.push(ImageCacheEntry {
+                                vein_id,
+                                vt_image_id: vt_id,
+                                ui_id: ui.ImageId.none(),
+                                root_gen,
+                                anim_gen,
+                                frame_num,
+                                width: img.width,
+                                height: img.height,
+                                failed: true,
+                            })
+                        },
+                    }
+                },
+            }
+        }
+        k += 1u64
+    }
+
+    // 4. Record the synchronized kitty_revision for this vein.
+    match find_vein_rev_index(c, vein_id) {
+        .Some(ri) => {
+            c.vein_revs[ri].last_kitty_rev = rev
+        },
+        .None => {
+            c.vein_revs.push(VeinImageRev { vein_id, last_kitty_rev: rev })
+        },
+    }
+
+    actions
+}
+
+/// Commit the `ui.ImageId` returned by `upload_image` or `replace_image` for an action.
+pub fn ImageCache.apply_upload_result(
+    mut c: ImageCache,
+    vein_id: u64,
+    vt_image_id: u32,
+    root_gen: u64,
+    anim_gen: u64,
+    frame_num: u32,
+    width: u32,
+    height: u32,
+    ui_id: ui.ImageId,
+) {
+    let entry: ImageCacheEntry = ImageCacheEntry {
+        vein_id,
+        vt_image_id,
+        ui_id,
+        root_gen,
+        anim_gen,
+        frame_num,
+        width,
+        height,
+        failed: ui_id.is_none(),
+    }
+    match find_cache_entry_index(c, vein_id, vt_image_id) {
+        .Some(ci) => {
+            c.entries[ci] = entry
+        },
+        .None => {
+            c.entries.push(entry)
+        },
+    }
+    c.cache_rev = c.cache_rev.wrapping_add(1u64)
+}
+
+/// Synchronize `vein_id` against `term` using any pure `ImageSink` (e.g. a headless test sink).
+priv fn ImageCache.sync_vein_with<S: ImageSink>(
+    mut c: ImageCache,
+    vein_id: u64,
+    term: vt.Terminal,
+    mut sink: S,
+) {
+    let actions: Vec<ImageAction> = c.sync_plan(vein_id, term)
+    for act in move actions {
+        match move act {
+            .Upload { vein_id: vid, vt_image_id, root_gen, anim_gen, frame_num, width, height, rgba } => {
+                let ui_id: ui.ImageId = sink.upload_image(rgba.view_of(), width.to_u64(), height.to_u64())
+                c.apply_upload_result(vid, vt_image_id, root_gen, anim_gen, frame_num, width, height, ui_id)
+            },
+            .Replace { vein_id: vid, vt_image_id, existing_id, root_gen, anim_gen, frame_num, width, height, rgba } => {
+                let ui_id: ui.ImageId = sink.replace_image(existing_id, rgba.view_of(), width.to_u64(), height.to_u64())
+                c.apply_upload_result(vid, vt_image_id, root_gen, anim_gen, frame_num, width, height, ui_id)
+            },
+            .Release { ui_id } => {
+                sink.release_image(ui_id)
+            },
+        }
+    }
+}
+
+/// Drain any queued closed-vein releases through a pure `ImageSink`.
+priv fn ImageCache.flush_releases_with<S: ImageSink>(mut c: ImageCache, mut sink: S) {
+    let i: u64 = 0u64
+    while i < c.pending_releases.len() {
+        let id: ui.ImageId = c.pending_releases[i]
+        if !id.is_none() {
+            sink.release_image(id)
+        }
+        i += 1u64
+    }
+    c.pending_releases.clear()
+}
+
+/// Release every cached and pending `ui.ImageId` through a pure `ImageSink`.
+priv fn ImageCache.release_all_with<S: ImageSink>(mut c: ImageCache, mut sink: S) {
+    c.flush_releases_with(mut sink)
+    let released_any: bool = false
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        let id: ui.ImageId = c.entries[i].ui_id
+        if !id.is_none() {
+            sink.release_image(id)
+            released_any = true
+        }
+        i += 1u64
+    }
+    c.entries.clear()
+    c.vein_revs.clear()
+    if released_any {
+        c.cache_rev = c.cache_rev.wrapping_add(1u64)
+    }
+}
+
+/// Synchronize `vein_id` against `term` directly against a live `ui.Window`.
+pub fn ImageCache.sync_vein_window(
+    mut c: ImageCache,
+    vein_id: u64,
+    term: vt.Terminal,
+    mut win: ui.Window,
+) needs { ui.WindowHost } {
+    let actions: Vec<ImageAction> = c.sync_plan(vein_id, term)
+    for act in move actions {
+        match move act {
+            .Upload { vein_id: vid, vt_image_id, root_gen, anim_gen, frame_num, width, height, rgba } => {
+                let ui_id: ui.ImageId = win.upload_image(rgba.view_of(), width.to_u64(), height.to_u64())
+                c.apply_upload_result(vid, vt_image_id, root_gen, anim_gen, frame_num, width, height, ui_id)
+            },
+            .Replace { vein_id: vid, vt_image_id, existing_id, root_gen, anim_gen, frame_num, width, height, rgba } => {
+                let ui_id: ui.ImageId = win.replace_image(existing_id, rgba.view_of(), width.to_u64(), height.to_u64())
+                c.apply_upload_result(vid, vt_image_id, root_gen, anim_gen, frame_num, width, height, ui_id)
+            },
+            .Release { ui_id } => {
+                win.release_image(ui_id)
+            },
+        }
+    }
+}
+
+/// Drain queued closed-vein releases directly against a live `ui.Window`.
+pub fn ImageCache.flush_releases_window(
+    mut c: ImageCache,
+    mut win: ui.Window,
+) needs { ui.WindowHost } {
+    let i: u64 = 0u64
+    while i < c.pending_releases.len() {
+        let id: ui.ImageId = c.pending_releases[i]
+        if !id.is_none() {
+            win.release_image(id)
+        }
+        i += 1u64
+    }
+    c.pending_releases.clear()
+}
+
+/// Release every cached and pending `ui.ImageId` directly against a live `ui.Window`.
+pub fn ImageCache.release_all_window(
+    mut c: ImageCache,
+    mut win: ui.Window,
+) needs { ui.WindowHost } {
+    c.flush_releases_window(mut win)
+    let released_any: bool = false
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        let id: ui.ImageId = c.entries[i].ui_id
+        if !id.is_none() {
+            win.release_image(id)
+            released_any = true
+        }
+        i += 1u64
+    }
+    c.entries.clear()
+    c.vein_revs.clear()
+    if released_any {
+        c.cache_rev = c.cache_rev.wrapping_add(1u64)
+    }
+}
+
+priv fn find_vein_rev_index(c: ImageCache, vein_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < c.vein_revs.len() {
+        if c.vein_revs[i].vein_id == vein_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_cache_entry_index(c: ImageCache, vein_id: u64, vt_image_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].vein_id == vein_id && c.entries[i].vt_image_id == vt_image_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn vec_contains_u32(xs: [u32], target: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+
+/// One visible inline image placement resolved into viewport-local logical points,
+/// ready for painting inside the clipped terminal grid viewport.
+@derive(Eq)
+pub struct ResolvedImagePlacement {
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub ui_image: ui.ImageId,
+    /// Placement rectangle in viewport-local logical points (cell `(0, 0)` at `(origin_x, origin_y)`).
+    pub rect: ui.Rect,
+    /// Terminal grid viewport clip rectangle in viewport-local logical points.
+    pub viewport_rect: ui.Rect,
+    /// True when the placement crops a sub-rectangle of the source image (`src_x/y/w/h`).
+    pub cropped: bool,
+    /// Full scaled image dimensions and crop offset inside `rect` when `cropped` is true.
+    pub full_w: f32,
+    pub full_h: f32,
+    pub crop_off_x: f32,
+    pub crop_off_y: f32,
+    /// Kitty z-index (`< 0` behind text runs; `>= 0` above text runs; always beneath cursor).
+    pub z_index: i32,
+}
+
+/// Monotonic lifetime row index matching `vt.KittyPlacementAnchor.Absolute.abs_row`
+/// for visible viewport row `0`.
+pub fn viewport_top_lifetime_row(term: vt.Terminal) -> u64 {
+    if term.is_alt_screen() {
+        0u64
+    } else {
+        term.primary.evicted_rows.wrapping_add(viewport_top_abs_row(term))
+    }
+}
+
+/// Pure placement-to-rect geometry: convert one `vt.KittyPlacement` and its resolved
+/// grid anchor `(anchor_abs_row, anchor_col)` into a viewport-local logical-point
+/// `ResolvedImagePlacement`, returning `.None` if culled outside the viewport or invalid.
+pub fn placement_to_rect(
+    p: vt.KittyPlacement,
+    anchor_abs_row: u64,
+    row_offset: i64,
+    anchor_col: i64,
+    vp_top_lifetime: u64,
+    grid: vt.GridSize,
+    origin_x: f32,
+    origin_y: f32,
+    metrics: CellMetrics,
+    scale: f32,
+    img_w: u32,
+    img_h: u32,
+    ui_image: ui.ImageId,
+) -> Option<ResolvedImagePlacement> {
+    if !metrics.is_valid() || grid.rows == 0u64 || grid.cols == 0u64 {
+        return .None
+    }
+    let safe_scale: f32 = if std.f32.is_finite(scale) && scale > 0.0f32 { scale } else { 1.0f32 }
+    let ox: f32 = if std.f32.is_finite(origin_x) { origin_x } else { 0.0f32 }
+    let oy: f32 = if std.f32.is_finite(origin_y) { origin_y } else { 0.0f32 }
+
+    let grid_w: f32 = grid.cols.to_f32() * metrics.cell_width
+    let grid_h: f32 = grid.rows.to_f32() * metrics.cell_height
+    let viewport_rect: ui.Rect = ui.Rect { x: ox, y: oy, w: grid_w, h: grid_h }
+
+    let eff_src_w: u32 = if p.src_w > 0u32 { p.src_w } else { img_w }
+    let eff_src_h: u32 = if p.src_h > 0u32 { p.src_h } else { img_h }
+
+    let (dest_w, dest_h): (f32, f32) = if p.req_cols > 0u32 && p.req_rows > 0u32 {
+        (
+            p.req_cols.to_f32() * metrics.cell_width,
+            p.req_rows.to_f32() * metrics.cell_height,
+        )
+    } else if p.req_cols > 0u32 {
+        let w: f32 = p.req_cols.to_f32() * metrics.cell_width
+        let h: f32 = if eff_src_w > 0u32 && eff_src_h > 0u32 {
+            w * (eff_src_h.to_f32() / eff_src_w.to_f32())
+        } else if p.rows > 0u32 {
+            p.rows.to_f32() * metrics.cell_height
+        } else {
+            0.0f32
+        }
+        (w, h)
+    } else if p.req_rows > 0u32 {
+        let h: f32 = p.req_rows.to_f32() * metrics.cell_height
+        let w: f32 = if eff_src_w > 0u32 && eff_src_h > 0u32 {
+            h * (eff_src_w.to_f32() / eff_src_h.to_f32())
+        } else if p.cols > 0u32 {
+            p.cols.to_f32() * metrics.cell_width
+        } else {
+            0.0f32
+        }
+        (w, h)
+    } else if eff_src_w > 0u32 && eff_src_h > 0u32 {
+        (
+            eff_src_w.to_f32() / safe_scale,
+            eff_src_h.to_f32() / safe_scale,
+        )
+    } else {
+        (
+            p.cols.to_f32() * metrics.cell_width,
+            p.rows.to_f32() * metrics.cell_height,
+        )
+    }
+
+    if !std.f32.is_finite(dest_w) || !std.f32.is_finite(dest_h) || !(dest_w > 0.0f32 && dest_h > 0.0f32) {
+        return .None
+    }
+
+    let base_delta: i64 = if anchor_abs_row >= vp_top_lifetime {
+        let diff: u64 = anchor_abs_row - vp_top_lifetime
+        if diff > 1_000_000u64 { return .None }
+        diff.to_i64()
+    } else {
+        let diff: u64 = vp_top_lifetime - anchor_abs_row
+        if diff > 1_000_000u64 { return .None }
+        0i64 - diff.to_i64()
+    }
+    let rel_row: i64 = base_delta + row_offset
+
+    let off_x: f32 = if p.cell_x_off > 0u32 { p.cell_x_off.to_f32() / safe_scale } else { 0.0f32 }
+    let off_y: f32 = if p.cell_y_off > 0u32 { p.cell_y_off.to_f32() / safe_scale } else { 0.0f32 }
+
+    let x: f32 = ox + (anchor_col.to_f32() * metrics.cell_width) + off_x
+    let y: f32 = oy + (rel_row.to_f32() * metrics.cell_height) + off_y
+    let rect: ui.Rect = ui.Rect { x, y, w: dest_w, h: dest_h }
+
+    // Cull placements that do not intersect the grid viewport.
+    let vis_x0: f32 = if rect.x > viewport_rect.x { rect.x } else { viewport_rect.x }
+    let vis_y0: f32 = if rect.y > viewport_rect.y { rect.y } else { viewport_rect.y }
+    let vis_x1: f32 = if rect.x + rect.w < viewport_rect.x + viewport_rect.w {
+        rect.x + rect.w
+    } else {
+        viewport_rect.x + viewport_rect.w
+    }
+    let vis_y1: f32 = if rect.y + rect.h < viewport_rect.y + viewport_rect.h {
+        rect.y + rect.h
+    } else {
+        viewport_rect.y + viewport_rect.h
+    }
+    if !(vis_x1 > vis_x0 && vis_y1 > vis_y0) {
+        return .None
+    }
+
+    let cropped: bool = img_w > 0u32
+        && img_h > 0u32
+        && eff_src_w > 0u32
+        && eff_src_h > 0u32
+        && (p.src_x > 0u32 || p.src_y > 0u32 || eff_src_w < img_w || eff_src_h < img_h)
+
+    let (full_w, full_h, crop_off_x, crop_off_y): (f32, f32, f32, f32) = if cropped {
+        let sx: f32 = dest_w / eff_src_w.to_f32()
+        let sy: f32 = dest_h / eff_src_h.to_f32()
+        (
+            img_w.to_f32() * sx,
+            img_h.to_f32() * sy,
+            p.src_x.to_f32() * sx,
+            p.src_y.to_f32() * sy,
+        )
+    } else {
+        (dest_w, dest_h, 0.0f32, 0.0f32)
+    }
+
+    .Some(ResolvedImagePlacement {
+        image_id: p.image_id,
+        placement_id: p.placement_id,
+        ui_image,
+        rect,
+        viewport_rect,
+        cropped,
+        full_w,
+        full_h,
+        crop_off_x,
+        crop_off_y,
+        z_index: p.z_index,
+    })
+}
+
+priv fn resolve_placement_anchor(
+    p: vt.KittyPlacement,
+    all: [vt.KittyPlacement],
+) -> Option<(u64, i64, i64)> {
+    let cur: vt.KittyPlacement = p
+    let row_off: i64 = 0i64
+    let col_off: i64 = 0i64
+    let hops: u64 = 0u64
+    while hops < 16u64 {
+        match cur.anchor {
+            .Absolute { abs_row, col, .. } => {
+                return .Some((abs_row, row_off, col.to_i64() + col_off))
+            },
+            .Virtual => {
+                return .None
+            },
+            .Relative { parent_image_id, parent_placement_id, offset_col, offset_row } => {
+                row_off += offset_row.to_i64()
+                col_off += offset_col.to_i64()
+                let found: Option<vt.KittyPlacement> = .None
+                let i: u64 = 0u64
+                while i < all.len() {
+                    let cand: vt.KittyPlacement = all[i]
+                    if cand.image_id == parent_image_id && cand.placement_id == parent_placement_id {
+                        found = .Some(cand)
+                        break
+                    }
+                    i += 1u64
+                }
+                match found {
+                    .Some(parent) => {
+                        cur = parent
+                        hops += 1u64
+                    },
+                    .None => return .None,
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Pure geometry for one Kitty Unicode placeholder run (`U+10EEEE`) referencing a
+/// `.Virtual` placement, returning `.None` if out of bounds or invalid.
+pub fn virtual_run_to_rect(
+    p: vt.KittyPlacement,
+    vr: vt.KittyVirtualRun,
+    grid: vt.GridSize,
+    origin_x: f32,
+    origin_y: f32,
+    metrics: CellMetrics,
+    img_w: u32,
+    img_h: u32,
+    ui_image: ui.ImageId,
+) -> Option<ResolvedImagePlacement> {
+    if !metrics.is_valid()
+        || grid.rows == 0u64
+        || grid.cols == 0u64
+        || vr.width_cols == 0u32
+        || vr.height_rows == 0u32
+        || vr.row >= grid.rows
+        || vr.col >= grid.cols
+    {
+        return .None
+    }
+    let ox: f32 = if std.f32.is_finite(origin_x) { origin_x } else { 0.0f32 }
+    let oy: f32 = if std.f32.is_finite(origin_y) { origin_y } else { 0.0f32 }
+    let grid_w: f32 = grid.cols.to_f32() * metrics.cell_width
+    let grid_h: f32 = grid.rows.to_f32() * metrics.cell_height
+    let viewport_rect: ui.Rect = ui.Rect { x: ox, y: oy, w: grid_w, h: grid_h }
+
+    let min_cols: u32 = vr.src_col + vr.width_cols
+    let min_rows: u32 = vr.src_row + vr.height_rows
+    let total_cols: u32 = if p.cols >= min_cols && p.cols > 0u32 {
+        p.cols
+    } else if p.req_cols >= min_cols && p.req_cols > 0u32 {
+        p.req_cols
+    } else {
+        min_cols
+    }
+    let total_rows: u32 = if p.rows >= min_rows && p.rows > 0u32 {
+        p.rows
+    } else if p.req_rows >= min_rows && p.req_rows > 0u32 {
+        p.req_rows
+    } else {
+        min_rows
+    }
+    if total_cols == 0u32 || total_rows == 0u32 {
+        return .None
+    }
+
+    let x: f32 = ox + (vr.col.to_f32() * metrics.cell_width)
+    let y: f32 = oy + (vr.row.to_f32() * metrics.cell_height)
+    let w: f32 = vr.width_cols.to_f32() * metrics.cell_width
+    let h: f32 = vr.height_rows.to_f32() * metrics.cell_height
+    let rect: ui.Rect = ui.Rect { x, y, w, h }
+
+    let virt_w: f32 = total_cols.to_f32() * metrics.cell_width
+    let virt_h: f32 = total_rows.to_f32() * metrics.cell_height
+    let eff_src_w: u32 = if p.src_w > 0u32 { p.src_w } else { img_w }
+    let eff_src_h: u32 = if p.src_h > 0u32 { p.src_h } else { img_h }
+
+    let (full_w, full_h, crop_off_x, crop_off_y): (f32, f32, f32, f32) =
+        if img_w > 0u32 && img_h > 0u32 && eff_src_w > 0u32 && eff_src_h > 0u32 {
+            let sx: f32 = virt_w / eff_src_w.to_f32()
+            let sy: f32 = virt_h / eff_src_h.to_f32()
+            (
+                img_w.to_f32() * sx,
+                img_h.to_f32() * sy,
+                (p.src_x.to_f32() * sx) + (vr.src_col.to_f32() * metrics.cell_width),
+                (p.src_y.to_f32() * sy) + (vr.src_row.to_f32() * metrics.cell_height),
+            )
+        } else {
+            (
+                virt_w,
+                virt_h,
+                vr.src_col.to_f32() * metrics.cell_width,
+                vr.src_row.to_f32() * metrics.cell_height,
+            )
+        }
+
+    let cropped: bool = vr.src_col > 0u32
+        || vr.src_row > 0u32
+        || vr.width_cols < total_cols
+        || vr.height_rows < total_rows
+        || p.src_x > 0u32
+        || p.src_y > 0u32
+        || (img_w > 0u32 && eff_src_w > 0u32 && eff_src_w < img_w)
+        || (img_h > 0u32 && eff_src_h > 0u32 && eff_src_h < img_h)
+
+    .Some(ResolvedImagePlacement {
+        image_id: p.image_id,
+        placement_id: p.placement_id,
+        ui_image,
+        rect,
+        viewport_rect,
+        cropped,
+        full_w,
+        full_h,
+        crop_off_x,
+        crop_off_y,
+        z_index: p.z_index,
+    })
+}
+
+/// Collect and resolve all visible inline image placements (Kitty + Sixel + Kitty
+/// Unicode placeholders) for `term`'s active screen, sorted in ascending
+/// `(z_index, image_id, placement_id)` order.
+pub fn resolve_visible_placements(
+    term: vt.Terminal,
+    image_cache: ImageCache,
+    vein_id: u64,
+    origin_x: f32,
+    origin_y: f32,
+    metrics: CellMetrics,
+    scale: f32,
+) -> Vec<ResolvedImagePlacement> {
+    let out: Vec<ResolvedImagePlacement> = Vec.new<ResolvedImagePlacement>()
+    if !metrics.is_valid() || term.kitty_image_count() == 0u64 {
+        return out
+    }
+    let alt: bool = term.is_alt_screen()
+    let sorted: Vec<vt.KittyPlacement> = term.kitty_placements_sorted(alt)
+    if sorted.len() == 0u64 {
+        return out
+    }
+    let vp_top_lifetime: u64 = viewport_top_lifetime_row(term)
+    let grid: vt.GridSize = term.size()
+
+    let has_virtual: bool = false
+    let vi: u64 = 0u64
+    while vi < sorted.len() {
+        if sorted[vi].anchor is .Virtual {
+            has_virtual = true
+            break
+        }
+        vi += 1u64
+    }
+    let vruns: Vec<vt.KittyVirtualRun> = if has_virtual {
+        term.kitty_viewport_placeholders()
+    } else {
+        Vec.new<vt.KittyVirtualRun>()
+    }
+
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let p: vt.KittyPlacement = sorted[i]
+        let ui_img: ui.ImageId = image_cache.lookup(vein_id, p.image_id)
+        if !ui_img.is_none() {
+            if term.sink.kitty.get_image(p.image_id) is .Some(img_idx) {
+                let img: vt.KittyImage = term.sink.kitty.images[img_idx]
+                if p.anchor is .Virtual {
+                    let ri: u64 = 0u64
+                    while ri < vruns.len() {
+                        let vr: vt.KittyVirtualRun = vruns[ri]
+                        let matches_pid: bool = vr.placement_id == p.placement_id
+                            || (vr.placement_id == 0u32 && p.placement_id == 0u32)
+                        if vr.image_id == p.image_id && matches_pid {
+                            if virtual_run_to_rect(
+                                p,
+                                vr,
+                                grid,
+                                origin_x,
+                                origin_y,
+                                metrics,
+                                img.width,
+                                img.height,
+                                ui_img,
+                            ) is .Some(resolved) {
+                                out.push(move resolved)
+                            }
+                        }
+                        ri += 1u64
+                    }
+                } else if resolve_placement_anchor(p, sorted.view_of()) is .Some((abs_row, row_off, col)) {
+                    if placement_to_rect(
+                        p,
+                        abs_row,
+                        row_off,
+                        col,
+                        vp_top_lifetime,
+                        grid,
+                        origin_x,
+                        origin_y,
+                        metrics,
+                        scale,
+                        img.width,
+                        img.height,
+                        ui_img,
+                    ) is .Some(resolved) {
+                        out.push(move resolved)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+// ============================================================================
+// Headless image cache, decoding, placement geometry, Sixel, and GPU paint tests
+// ============================================================================
+
+priv struct FakeImageSink {
+    next_raw: u32,
+    uploads: u64,
+    replaces: u64,
+    releases: u64,
+    last_w: u64,
+    last_h: u64,
+    last_bytes: u64,
+    released_ids: Vec<ui.ImageId>,
+}
+
+priv fn FakeImageSink.new() -> FakeImageSink {
+    FakeImageSink {
+        next_raw: 1u32,
+        uploads: 0u64,
+        replaces: 0u64,
+        releases: 0u64,
+        last_w: 0u64,
+        last_h: 0u64,
+        last_bytes: 0u64,
+        released_ids: Vec.new<ui.ImageId>(),
+    }
+}
+
+impl ImageSink for FakeImageSink {
+    fn upload_image(mut s: FakeImageSink, rgba: [u8], w: u64, h: u64) -> ui.ImageId {
+        let id: ui.ImageId = ui.ImageId { raw: s.next_raw }
+        s.next_raw += 1u32
+        s.uploads += 1u64
+        s.last_w = w
+        s.last_h = h
+        s.last_bytes = rgba.len()
+        id
+    }
+
+    fn replace_image(mut s: FakeImageSink, id: ui.ImageId, rgba: [u8], w: u64, h: u64) -> ui.ImageId {
+        s.replaces += 1u64
+        s.last_w = w
+        s.last_h = h
+        s.last_bytes = rgba.len()
+        id
+    }
+
+    fn release_image(mut s: FakeImageSink, id: ui.ImageId) {
+        s.releases += 1u64
+        s.released_ids.push(id)
+    }
+}
+
+priv struct CaptureBackend {
+    presented: u64,
+    fb: ui.engine.FrameBuffers,
+}
+
+priv fn CaptureBackend.new() -> CaptureBackend {
+    CaptureBackend {
+        presented: 0u64,
+        fb: ui.engine.FrameBuffers.new(),
+    }
+}
+
+impl ui.engine.Backend for CaptureBackend {
+    fn present(
+        mut sh: CaptureBackend,
+        decl: ui.engine.Decl,
+        shown: ui.engine.Shown,
+        _out: ui.engine.Projected,
+        _kind: ui.engine.FrameKind,
+    ) {
+        sh.presented += 1u64
+        ui.engine.encode_gpu(decl, shown, ui.tokens.Theme.Dark, mut sh.fb)
+    }
+
+    fn access(mut _sh: CaptureBackend, _a: ui.engine.Access) {}
+    fn fullscreen(mut _sh: CaptureBackend) {}
+    fn projects_paint() -> bool { false }
+}
+
+priv fn simd4_at(v: simd<f32, 4>, idx: u64) -> f32 {
+    let arr: [f32; 4] = v.to_array()
+    arr[idx]
+}
+
+test "ImageCache uploads on first placement, reuses on idle frames, replaces on mutation, and releases on eviction or vein close" {
+    let term: vt.Terminal = vt.Terminal.new(10u64, 40u64)
+    let term2: vt.Terminal = vt.Terminal.new(10u64, 40u64)
+    let cache: ImageCache = ImageCache.new()
+    let sink: FakeImageSink = FakeImageSink.new()
+
+    // Untouched terminal (kitty_revision == 0): zero work.
+    assert !cache.vein_needs_sync(1u64, term)
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 0u64
+    assert sink.replaces == 0u64
+    assert sink.releases == 0u64
+    assert cache.live_count() == 0u64
+
+    // Transmit only (`a=t`) with NO placement yet: must NOT upload until placed.
+    // 1x1 red RGBA [255, 0, 0, 255] -> base64 "/wAA/w=="
+    term.feed_str("\x1b_Ga=t,i=1,f=32,s=1,v=1;/wAA/w==\x1b\\")
+    assert term.kitty_image_count() == 1u64
+    assert cache.vein_needs_sync(1u64, term)
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 0u64
+    assert cache.live_count() == 0u64
+    assert !cache.vein_needs_sync(1u64, term)
+
+    // First placement (`a=p,i=1`): uploads once.
+    term.feed_str("\x1b_Ga=p,i=1,c=2,r=1;\x1b\\")
+    assert cache.vein_needs_sync(1u64, term)
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 1u64
+    assert sink.last_w == 1u64
+    assert sink.last_h == 1u64
+    assert sink.last_bytes == 4u64
+    assert cache.live_count() == 1u64
+    let id1: ui.ImageId = cache.lookup(1u64, 1u32)
+    assert !id1.is_none()
+
+    // Unchanged kitty_revision(): repeated syncs reuse cached GPU image with zero uploads.
+    let rev_before: u64 = cache.revision()
+    assert !cache.vein_needs_sync(1u64, term)
+    cache.sync_vein_with(1u64, term, mut sink)
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 1u64
+    assert sink.replaces == 0u64
+    assert sink.releases == 0u64
+    assert cache.revision() == rev_before
+
+    // Adding a second placement of the same image reuses the uploaded GPU texture!
+    term.feed_str("\x1b_Ga=p,i=1,p=2,c=3,r=2;\x1b\\")
+    assert cache.vein_needs_sync(1u64, term)
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 1u64
+    assert sink.replaces == 0u64
+    assert sink.releases == 0u64
+    assert cache.lookup(1u64, 1u32) == id1
+
+    // Replacing image id=1 in place (`a=T,i=1,...`) calls replace_image reusing id1.
+    // 1x1 green RGBA [0, 255, 0, 255] -> base64 "AP8A/w=="
+    term.feed_str("\x1b_Ga=T,i=1,f=32,s=1,v=1,c=2,r=1;AP8A/w==\x1b\\")
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 1u64
+    assert sink.replaces == 1u64
+    assert sink.releases == 0u64
+    assert cache.lookup(1u64, 1u32) == id1
+
+    // Delete placements (`a=d,d=a`) -> GPU texture released immediately even if vt keeps stored data.
+    term.feed_str("\x1b_Ga=d,d=a;\x1b\\")
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.releases == 1u64
+    assert sink.released_ids[0] == id1
+    assert cache.live_count() == 0u64
+    assert cache.lookup(1u64, 1u32).is_none()
+
+    // Re-placing stored image id=1 uploads again cleanly.
+    term.feed_str("\x1b_Ga=p,i=1,c=2,r=1;\x1b\\")
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 2u64
+    assert cache.live_count() == 1u64
+    let id1_re: ui.ImageId = cache.lookup(1u64, 1u32)
+    assert id1_re != id1
+
+    // Deleting image from vt's store (`a=d,d=A`) releases the GPU texture.
+    term.feed_str("\x1b_Ga=d,d=A;\x1b\\")
+    assert term.kitty_image_count() == 0u64
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.releases == 2u64
+    assert sink.released_ids[1] == id1_re
+    assert cache.live_count() == 0u64
+
+    // Multi-vein isolation & vein close release:
+    // Both veins have vt_image_id=1; evicting vein 1 releases ONLY vein 1's GPU texture.
+    term.feed_str("\x1b_Ga=T,i=1,f=32,s=1,v=1;/wAA/w==\x1b\\")
+    term2.feed_str("\x1b_Ga=T,i=1,f=32,s=1,v=1;AP8A/w==\x1b\\")
+    cache.sync_vein_with(1u64, term, mut sink)
+    cache.sync_vein_with(2u64, term2, mut sink)
+    assert cache.live_count() == 2u64
+    let v1_ui: ui.ImageId = cache.lookup(1u64, 1u32)
+    let v2_ui: ui.ImageId = cache.lookup(2u64, 1u32)
+    assert v1_ui != v2_ui
+
+    cache.evict_vein(1u64)
+    assert cache.pending_release_count() == 1u64
+    assert cache.live_count() == 1u64
+    assert cache.lookup(1u64, 1u32).is_none()
+    assert cache.lookup(2u64, 1u32) == v2_ui
+    cache.flush_releases_with(mut sink)
+    assert sink.releases == 3u64
+    assert sink.released_ids[2] == v1_ui
+    assert !cache.has_pending_releases()
+
+    // Final release_all_with frees remaining vein 2 image.
+    cache.release_all_with(mut sink)
+    assert sink.releases == 4u64
+    assert sink.released_ids[3] == v2_ui
+    assert cache.live_count() == 0u64
+}
+
+test "placement_to_rect computes cell geometry, natural pixel sizing, aspect ratio, sub-cell offset, crop, scrolling, and culling" {
+    let eps: f32 = 1e-4f32
+    let m: CellMetrics = CellMetrics {
+        cell_width: 10.0f32,
+        cell_height: 20.0f32,
+        baseline: 15.0f32,
+        font_size: 14.0f32,
+    }
+    let grid: vt.GridSize = vt.GridSize { rows: 10u64, cols: 40u64 }
+    let uid: ui.ImageId = ui.ImageId { raw: 7u32 }
+    let base: vt.KittyPlacement = vt.KittyPlacement {
+        image_id: 1u32,
+        placement_id: 1u32,
+        alt_screen: false,
+        anchor: .Absolute { row_id: vt.RowId.new(1u64), abs_row: 2u64, col: 3u32 },
+        src_x: 0u32,
+        src_y: 0u32,
+        src_w: 100u32,
+        src_h: 50u32,
+        cell_x_off: 0u32,
+        cell_y_off: 0u32,
+        cols: 5u32,
+        rows: 2u32,
+        req_cols: 4u32,
+        req_rows: 2u32,
+        z_index: 0i32,
+    }
+
+    // 1. Explicit req_cols=4, req_rows=2 at (row 2, col 3) with origin (8, 8):
+    let r1: Option<ResolvedImagePlacement> = placement_to_rect(
+        base, 2u64, 0i64, 3i64, 0u64, grid, 8.0f32, 8.0f32, m, 2.0f32, 100u32, 50u32, uid,
+    )
+    assert r1.is_some()
+    if r1 is .Some(p) {
+        assert approx_f32(p.rect.x, 38.0f32, eps)
+        assert approx_f32(p.rect.y, 48.0f32, eps)
+        assert approx_f32(p.rect.w, 40.0f32, eps)
+        assert approx_f32(p.rect.h, 40.0f32, eps)
+        assert !p.cropped
+    }
+
+    // 2. Single-axis req_cols=6, req_rows=0 preserves 2:1 source aspect ratio (60 x 30 pt).
+    let p_col_only: vt.KittyPlacement = vt.KittyPlacement {
+        req_cols: 6u32,
+        req_rows: 0u32,
+        cols: 6u32,
+        rows: 2u32, // ceiling-rounded by vt; must NOT stretch to 40 pt!
+        ..base
+    }
+    let r2: Option<ResolvedImagePlacement> = placement_to_rect(
+        p_col_only, 2u64, 0i64, 3i64, 0u64, grid, 0.0f32, 0.0f32, m, 1.0f32, 100u32, 50u32, uid,
+    )
+    assert r2.is_some()
+    if r2 is .Some(p) {
+        assert approx_f32(p.rect.w, 60.0f32, eps)
+        assert approx_f32(p.rect.h, 30.0f32, eps)
+    }
+
+    // 3. Natural pixel sizing (req_cols=0, req_rows=0, e.g. Sixel / default Kitty) at scale=2.0:
+    //    100x50 px -> 50x25 pt regardless of vt's ceiling-rounded cols/rows!
+    let p_nat: vt.KittyPlacement = vt.KittyPlacement {
+        req_cols: 0u32,
+        req_rows: 0u32,
+        cols: 5u32,
+        rows: 2u32,
+        cell_x_off: 4u32,
+        cell_y_off: 6u32,
+        ..base
+    }
+    let r3: Option<ResolvedImagePlacement> = placement_to_rect(
+        p_nat, 2u64, 0i64, 3i64, 0u64, grid, 8.0f32, 8.0f32, m, 2.0f32, 100u32, 50u32, uid,
+    )
+    assert r3.is_some()
+    if r3 is .Some(p) {
+        assert approx_f32(p.rect.x, 38.0f32 + 2.0f32, eps)
+        assert approx_f32(p.rect.y, 48.0f32 + 3.0f32, eps)
+        assert approx_f32(p.rect.w, 50.0f32, eps)
+        assert approx_f32(p.rect.h, 25.0f32, eps)
+    }
+
+    // 4. Source crop: src_x=25, src_y=10, src_w=50, src_h=25 drawn into 4x2 cells (40x40 pt).
+    let p_crop: vt.KittyPlacement = vt.KittyPlacement {
+        src_x: 25u32,
+        src_y: 10u32,
+        src_w: 50u32,
+        src_h: 25u32,
+        ..base
+    }
+    let r4: Option<ResolvedImagePlacement> = placement_to_rect(
+        p_crop, 2u64, 0i64, 3i64, 0u64, grid, 0.0f32, 0.0f32, m, 1.0f32, 100u32, 50u32, uid,
+    )
+    assert r4.is_some()
+    if r4 is .Some(p) {
+        assert p.cropped
+        assert approx_f32(p.full_w, 80.0f32, eps)
+        assert approx_f32(p.full_h, 80.0f32, eps)
+        assert approx_f32(p.crop_off_x, 20.0f32, eps)
+        assert approx_f32(p.crop_off_y, 16.0f32, eps)
+    }
+
+    // 5. Scrolling: anchor at abs_row=2, height=2 rows (40 pt).
+    //    When viewport top scrolls to abs_row=3, top half is above origin_y (y = 8 - 20 = -12)
+    //    and bottom half is still visible -> NOT culled.
+    let r_partial: Option<ResolvedImagePlacement> = placement_to_rect(
+        base, 2u64, 0i64, 3i64, 3u64, grid, 8.0f32, 8.0f32, m, 1.0f32, 100u32, 50u32, uid,
+    )
+    assert r_partial.is_some()
+    if r_partial is .Some(p) {
+        assert approx_f32(p.rect.y, -12.0f32, eps)
+    }
+
+    //    When viewport top scrolls to abs_row=4, image ends at y = 8 - 40 + 40 = 8 -> culled!
+    assert placement_to_rect(
+        base, 2u64, 0i64, 3i64, 4u64, grid, 8.0f32, 8.0f32, m, 1.0f32, 100u32, 50u32, uid,
+    ).is_none()
+}
+
+test "Sixel DCS decodes through vt and flows through ImageCache, placement geometry, scrolling, and eviction release" {
+    let eps: f32 = 1e-4f32
+    let cfg: vt.Config = vt.Config {
+        size: vt.GridSize { rows: 4u64, cols: 20u64 },
+        scrollback: .Lines(2u64),
+        color_scheme: .Dark,
+    }
+    let term: vt.Terminal = vt.Terminal.with_config(cfg)
+    // 20 cols x 4 rows at 10x20 px/cell (scale 1.0) -> 200x80 px.
+    term.resize_with_pixels(
+        vt.GridSize { rows: 4u64, cols: 20u64 },
+        .Some(vt.PixelSize { width: 200u32, height: 80u32 }),
+    )
+
+    // Move cursor to row 1, col 2 (1-based CSI 2;3H) and emit a 16x12 solid red Sixel image.
+    term.feed_str("\x1b[2;3H\x1bP0;1q\"1;1;16;12#0;2;100;0;0!16~-!16~\x1b\\")
+    assert term.kitty_image_count() == 1u64
+    assert term.kitty_revision() > 0u64
+
+    let cache: ImageCache = ImageCache.new()
+    let sink: FakeImageSink = FakeImageSink.new()
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 1u64
+    assert sink.last_w == 16u64
+    assert sink.last_h == 12u64
+    assert sink.last_bytes == 16u64 * 12u64 * 4u64
+    assert cache.live_count() == 1u64
+
+    let m: CellMetrics = CellMetrics {
+        cell_width: 10.0f32,
+        cell_height: 20.0f32,
+        baseline: 15.0f32,
+        font_size: 14.0f32,
+    }
+    let vis: Vec<ResolvedImagePlacement> = resolve_visible_placements(
+        term, cache, 1u64, 8.0f32, 8.0f32, m, 1.0f32,
+    )
+    assert vis.len() == 1u64
+    // Anchored at row 1, col 2 -> x = 8 + 20 = 28, y = 8 + 20 = 28; natural size 16x12 pt.
+    assert approx_f32(vis[0].rect.x, 28.0f32, eps)
+    assert approx_f32(vis[0].rect.y, 28.0f32, eps)
+    assert approx_f32(vis[0].rect.w, 16.0f32, eps)
+    assert approx_f32(vis[0].rect.h, 12.0f32, eps)
+    assert vis[0].z_index == 0i32
+
+    // Push 1 line -> Sixel scrolls up by 1 cell row (y = 8).
+    term.feed_str("\x1b[4;1H\r\nline")
+    let vis2: Vec<ResolvedImagePlacement> = resolve_visible_placements(
+        term, cache, 1u64, 8.0f32, 8.0f32, m, 1.0f32,
+    )
+    assert vis2.len() == 1u64
+    assert approx_f32(vis2[0].rect.y, 8.0f32, eps)
+
+    // Push enough lines to move the Sixel placement into scrollback, then clear scrollback:
+    // vt prunes the placement, bumps kitty_revision(), and ImageCache releases the GPU texture!
+    let k: u64 = 0u64
+    while k < 6u64 {
+        term.feed_str("\r\nscroll-past")
+        k += 1u64
+    }
+    term.clear_scrollback()
+    cache.sync_vein_with(1u64, term, mut sink)
+    assert sink.releases == 1u64
+    assert cache.live_count() == 0u64
+}
+
+test "draw_viewport_cached_with_images emits clipped GPU ImageInsts above cell backgrounds and beneath cursor" {
+    let eps: f32 = 1e-3f32
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(10u64, 30u64)
+    term.set_palette(ser.to_palette())
+
+    // Row 0 cols 0..4: non-default cell background + text.
+    // Row 0 col 0: below-text Kitty image (z=-1, c=4, r=2).
+    // Row 1 col 2: above-text Kitty image (z=0, c=3, r=2).
+    // Cursor placed at Row 1 col 2 (directly over the above-text image).
+    term.feed_str("\x1b[44mBG!!\x1b[0m")
+    term.feed_str("\x1b[1;1H\x1b_Ga=T,i=1,f=32,s=1,v=1,c=4,r=2,z=-1,C=1;/wAA/w==\x1b\\")
+    term.feed_str("\x1b[2;3H\x1b_Ga=T,i=2,f=32,s=1,v=1,c=3,r=2,z=0,C=1;AP8A/w==\x1b\\")
+    term.feed_str("\x1b[2;3H")
+
+    let pcache: PerfusionCache = PerfusionCache.new()
+    let _ = pcache.sync_and_clear(mut term, pal)
+    let icache: ImageCache = ImageCache.new()
+    let sink: FakeImageSink = FakeImageSink.new()
+    icache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 2u64
+
+    let ui_id1: ui.ImageId = icache.lookup(1u64, 1u32)
+    let ui_id2: ui.ImageId = icache.lookup(1u64, 2u32)
+    assert !ui_id1.is_none() && !ui_id2.is_none()
+
+    let m: CellMetrics = CellMetrics {
+        cell_width: 10.0f32,
+        cell_height: 20.0f32,
+        baseline: 15.0f32,
+        font_size: 14.0f32,
+    }
+    let opts: PerfusionOptions = PerfusionOptions {
+        origin_x: 8.0f32,
+        origin_y: 8.0f32,
+        metrics: m,
+        focused: true,
+        blink_on: true,
+        cursor_alpha: 1.0f32,
+        motion: .Still,
+        selection_bg: rgb_to_ui(ser.selection_bg),
+        selection_fg: rgb_to_ui(ser.selection_fg),
+        scale: 1.0f32,
+        image_cache_rev: icache.revision(),
+    }
+
+    let scene: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 400.0f32, 300.0f32)
+    let backend: CaptureBackend = CaptureBackend.new()
+    let text: ui.OutlineText = ui.OutlineText {}
+    let dummy: () = ()
+    let _ = scene.step_with(dummy, mut backend, text) { _, mut v =>
+        draw_viewport_cached_with_images(mut v, pcache, term, pal, opts, icache, 1u64)
+    }
+
+    assert backend.presented == 1u64
+    assert backend.fb.images.len() == 2u64
+
+    // First image (z=-1) at row 0, col 0 -> (8, 8, 40, 40), clipped to grid (8, 8, 300, 200).
+    let im0: ui.engine.ImageInst = backend.fb.images[0]
+    assert im0.image == ui_id1.raw
+    assert approx_f32(simd4_at(im0.rect, 0u64), 8.0f32, eps)
+    assert approx_f32(simd4_at(im0.rect, 1u64), 8.0f32, eps)
+    assert approx_f32(simd4_at(im0.rect, 2u64), 40.0f32, eps)
+    assert approx_f32(simd4_at(im0.rect, 3u64), 40.0f32, eps)
+    assert approx_f32(simd4_at(im0.clip, 0u64), 8.0f32, eps)
+    assert approx_f32(simd4_at(im0.clip, 1u64), 8.0f32, eps)
+    assert approx_f32(simd4_at(im0.clip, 2u64), 300.0f32, eps)
+    assert approx_f32(simd4_at(im0.clip, 3u64), 200.0f32, eps)
+
+    // Second image (z=0) at row 1, col 2 -> (28, 28, 30, 40), clipped to grid (8, 8, 300, 200).
+    let im1: ui.engine.ImageInst = backend.fb.images[1]
+    assert im1.image == ui_id2.raw
+    assert approx_f32(simd4_at(im1.rect, 0u64), 28.0f32, eps)
+    assert approx_f32(simd4_at(im1.rect, 1u64), 28.0f32, eps)
+    assert approx_f32(simd4_at(im1.rect, 2u64), 30.0f32, eps)
+    assert approx_f32(simd4_at(im1.rect, 3u64), 40.0f32, eps)
+
+    // Verify draw bands:
+    // - Cell bg quad at (8, 8, 40, 20) sits in band <= im0's band (and quad rank < image rank).
+    // - Cursor quad at (28, 28, 10, 20) sits in a STRICTLY HIGHER band than im1!
+    let im0_band: u32 = (im0.flags & ui.engine.IMAGE_DRAW_BAND_MASK) >> ui.engine.IMAGE_DRAW_BAND_SHIFT
+    let im1_band: u32 = (im1.flags & ui.engine.IMAGE_DRAW_BAND_MASK) >> ui.engine.IMAGE_DRAW_BAND_SHIFT
+    let found_bg: bool = false
+    let found_cursor: bool = false
+    let qi: u64 = 0u64
+    while qi < backend.fb.quads.len() {
+        let q: ui.engine.QuadInst = backend.fb.quads[qi]
+        let q_band: u32 = (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+        let qx: f32 = simd4_at(q.rect, 0u64)
+        let qy: f32 = simd4_at(q.rect, 1u64)
+        let qw: f32 = simd4_at(q.rect, 2u64)
+        let qh: f32 = simd4_at(q.rect, 3u64)
+        if approx_f32(qx, 8.0f32, eps) && approx_f32(qy, 8.0f32, eps) && approx_f32(qw, 40.0f32, eps) && approx_f32(qh, 20.0f32, eps) {
+            found_bg = true
+            assert q_band <= im0_band
+        }
+        if approx_f32(qx, 28.0f32, eps) && approx_f32(qy, 28.0f32, eps) && approx_f32(qw, 10.0f32, eps) && approx_f32(qh, 20.0f32, eps) {
+            found_cursor = true
+            assert q_band > im1_band
+        }
+        qi += 1u64
+    }
+    assert found_bg
+    assert found_cursor
+
+    // Verify partial scroll off top edge: scroll 1 line so im0 (at row 0, height 2) has y = -12,
+    // clipped cleanly to clip.y = 8!
+    term.feed_str("\x1b[10;1H\r\nscrolled")
+    let _ = pcache.sync_and_clear(mut term, pal)
+    scene.invalidate()
+    let _ = scene.step_with(dummy, mut backend, text) { _, mut v =>
+        draw_viewport_cached_with_images(mut v, pcache, term, pal, opts, icache, 1u64)
+    }
+    assert backend.presented == 2u64
+    assert backend.fb.images.len() == 2u64
+    let im0_scrolled: ui.engine.ImageInst = backend.fb.images[0]
+    assert approx_f32(simd4_at(im0_scrolled.rect, 1u64), -12.0f32, eps)
+    assert approx_f32(simd4_at(im0_scrolled.clip, 1u64), 8.0f32, eps)
+
+    // Verify source cropping through GPU encoding: 4x4 RGBA cropped to (x=1, y=1, w=2, h=2)
+    // placed at row 3, col 1 with c=2, r=2 (dest rect 18, 68, 20, 40) ->
+    // scaled full image rect (8, 48, 40, 80) clipped to (18, 68, 20, 40).
+    let crop_px: Vec<u8> = Vec.filled<u8>(64u64, 255u8)
+    let crop_b64: str = test_base64_encode(crop_px.view_of())
+    term.feed_str("\x1b[4;2H\x1b_Ga=T,i=3,f=32,s=4,v=4,x=1,y=1,w=2,h=2,c=2,r=2,z=1,C=1;$crop_b64\x1b\\")
+    let _ = pcache.sync_and_clear(mut term, pal)
+    icache.sync_vein_with(1u64, term, mut sink)
+    let opts_crop: PerfusionOptions = PerfusionOptions {
+        image_cache_rev: icache.revision(),
+        ..opts
+    }
+    scene.invalidate()
+    let _ = scene.step_with(dummy, mut backend, text) { _, mut v =>
+        draw_viewport_cached_with_images(mut v, pcache, term, pal, opts_crop, icache, 1u64)
+    }
+    assert backend.presented == 3u64
+    assert backend.fb.images.len() == 3u64
+    let im_crop: ui.engine.ImageInst = backend.fb.images[2]
+    assert approx_f32(simd4_at(im_crop.rect, 0u64), 8.0f32, eps)
+    assert approx_f32(simd4_at(im_crop.rect, 1u64), 48.0f32, eps)
+    assert approx_f32(simd4_at(im_crop.rect, 2u64), 40.0f32, eps)
+    assert approx_f32(simd4_at(im_crop.rect, 3u64), 80.0f32, eps)
+    assert approx_f32(simd4_at(im_crop.clip, 0u64), 18.0f32, eps)
+    assert approx_f32(simd4_at(im_crop.clip, 1u64), 68.0f32, eps)
+    assert approx_f32(simd4_at(im_crop.clip, 2u64), 20.0f32, eps)
+    assert approx_f32(simd4_at(im_crop.clip, 3u64), 40.0f32, eps)
+
+    // Verify idle fast path: unchanged stamp with images on screen -> zero sync work and identical stamp.
+    let stamp_a: u64 = frame_stamp(pcache, term, opts_crop)
+    assert pcache.sync_and_clear(mut term, pal) == false
+    assert !icache.vein_needs_sync(1u64, term)
+    let stamp_b: u64 = frame_stamp(pcache, term, opts_crop)
+    assert stamp_a == stamp_b
+}
+
+test "Kitty Unicode placeholder virtual placement resolves cell runs and suppresses placeholder glyphs" {
+    let eps: f32 = 1e-4f32
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+
+    // Transmit a 2x2 RGBA image with virtual placement U=1, i=5, c=4, r=2.
+    let px: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 0u8, 255u8,
+    ]
+    let b64: str = test_base64_encode(px)
+    term.feed_str("\x1b_Ga=T,U=1,i=5,f=32,s=2,v=2,c=4,r=2;$b64\x1b\\")
+
+    // Emit a 2-column placeholder run at row 1, col 3 with fg color = 5 (image_id=5).
+    // U+10EEEE in UTF-8 is \xF4\x8E\xBB\xAE.
+    let ph_bytes: Vec<u8> = Vec.new<u8>()
+    let prefix: str = "\x1b[2;4H\x1b[38;5;5m"
+    let pi: u64 = 0u64
+    while pi < prefix.len() {
+        ph_bytes.push(prefix.byte(pi))
+        pi += 1u64
+    }
+    // Two consecutive U+10EEEE placeholder cells (default src_row=0, src_col=0..2).
+    let c_idx: u64 = 0u64
+    while c_idx < 2u64 {
+        ph_bytes.push(0xF4u8)
+        ph_bytes.push(0x8Eu8)
+        ph_bytes.push(0xBBu8)
+        ph_bytes.push(0xAEu8)
+        c_idx += 1u64
+    }
+    let suffix: str = "\x1b[0m"
+    let si: u64 = 0u64
+    while si < suffix.len() {
+        ph_bytes.push(suffix.byte(si))
+        si += 1u64
+    }
+    term.feed(ph_bytes.view_of())
+
+    // Coalescing row 1 must suppress U+10EEEE tofu glyphs.
+    let row_runs: Vec<StyledRun> = coalesce_row(term, 1u64, pal, false)
+    assert row_runs.len() == 0u64
+
+    let icache: ImageCache = ImageCache.new()
+    let sink: FakeImageSink = FakeImageSink.new()
+    icache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 1u64
+
+    let m: CellMetrics = CellMetrics {
+        cell_width: 10.0f32,
+        cell_height: 20.0f32,
+        baseline: 15.0f32,
+        font_size: 14.0f32,
+    }
+    let vis: Vec<ResolvedImagePlacement> = resolve_visible_placements(
+        term, icache, 1u64, 8.0f32, 8.0f32, m, 1.0f32,
+    )
+    assert vis.len() == 1u64
+    assert vis[0].image_id == 5u32
+    assert approx_f32(vis[0].rect.x, 38.0f32, eps)
+    assert approx_f32(vis[0].rect.y, 28.0f32, eps)
+    assert approx_f32(vis[0].rect.w, 20.0f32, eps)
+    assert approx_f32(vis[0].rect.h, 20.0f32, eps)
+    assert vis[0].cropped
+    assert approx_f32(vis[0].full_w, 40.0f32, eps)
+    assert approx_f32(vis[0].full_h, 40.0f32, eps)
+    assert approx_f32(vis[0].crop_off_x, 0.0f32, eps)
+    assert approx_f32(vis[0].crop_off_y, 0.0f32, eps)
+}

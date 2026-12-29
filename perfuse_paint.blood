@@ -1,0 +1,666 @@
+namespace ichor.perfuse
+
+// Painting: turning a synced `PerfusionCache` into draw calls. The viewport is
+// emitted through `View.col_rev` memoization, so an unchanged frame replays its
+// cached draw list and an idle frame rebuilds nothing.
+
+/// Emit the terminal viewport into `v` using a pre-synced `PerfusionCache` and `View.col_rev`
+/// memoization so an unchanged frame replays its cached draw list with no new work.
+priv fn draw_viewport_cached<S: std.Clone>(
+    mut v: ui.View<S>,
+    cache: PerfusionCache,
+    term: vt.Terminal,
+    palette: vt.Palette,
+    opts: PerfusionOptions,
+) {
+    let empty_images: ImageCache = ImageCache.new()
+    draw_viewport_cached_with_images(mut v, cache, term, palette, opts, empty_images, 0u64)
+}
+
+/// Emit the terminal viewport (including any cached Kitty / Sixel inline images)
+/// into `v` using `View.col_rev` memoization so an idle frame — even with images
+/// on screen — replays its cached draw list with zero rebuild work.
+pub fn draw_viewport_cached_with_images<S: std.Clone>(
+    mut v: ui.View<S>,
+    cache: PerfusionCache,
+    term: vt.Terminal,
+    palette: vt.Palette,
+    opts: PerfusionOptions,
+    image_cache: ImageCache,
+    vein_id: u64,
+) {
+    let stamp: u64 = frame_stamp(cache, term, opts)
+    let bg_color: ui.Color = opts.bg_override ?? rgb_to_ui(palette.get(.Background))
+    let bg_style: ui.StyleId = v.style(ui.Style.plain().with_bg(bg_color))
+    let box_fill: ui.Box = ui.Box.fill().with_style(bg_style)
+
+    v.col_rev("vt_viewport", stamp, box_fill) { mut v =>
+        let placements: Vec<ResolvedImagePlacement> = if term.kitty_image_count() > 0u64 && image_cache.live_count() > 0u64 {
+            resolve_visible_placements(
+                term,
+                image_cache,
+                vein_id,
+                opts.origin_x,
+                opts.origin_y,
+                opts.metrics,
+                opts.scale,
+            )
+        } else {
+            Vec.new<ResolvedImagePlacement>()
+        }
+        paint_rows_and_overlays(mut v, cache.row_runs, cache, term, palette, bg_color, opts, placements.view_of())
+    }
+}
+
+/// Coalesce and emit the terminal viewport directly from `term` (convenience wrapper
+/// when no retained `PerfusionCache` is held).
+pub fn draw_viewport<S: std.Clone>(
+    mut v: ui.View<S>,
+    term: vt.Terminal,
+    palette: vt.Palette,
+    opts: PerfusionOptions,
+) {
+    let rows: Vec<RowRuns> = coalesce_viewport(term, palette)
+    let empty_cache: PerfusionCache = PerfusionCache.new()
+    let empty_placements: Vec<ResolvedImagePlacement> = Vec.new<ResolvedImagePlacement>()
+    let bg_color: ui.Color = opts.bg_override ?? rgb_to_ui(palette.get(.Background))
+    let bg_style: ui.StyleId = v.style(ui.Style.plain().with_bg(bg_color))
+    v.col("vt_viewport_direct", ui.Box.fill().with_style(bg_style)) { mut v =>
+        paint_rows_and_overlays(mut v, rows, empty_cache, term, palette, bg_color, opts, empty_placements.view_of())
+    }
+}
+
+priv fn blend_rgb_srgb(bg: vt.Rgb, fg: vt.Rgb, alpha: f32) -> vt.Rgb {
+    let a: f32 = clamp01(alpha)
+    let inv: f32 = 1.0f32 - a
+    let r: u8 = std.f32.round((bg.r.to_f32() * inv) + (fg.r.to_f32() * a)).to_u8()
+    let g: u8 = std.f32.round((bg.g.to_f32() * inv) + (fg.g.to_f32() * a)).to_u8()
+    let b: u8 = std.f32.round((bg.b.to_f32() * inv) + (fg.b.to_f32() * a)).to_u8()
+    vt.Rgb.new(r, g, b)
+}
+
+priv fn paint_rows_and_overlays<S>(
+    mut v: ui.View<S>,
+    rows: Vec<RowRuns>,
+    cache: PerfusionCache,
+    term: vt.Terminal,
+    palette: vt.Palette,
+    bg_color: ui.Color,
+    opts: PerfusionOptions,
+    images: [ResolvedImagePlacement],
+) {
+    let m: CellMetrics = opts.metrics
+    if !m.is_valid() {
+        return
+    }
+    let do_bleed: bool = opts.motion.allows_effects() && cache.has_active_bleed()
+    let has_below_images: bool = false
+    let has_above_images: bool = false
+    for im in images {
+        if im.z_index < 0i32 {
+            has_below_images = true
+        } else {
+            has_above_images = true
+        }
+    }
+    let size: vt.GridSize = term.size()
+    let grid_w: f32 = size.cols.to_f32() * m.cell_width
+    let grid_h: f32 = size.rows.to_f32() * m.cell_height
+
+    // Paint order (back to front):
+    // 1. Cell backgrounds + selection highlights (`vt_cell_bg` / `vt_cells`)
+    // 2. Below-text inline images (`z_index < 0`, when present)
+    // 3. Coalesced text glyphs (`vt_cell_text` / `vt_cells`)
+    // 4. Text decorations: underlines and strikethroughs (`vt_text_decor` / `vt_overlays`)
+    // 5. Above-text inline images (`z_index >= 0`, including Sixel, when present)
+    // 6. Terminal cursor (`vt_overlays` / `vt_cursor`) — always above every image.
+    v.stack("vt_layers", ui.Box.fill()) { mut v =>
+        if has_below_images {
+            v.col("vt_cell_bg", ui.Box.fill()) { mut v =>
+                paint_cell_backgrounds(mut v, rows, term, opts, m)
+            }
+            paint_image_layer(mut v, "vt_images_below", images, true, opts.origin_x, opts.origin_y, grid_w, grid_h)
+            v.col("vt_cell_text", ui.Box.fill()) { mut v =>
+                paint_cell_texts(mut v, rows, cache, term, opts, m, do_bleed)
+            }
+        } else {
+            // Fast path when no `z < 0` images exist: inside one `View` container,
+            // `paint_rect` marks draw beneath `paint_text` marks automatically.
+            v.col("vt_cells", ui.Box.fill()) { mut v =>
+                paint_cell_backgrounds(mut v, rows, term, opts, m)
+                paint_cell_texts(mut v, rows, cache, term, opts, m, do_bleed)
+            }
+        }
+
+        if has_above_images {
+            v.col("vt_text_decor", ui.Box.fill()) { mut v =>
+                paint_text_decorations(mut v, rows, opts, m)
+            }
+            paint_image_layer(mut v, "vt_images_above", images, false, opts.origin_x, opts.origin_y, grid_w, grid_h)
+            v.col("vt_overlays", ui.Box.fill()) { mut v =>
+                paint_cursor_overlay(mut v, term, palette, bg_color, opts, m)
+            }
+        } else {
+            v.col("vt_overlays", ui.Box.fill()) { mut v =>
+                paint_text_decorations(mut v, rows, opts, m)
+                paint_cursor_overlay(mut v, term, palette, bg_color, opts, m)
+            }
+        }
+    }
+}
+
+priv fn paint_cell_backgrounds<S>(
+    mut v: ui.View<S>,
+    rows: Vec<RowRuns>,
+    term: vt.Terminal,
+    opts: PerfusionOptions,
+    m: CellMetrics,
+) {
+    let sel_rects: Vec<ui.Rect> = selection_rects(term, opts.origin_x, opts.origin_y, m)
+    for r in rows {
+        let row_y: f32 = opts.origin_y + (r.row.to_f32() * m.cell_height)
+        for run in r.runs {
+            if !run.style.bg_is_default {
+                let run_x: f32 = opts.origin_x + (run.start_col.to_f32() * m.cell_width)
+                let run_w: f32 = (run.end_col - run.start_col).to_f32() * m.cell_width
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: run_x, y: row_y, w: run_w, h: m.cell_height },
+                    fill: run.style.bg,
+                })
+            }
+        }
+    }
+
+    // Selection highlight painted behind text (with alpha so underlying bg tint remains subtle).
+    for srect in sel_rects {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: srect,
+            fill: opts.selection_bg.with_alpha(0.75f32),
+        })
+    }
+}
+
+priv fn paint_cell_texts<S>(
+    mut v: ui.View<S>,
+    rows: Vec<RowRuns>,
+    cache: PerfusionCache,
+    term: vt.Terminal,
+    opts: PerfusionOptions,
+    m: CellMetrics,
+    do_bleed: bool,
+) {
+    for r in rows {
+        let row_y: f32 = opts.origin_y + (r.row.to_f32() * m.cell_height)
+        let row_has_bleed: bool = do_bleed && r.row < cache.row_bleeds.len() && cache.row_bleeds[r.row].len() > 0u64
+        for run in r.runs {
+            if run.has_text && !run.style.invisible && !run.text.is_empty() {
+                let run_x: f32 = opts.origin_x + (run.start_col.to_f32() * m.cell_width)
+                let run_w: f32 = (run.end_col - run.start_col).to_f32() * m.cell_width
+                let face: u8 = select_font_face(opts.faces, run.style)
+                let font: ui.Font = ui.Font.sized(m.font_size, face)
+                if row_has_bleed && run_has_active_bleed(cache, r.row, run.start_col, run.end_col, opts.bleed_now_ns) {
+                    paint_run_with_bleed(mut v, term, r.row, run, cache, row_y, m, font, opts)
+                } else {
+                    let _ = v.paint_text(run.text, ui.PaintText {
+                        at: ui.Rect { x: run_x, y: row_y, w: run_w + m.cell_width, h: m.cell_height },
+                        color: run.style.fg,
+                        font,
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn paint_text_decorations<S>(
+    mut v: ui.View<S>,
+    rows: Vec<RowRuns>,
+    opts: PerfusionOptions,
+    m: CellMetrics,
+) {
+    for r in rows {
+        let row_y: f32 = opts.origin_y + (r.row.to_f32() * m.cell_height)
+        for run in r.runs {
+            if run.style.invisible {
+                continue
+            }
+            let run_x: f32 = opts.origin_x + (run.start_col.to_f32() * m.cell_width)
+            let run_w: f32 = (run.end_col - run.start_col).to_f32() * m.cell_width
+            if run.style.underline != .None {
+                paint_underline(mut v, run.style.underline, run_x, row_y, run_w, m.cell_height, run.style.underline_color)
+            }
+            if run.style.strikethrough {
+                let strike_y: f32 = row_y + (m.cell_height * 0.5f32)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: run_x, y: strike_y, w: run_w, h: 1.0f32 },
+                    fill: run.style.fg,
+                })
+            }
+        }
+    }
+}
+
+priv fn paint_cursor_overlay<S>(
+    mut v: ui.View<S>,
+    term: vt.Terminal,
+    palette: vt.Palette,
+    bg_color: ui.Color,
+    opts: PerfusionOptions,
+    m: CellMetrics,
+) {
+    let cursor_display: CursorDisplay = if !opts.focused {
+        .Unfocused
+    } else if opts.blink_on {
+        .FocusedVisible
+    } else {
+        .FocusedBlinkHidden
+    }
+    if compute_cursor_geometry(term, cursor_display, opts.origin_x, opts.origin_y, m) is .Some(cg) {
+        let cursor_rgb: vt.Rgb = opts.cursor_color_override ?? palette.get(.Cursor)
+        let cursor_color: ui.Color = rgb_to_ui(cursor_rgb)
+        if cg.filled {
+            let alpha: f32 = if opts.focused { clamp01(opts.cursor_alpha) } else { 0.55f32 }
+            let fill: ui.Color = cursor_color.scale_alpha(alpha)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: cg.rect,
+                fill,
+            })
+            // For a filled block cursor, choose the higher-contrast glyph color against
+            // the blended cursor surface so text stays legible across the entire systole wave.
+            if cg.shape == .Block && opts.focused {
+                let cell: vt.Cell = term.cell(cg.vp_row, cg.col)
+                let (glyph, is_blank): (str, bool) = decode_cell_text(term, cg.vp_row, cg.col, cell, cell.width())
+                let cell_style: ResolvedStyle = map_style(
+                    term.style_at(cg.vp_row, cg.col),
+                    palette,
+                    term.modes().reverse_video,
+                )
+                if !is_blank && !cell_style.invisible {
+                    let bg_rgb: vt.Rgb = palette.get(.Background)
+                    let fg_rgb: vt.Rgb = palette.get(.Foreground)
+                    let cursor_surface: vt.Rgb = blend_rgb_srgb(bg_rgb, cursor_rgb, alpha)
+                    let inv_fg: ui.Color = if ichor.serum.contrast_ratio(bg_rgb, cursor_surface)
+                        >= ichor.serum.contrast_ratio(fg_rgb, cursor_surface)
+                    {
+                        bg_color
+                    } else {
+                        cell_style.fg
+                    }
+                    let face: u8 = select_font_face(opts.faces, cell_style)
+                    let font: ui.Font = ui.Font.sized(m.font_size, face)
+                    let _ = v.paint_text(glyph, ui.PaintText {
+                        at: ui.Rect { x: cg.rect.x, y: cg.rect.y, w: cg.rect.w + m.cell_width, h: cg.rect.h },
+                        color: inv_fg,
+                        font,
+                    })
+                }
+            }
+        } else {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: cg.rect,
+                fill: ui.Color.clear(),
+                border_w: cg.border_w,
+                border_color: cursor_color,
+            })
+        }
+    }
+}
+
+priv fn paint_image_layer<S>(
+    mut v: ui.View<S>,
+    layer_key: str,
+    images: [ResolvedImagePlacement],
+    below_text: bool,
+    origin_x: f32,
+    origin_y: f32,
+    grid_w: f32,
+    grid_h: f32,
+) {
+    if !(grid_w > 0.0f32 && grid_h > 0.0f32) {
+        return
+    }
+    let clip_style: ui.StyleId = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+    let pad_x: f32 = if std.f32.is_finite(origin_x) && origin_x > 0.0f32 { origin_x } else { 0.0f32 }
+    let pad_y: f32 = if std.f32.is_finite(origin_y) && origin_y > 0.0f32 { origin_y } else { 0.0f32 }
+
+    let outer_box: ui.Box = ui.Box {
+        w: .Fill,
+        h: .Fill,
+        pad: ui.Insets { left: pad_x, top: pad_y, right: 0.0f32, bottom: 0.0f32 },
+    }
+    let clip_box: ui.Box = ui.Box {
+        style: clip_style,
+        w: .Fixed { pt: grid_w },
+        h: .Fixed { pt: grid_h },
+    }
+
+    v.col(layer_key, outer_box) { mut v =>
+        v.stack("clip", clip_box) { mut v =>
+            let idx: u64 = 0u64
+            while idx < images.len() {
+                let matches_band: bool = if below_text {
+                    images[idx].z_index < 0i32
+                } else {
+                    images[idx].z_index >= 0i32
+                }
+                if matches_band
+                    && !images[idx].ui_image.is_none()
+                    && images[idx].rect.w > 0.0f32
+                    && images[idx].rect.h > 0.0f32
+                {
+                    let rx: f32 = images[idx].rect.x - pad_x
+                    let ry: f32 = images[idx].rect.y - pad_y
+                    let rw: f32 = images[idx].rect.w
+                    let rh: f32 = images[idx].rect.h
+                    let ui_img: ui.ImageId = images[idx].ui_image
+                    let cropped: bool = images[idx].cropped
+                    let full_w: f32 = images[idx].full_w
+                    let full_h: f32 = images[idx].full_h
+                    let crop_off_x: f32 = images[idx].crop_off_x
+                    let crop_off_y: f32 = images[idx].crop_off_y
+                    let slot_w: ui.Sizing = if rx < 0.0f32 { .Fixed { pt: rx + rw } } else { .Fill }
+                    let slot_h: ui.Sizing = if ry < 0.0f32 { .Fixed { pt: ry + rh } } else { .Fill }
+                    let slot_justify: ui.Justify = if rx < 0.0f32 { .End } else { .Start }
+                    let slot_align: ui.Align = if ry < 0.0f32 { .End } else { .Start }
+                    let slot_pad_x: f32 = if rx > 0.0f32 { rx } else { 0.0f32 }
+                    let slot_pad_y: f32 = if ry > 0.0f32 { ry } else { 0.0f32 }
+
+                    let slot_box: ui.Box = ui.Box {
+                        w: slot_w,
+                        h: slot_h,
+                        align: slot_align,
+                        justify: slot_justify,
+                        pad: ui.Insets { left: slot_pad_x, top: slot_pad_y, right: 0.0f32, bottom: 0.0f32 },
+                    }
+                    v.row_at("img_slot", idx, slot_box) { mut v =>
+                        if cropped
+                            && full_w > crop_off_x
+                            && full_h > crop_off_y
+                        {
+                            let crop_clip_box: ui.Box = ui.Box {
+                                style: clip_style,
+                                w: .Fixed { pt: rw },
+                                h: .Fixed { pt: rh },
+                            }
+                            let crop_pos_box: ui.Box = ui.Box {
+                                w: .Fixed { pt: full_w - crop_off_x },
+                                h: .Fixed { pt: full_h - crop_off_y },
+                                justify: .End,
+                                align: .End,
+                            }
+                            v.row("crop_clip", crop_clip_box) { mut v =>
+                                v.row("crop_pos", crop_pos_box) { mut v =>
+                                    v.image("img", ui.Size { w: full_w, h: full_h }, ui_img)
+                                }
+                            }
+                        } else {
+                            v.image("img", ui.Size { w: rw, h: rh }, ui_img)
+                        }
+                    }
+                }
+                idx += 1u64
+            }
+        }
+    }
+}
+
+priv fn run_has_active_bleed(
+    cache: PerfusionCache,
+    row: u64,
+    start_col: u64,
+    end_col: u64,
+    now_ns: u64,
+) -> bool {
+    let col: u64 = start_col
+    while col < end_col {
+        if cache.bleed_started_at(row, col) is .Some(started) {
+            if elapsed_ns_since(now_ns, started) < BLEED_DURATION_NS {
+                return true
+            }
+        }
+        col += 1u64
+    }
+    false
+}
+
+priv fn paint_run_with_bleed<S>(
+    mut v: ui.View<S>,
+    term: vt.Terminal,
+    row: u64,
+    run: StyledRun,
+    cache: PerfusionCache,
+    row_y: f32,
+    m: CellMetrics,
+    font: ui.Font,
+    opts: PerfusionOptions,
+) {
+    let size: vt.GridSize = term.size()
+    let col: u64 = run.start_col
+    let seg_open: bool = false
+    let seg_start: u64 = run.start_col
+    let seg_end: u64 = run.start_col
+    let seg_buf: std.text.Builder = std.text.Builder.new()
+    let seg_has_text: bool = false
+
+    while col < run.end_col && col < size.cols {
+        let cell: vt.Cell = term.cell(row, col)
+        let width: vt.CellWidth = cell.width()
+        if width is .WideTail {
+            col += 1u64
+            continue
+        }
+        let span: u64 = match width {
+            .Wide => if col + 1u64 < size.cols { 2u64 } else { 1u64 },
+            _ => 1u64,
+        }
+        let (cell_text, is_blank): (str, bool) = decode_cell_text(term, row, col, cell, width)
+
+        let active_elapsed: Option<u64> = if !is_blank {
+            match cache.bleed_started_at(row, col) {
+                .Some(started) => {
+                    let el: u64 = elapsed_ns_since(opts.bleed_now_ns, started)
+                    if el < BLEED_DURATION_NS { .Some(el) } else { .None }
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+
+        if active_elapsed is .Some(el) {
+            if seg_open {
+                let done_buf: std.text.Builder = std.mem.replace(mut seg_buf, std.text.Builder.new())
+                if seg_has_text {
+                    let seg_x: f32 = opts.origin_x + (seg_start.to_f32() * m.cell_width)
+                    let seg_w: f32 = (seg_end - seg_start).to_f32() * m.cell_width
+                    let _ = v.paint_text(done_buf.finish(), ui.PaintText {
+                        at: ui.Rect { x: seg_x, y: row_y, w: seg_w + m.cell_width, h: m.cell_height },
+                        color: run.style.fg,
+                        font,
+                    })
+                }
+                seg_open = false
+                seg_has_text = false
+            }
+
+            let cell_x: f32 = opts.origin_x + (col.to_f32() * m.cell_width)
+            let cell_w: f32 = span.to_f32() * m.cell_width
+            let tinted: ui.Color = bleed_color(run.style.fg, opts.bleed_fresh, el)
+            let _ = v.paint_text(cell_text, ui.PaintText {
+                at: ui.Rect { x: cell_x, y: row_y, w: cell_w + m.cell_width, h: m.cell_height },
+                color: tinted,
+                font,
+            })
+        } else {
+            if !seg_open {
+                seg_open = true
+                seg_start = col
+                seg_end = col
+                seg_has_text = false
+            }
+            seg_buf.push_str(cell_text)
+            seg_end = col + span
+            if !is_blank {
+                seg_has_text = true
+            }
+        }
+        col += span
+    }
+
+    if seg_open && seg_has_text {
+        let seg_x: f32 = opts.origin_x + (seg_start.to_f32() * m.cell_width)
+        let seg_w: f32 = (seg_end - seg_start).to_f32() * m.cell_width
+        let _ = v.paint_text(seg_buf.finish(), ui.PaintText {
+            at: ui.Rect { x: seg_x, y: row_y, w: seg_w + m.cell_width, h: m.cell_height },
+            color: run.style.fg,
+            font,
+        })
+    }
+}
+
+priv fn paint_underline<S>(
+    mut v: ui.View<S>,
+    kind: vt.Underline,
+    x: f32,
+    row_y: f32,
+    w: f32,
+    cell_h: f32,
+    color: ui.Color,
+) {
+    let base_y: f32 = row_y + cell_h - 2.0f32
+    match kind {
+        .None => {},
+        .Single => {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x, y: base_y, w, h: 1.5f32 },
+                fill: color,
+            })
+        },
+        .Double => {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x, y: base_y - 2.0f32, w, h: 1.0f32 },
+                fill: color,
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x, y: base_y, w, h: 1.0f32 },
+                fill: color,
+            })
+        },
+        .Dotted => {
+            let cur: f32 = 0.0f32
+            while cur < w {
+                let seg: f32 = if cur + 2.0f32 <= w { 2.0f32 } else { w - cur }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: x + cur, y: base_y, w: seg, h: 1.5f32 },
+                    fill: color,
+                })
+                cur += 4.0f32
+            }
+        },
+        .Dashed => {
+            let cur: f32 = 0.0f32
+            while cur < w {
+                let seg: f32 = if cur + 4.0f32 <= w { 4.0f32 } else { w - cur }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: x + cur, y: base_y, w: seg, h: 1.5f32 },
+                    fill: color,
+                })
+                cur += 7.0f32
+            }
+        },
+        .Curly => {
+            let cur: f32 = 0.0f32
+            let flip: bool = false
+            while cur < w {
+                let seg: f32 = if cur + 3.0f32 <= w { 3.0f32 } else { w - cur }
+                let dy: f32 = if flip { -1.0f32 } else { 0.5f32 }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: x + cur, y: base_y + dy, w: seg, h: 1.5f32 },
+                    fill: color,
+                })
+                flip = !flip
+                cur += 3.0f32
+            }
+        },
+    }
+}
+
+priv fn decode_cell_text(
+    term: vt.Terminal,
+    row: u64,
+    col: u64,
+    cell: vt.Cell,
+    width: vt.CellWidth,
+) -> (str, bool) {
+    if width is .WideHead {
+        return (" ", true)
+    }
+    match cell.content() {
+        .Empty => (" ", true),
+        .BgPalette(_) => (" ", true),
+        .BgRgb { .. } => (" ", true),
+        .Scalar(cp) => {
+            if cp == 0u32 || cp == 32u32 || cp == 0x10EEEEu32 {
+                (" ", true)
+            } else {
+                (scalar_to_str(cp), false)
+            }
+        },
+        .Grapheme(_) => {
+            let g: str = term.grapheme_at(row, col)
+            if g.is_empty() || g == " " || is_kitty_placeholder_grapheme(g) {
+                (" ", true)
+            } else {
+                (move g, false)
+            }
+        },
+    }
+}
+
+priv fn flush_run(
+    mut out: Vec<StyledRun>,
+    row: u64,
+    start_col: u64,
+    end_col: u64,
+    style: ResolvedStyle,
+    move buf: std.text.Builder,
+    has_text: bool,
+    last_nonblank_end: u64,
+    last_nonblank_bytes: u64,
+) {
+    let raw_text: str = buf.finish()
+
+    if style.is_noop_blank() {
+        if !has_text || last_nonblank_end <= start_col {
+            return
+        }
+        let trimmed: str = if last_nonblank_bytes < raw_text.len() {
+            raw_text[0u64..last_nonblank_bytes].clone()
+        } else {
+            move raw_text
+        }
+        out.push(StyledRun {
+            row,
+            start_col,
+            end_col: last_nonblank_end,
+            text: move trimmed,
+            style,
+            has_text: true,
+        })
+    } else {
+        out.push(StyledRun {
+            row,
+            start_col,
+            end_col,
+            text: move raw_text,
+            style,
+            has_text,
+        })
+    }
+}
+
+priv fn scalar_to_str(cp: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = b.push_scalar(cp)
+    b.into_str_lossy()
+}
