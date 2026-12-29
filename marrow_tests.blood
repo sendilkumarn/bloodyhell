@@ -212,3 +212,76 @@ test "Circulation defaults off and accepts independent disk and live settings" {
         assert r.marrow == Marrow.default()
     }
 }
+
+/// The example marrow file in README.md, verbatim, plus one line per key the
+/// README's "Supported Keys" table documents but the example leaves out.
+/// Change one and change the other: a reader who copies what we publish must
+/// get no warnings, no errors, and a serum that exists.
+priv const README_EXAMPLE: str = "# ~/.config/ichor/marrow\n"
+    .concat("font_family = \"JetBrains Mono\"\n")
+    .concat("font_size = 15\n")
+    .concat("serum = arterial\n")
+    .concat("clot_lines = 25000\n")
+    .concat("cursor_shape = bar\n")
+    .concat("cursor_blink = true\n")
+    .concat("window_padding = 12\n")
+    .concat("shell = /bin/zsh\n")
+    .concat("shell_args = -l\n")
+    .concat("option_as_alt = left\n")
+    .concat("motion = full\n")
+
+priv const README_REMAINING_KEYS: str = "tmux_path = /opt/homebrew/bin/tmux\n"
+    .concat("save_session = true\n")
+    .concat("confirm_on_close = true\n")
+    .concat("theme = plasma\n")
+    .concat("clot = 500\n")
+    .concat("scrollback_lines = 500\n")
+    .concat("confirm_on_clamp = false\n")
+
+test "the marrow example we publish parses clean and names a serum that exists" {
+    let res: ParseResult = parse(README_EXAMPLE)
+    assert res.is_clean()
+    assert res.warnings.len() == 0u64
+    assert ichor.serum.lookup(res.marrow.serum).is_some()
+
+    // The values the README promises each key will take.
+    assert res.marrow.font_family == "JetBrains Mono"
+    assert res.marrow.font_size == 15.0f32
+    assert res.marrow.serum == "arterial"
+    assert res.marrow.clot_lines == 25000u64
+    assert res.marrow.cursor_shape == .Bar
+    assert res.marrow.cursor_blink
+    assert res.marrow.window_padding == 12.0f32
+    assert res.marrow.shell == "/bin/zsh"
+    assert res.marrow.shell_args.len() == 1u64
+    assert res.marrow.shell_args[0] == "-l"
+    assert res.marrow.option_as_alt == .Left
+    assert res.marrow.motion == .Full
+}
+
+test "every key and alias the README documents is a key the parser knows" {
+    let res: ParseResult = parse(README_REMAINING_KEYS)
+    assert res.is_clean()
+    // No "unknown marrow key" warning: a documented key the parser dropped
+    // would show up here rather than in a bug report.
+    assert res.warnings.len() == 0u64
+    assert res.marrow.tmux_path == "/opt/homebrew/bin/tmux"
+    assert res.marrow.save_session
+    assert res.marrow.serum == "plasma"
+    assert res.marrow.clot_lines == 500u64
+    assert !res.marrow.confirm_on_close
+}
+
+test "the serums the README tabulates are exactly the serums the code ships" {
+    let shipped: Vec<str> = ichor.serum.names()
+    assert shipped.len() == 4u64
+    assert shipped[0] == "arterial"
+    assert shipped[1] == "venous"
+    assert shipped[2] == "plasma"
+    assert shipped[3] == "oxide"
+    assert ichor.serum.DEFAULT_SERUM_NAME == "arterial"
+    assert Marrow.default().serum == ichor.serum.DEFAULT_SERUM_NAME
+    // Every default the marrow table prints.
+    assert Marrow.default().font_family == "Menlo"
+    assert Marrow.default().window_padding == 12.0f32
+}
