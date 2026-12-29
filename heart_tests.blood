@@ -1249,3 +1249,46 @@ test "a backlog that is moving keeps the fast drain cadence" {
         b.clamp_all()
     }
 }
+
+test "an idle terminal polls a tenth as often, and a detached vein does not" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+
+        // A live child wakes the loop by itself, so the timer is only a net.
+        assert b.all_veins_pollable()
+        assert b.poll_interval_ms() == IDLE_POLL_INTERVAL_MS
+
+        // A vein with no descriptor has nothing to wake us: back to the fast
+        // poll, because that vein's output would otherwise wait on the net.
+        let orphan: vt.Terminal = ichor.vein.build_terminal(m, 4u64, 20u64)
+        b.add_vein(ichor.vein.Vein.new(move orphan, .None))
+        assert !b.all_veins_pollable()
+        assert b.poll_interval_ms() == PUMP_INTERVAL_MS
+        b.clamp_all()
+    }
+}
+
+test "input the child has not taken keeps the fast poll, moving or stalled" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        // A child that never reads: everything written to it stays queued.
+        let args: Vec<str> = Vec.new<str>()
+        args.push("30")
+        let m = ichor.marrow.Marrow {
+            shell: "/bin/sleep",
+            shell_args: move args,
+            motion: .Still,
+            ..ichor.marrow.Marrow.default()
+        }
+        let b = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        assert b.poll_interval_ms() == IDLE_POLL_INTERVAL_MS
+
+        let filler: str = paste_text(262144u64)
+        let _ = b.veins[0].write(std.bytes.of_str(filler))
+        assert b.has_pending_out()
+        // Readiness only ever says "there is something to read", so a backlog
+        // waiting for room to write has nothing but the timer to retry it.
+        assert b.poll_interval_ms() == PUMP_INTERVAL_MS
+        b.clamp_all()
+    }
+}

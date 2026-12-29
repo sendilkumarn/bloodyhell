@@ -31,8 +31,19 @@ priv const NOTICE_BASELINE_Y: f32 = (VEIN_BAR_HEIGHT - NOTICE_TEXT_HEIGHT) / 2.0
 /// Font size increment/decrement step in points for `Dilate` / `Constrict`.
 pub const FONT_SIZE_STEP: f32 = 1.0f32
 
-/// Periodic safety poll interval for PTY output and child exit checks.
+/// Poll interval for PTY output when the loop cannot rely on being woken.
 pub const PUMP_INTERVAL_MS: i64 = 16i64
+
+/// Poll interval while every vein can wake the loop on its own.
+///
+/// `ui.app.Shell.fd` wakes us the moment a child writes, and a child that
+/// exits closes its end, which is also a wake. So this timer is a net under
+/// that rather than the thing that moves output: it catches a vein whose
+/// handle cannot be polled at all, and a child that leaves the descriptor
+/// open behind it. Ten times a second is far below noticing, and it is a
+/// sixth of the wakeups an idle terminal used to cost — which on a laptop is
+/// the difference between a window that sleeps and one that does not.
+pub const IDLE_POLL_INTERVAL_MS: i64 = 100i64
 
 /// Poll interval used while a vein's outbound queue is actually moving.
 ///
@@ -1284,7 +1295,7 @@ pub fn shell(b: Body, mut sh: ui.app.Shell<ui.app.Main, Signal>) {
         i += 1u64
     }
 
-    sh.every("ichor_pump", std.time.millis(PUMP_INTERVAL_MS), Signal.Pump)
+    sh.every("ichor_pump", std.time.millis(b.poll_interval_ms()), Signal.Pump)
     // `Shell.fd` wakes on read readiness only, so queued input has nothing to
     // wake it: come back faster while a backlog is moving, and not otherwise.
     if b.needs_fast_drain() {
@@ -1292,6 +1303,37 @@ pub fn shell(b: Body, mut sh: ui.app.Shell<ui.app.Main, Signal>) {
     }
     if b.has_active_motion() {
         sh.every("ichor_motion", std.time.millis(MOTION_INTERVAL_MS), Signal.Tick)
+    }
+}
+
+/// True when every vein can wake the loop by itself, so the periodic poll is
+/// only a safety net.
+///
+/// A vein with no pollable handle — a detached one, or a platform that gives
+/// no descriptor — has nothing else to notice its output, so one of those
+/// puts the whole loop back on the fast poll. The alternative, polling only
+/// that vein, needs a per-vein timer the shell does not offer.
+pub fn Body.all_veins_pollable(b: Body) -> bool {
+    for v in b.veins {
+        match v.wait_handle() {
+            .Some(handle) => {
+                if !(handle is .PosixFd) { return false }
+            },
+            .None => { return false },
+        }
+    }
+    true
+}
+
+/// How often to poll the PTYs, given what else is going on.
+pub fn Body.poll_interval_ms(b: Body) -> i64 {
+    // Any backlog at all keeps the fast poll, not just one that is moving: a
+    // queue the PTY is refusing is exactly the one that must be retried, and
+    // `Shell.fd` wakes on read readiness, never on room to write.
+    if b.has_pending_out() || !b.all_veins_pollable() {
+        PUMP_INTERVAL_MS
+    } else {
+        IDLE_POLL_INTERVAL_MS
     }
 }
 
