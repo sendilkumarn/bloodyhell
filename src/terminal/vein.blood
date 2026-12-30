@@ -2024,7 +2024,7 @@ test "a terminal reply the queue refuses is kept for the caller, not dropped" {
     }
 }
 
-test "writes queued behind a backlog reach the child in the order they were made" {
+test "a write larger than the line discipline accepts is delivered whole" {
     provide { pty.PtySys, std.os.Libc } {
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
             shell: "/bin/cat",
@@ -2061,12 +2061,107 @@ test "writes queued behind a backlog reach the child in the order they were made
         let text: str = v.terminal.format_plain(4000u64)
         let _ = v.close()
 
-        let first: u64 = text.find("mark-0")?
-        let middle: u64 = text.find("mark-299")?
-        let last: u64 = text.find("mark-last")?
-        assert first < middle
-        assert middle < last
+        // What this can establish is that the whole backlog reached the child
+        // and came back: the final marker is here, and so is the first, which
+        // `cat` could not have written without reading everything between them.
+        assert text.contains("mark-last")
+        assert text.contains("mark-0")
+
+        // What it deliberately does not do is read the *order* out of this
+        // grid. Two writers share it -- the line discipline echoes each line as
+        // it accepts it, and `cat` writes the same line back -- and they do not
+        // agree about where a line ends, so rows merge: 602 lines of output
+        // leave 556 rows, and a marker landing across a row boundary is no
+        // longer in the text to be found. Comparing positions here failed on CI
+        // twice, once as `5181 >= 3902` and once as a bare `NotFound`, and
+        // neither failure was about ordering. The ordering guarantee is tested
+        // exactly in the outbox test below, where there is no second writer.
     }
+}
+
+test "the outbox hands every queued write to the child in the order it was made" {
+    // The ordering guarantee itself, where ichor actually owns it: no child, no
+    // line discipline, no grid, and so nothing that can reorder or hide a byte
+    // except the queue under test.
+    let expect: std.bytes.Bytes = std.bytes.Bytes.new()
+    let o: Outbox = Outbox.new()
+    assert o.pending() == 0u64
+
+    // The same shape the integration test above sets up: a bulk write larger
+    // than any line discipline takes at once, then one more behind it.
+    let bulk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 300u64 {
+        bulk.push_str("mark-$i\n")
+        i += 1u64
+    }
+    o.push(bulk.view_of())
+    expect.push_bytes(bulk.view_of())
+    o.push(b"mark-last\n")
+    expect.push_bytes(b"mark-last\n")
+    assert o.pending() == expect.len()
+
+    // Drain it the way a PTY does: a few bytes at a time, in uneven pieces,
+    // because the line discipline hands back room in very small amounts. The
+    // sizes cycle so the drain crosses the compaction threshold at a different
+    // offset each lap.
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let step: u64 = 1u64
+    while o.pending() > 0u64 {
+        let chunk: [u8] = o.front_upto(step)
+        assert chunk.len() > 0u64
+        assert chunk.len() <= step
+        got.push_bytes(chunk)
+        o.advance(chunk.len())
+        step = if step >= 37u64 { 1u64 } else { step + 6u64 }
+    }
+
+    // Byte for byte, what came out is what went in: nothing reordered, nothing
+    // dropped, nothing delivered twice across a compaction.
+    assert o.pending() == 0u64
+    assert got.len() == expect.len()
+    assert got.view_of() == expect.view_of()
+
+    // And the order is readable at the ends, which is the claim in plain terms.
+    let text: str = got.clone().into_str_lossy()
+    assert text.find("mark-0")? < text.find("mark-299")?
+    assert text.find("mark-299")? < text.find("mark-last")?
+}
+
+test "the outbox keeps its place across a partial drain, a refill and a clear" {
+    let o: Outbox = Outbox.new()
+
+    // A write drained halfway, then another queued behind the remainder: the
+    // tail of the first still has to go out before any of the second.
+    o.push(b"AAAABBBB")
+    let first: [u8] = o.front_upto(4u64)
+    assert first == b"AAAA"
+    o.advance(4u64)
+    assert o.pending() == 4u64
+    o.push(b"CCCC")
+    assert o.pending() == 8u64
+    assert o.front_upto(8u64) == b"BBBBCCCC"
+
+    // Asking for more than is owed yields what is owed, not a short read and
+    // not a read past the end.
+    assert o.front_upto(1000u64) == b"BBBBCCCC"
+
+    // Draining the rest empties it exactly.
+    o.advance(8u64)
+    assert o.pending() == 0u64
+    assert o.front_upto(4u64).len() == 0u64
+
+    // A clear drops what was owed, which is what a vein does when its child is
+    // gone: those bytes have nowhere left to go.
+    o.push(b"DDDD")
+    assert o.pending() == 4u64
+    o.clear()
+    assert o.pending() == 0u64
+
+    // And it is reusable afterwards rather than left in a half state.
+    o.push(b"EE")
+    assert o.pending() == 2u64
+    assert o.front_upto(2u64) == b"EE"
 }
 
 test "spawn missing binary fails cleanly" {
