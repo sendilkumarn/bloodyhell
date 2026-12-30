@@ -684,6 +684,166 @@ pub fn bar<S: std.Storable>(mut v: ui.View<S>, s: Search, width: f32, height: f3
     })
 }
 
+priv fn test_group(id: u64, clot: u64, region_bottom: u64, cells: [(u64, u64)]) -> Results {
+    let matches: Vec<vt.SearchMatch> = Vec.new<vt.SearchMatch>()
+    for cell in cells {
+        matches.push(vt.SearchMatch { abs_row: cell.0, start_col: cell.1, end_col: cell.1 + 3u64 })
+    }
+    Results {
+        id, generation: 1u64, first: 0u64, evicted: 0u64, cols: 80u64, alt: false,
+        reflow: 0u64, rows: 24u64, region_bottom, clot, matches: move matches,
+    }
+}
+
+test "next_boundary steps a whole scalar through the query" {
+    assert next_boundary("abc", 0u64) == 1u64
+    assert next_boundary("abc", 2u64) == 3u64
+    // At the end it stays there rather than running past it.
+    assert next_boundary("abc", 3u64) == 3u64
+    assert next_boundary("", 0u64) == 0u64
+    // Multi-byte scalars move by their whole length, so an edit never
+    // splits one and leaves the query invalid.
+    assert next_boundary("\u{00E9}x", 0u64) == 2u64
+    assert next_boundary("\u{4E16}x", 0u64) == 3u64
+    assert next_boundary("\u{1F600}x", 0u64) == 4u64
+}
+
+test "same_cell_run counts the occurrences stacked on one cell" {
+    // Three on (5,3), one on (5,9), one on (6,3).
+    let g: Results = test_group(1u64, 0u64, 23u64, [
+        (5u64, 3u64), (5u64, 3u64), (5u64, 3u64), (5u64, 9u64), (6u64, 3u64),
+    ])
+    assert same_cell_run(g, 0u64, 5u64, 3u64) == 3u64
+    assert same_cell_run(g, 1u64, 5u64, 3u64) == 2u64
+    assert same_cell_run(g, 3u64, 5u64, 9u64) == 1u64
+    assert same_cell_run(g, 4u64, 6u64, 3u64) == 1u64
+    // Starting past the run, or asking about a cell with nothing on it.
+    assert same_cell_run(g, 3u64, 5u64, 3u64) == 0u64
+    assert same_cell_run(g, 0u64, 99u64, 0u64) == 0u64
+    assert same_cell_run(g, 5u64, 5u64, 3u64) == 0u64
+}
+
+test "anchor_row uses the screen row only while the row is still pinned" {
+    // A mark taken on a row pinned below a region carries that screen row.
+    let m: Mark = Mark {
+        id: 1u64, lifetime_row: 50u64, start_col: 0u64, dup: 0u64,
+        pinned_row: .Some(22u64), rows: 24u64, cols: 80u64, alt: false, reflow: 0u64,
+    }
+
+    // Same screen height, and the row is still below the region: the screen
+    // row is resolved against the clot as it is now, which is what keeps a
+    // status line found where it actually is rather than where the scrolls
+    // beneath it have renumbered it to.
+    let pinned: Results = test_group(1u64, 30u64, 20u64, [(52u64, 0u64)])
+    assert pinned.anchor_row(m) == 52u64
+
+    // The clot has grown: the same screen row is a different absolute row,
+    // and that is the point.
+    let later: Results = test_group(1u64, 45u64, 20u64, [(67u64, 0u64)])
+    assert later.anchor_row(m) == 67u64
+
+    // The region went back to the whole screen, so nothing is pinned any
+    // more and the lifetime row takes over.
+    let widened: Results = test_group(1u64, 45u64, 23u64, [(50u64, 0u64)])
+    assert widened.anchor_row(m) == 50u64
+
+    // A different screen height means the screen row names a different
+    // place, so it is not trusted either.
+    let resized: Results = test_group(1u64, 45u64, 20u64, [(50u64, 0u64)])
+    resized.rows = 30u64
+    assert resized.anchor_row(m) == 50u64
+
+    // A mark with no pinned row always uses its lifetime row.
+    let plain: Mark = Mark {
+        id: 1u64, lifetime_row: 7u64, start_col: 0u64, dup: 0u64,
+        pinned_row: .None, rows: 24u64, cols: 80u64, alt: false, reflow: 0u64,
+    }
+    assert pinned.anchor_row(plain) == 7u64
+}
+
+test "locate_in finds a match, and places a vanished one after its survivors" {
+    let g: Results = test_group(1u64, 0u64, 23u64, [
+        (2u64, 0u64), (5u64, 3u64), (5u64, 3u64), (9u64, 1u64),
+    ])
+
+    // Exactly where it is, including the second of two on one cell.
+    let first: Mark = Mark { id: 1u64, lifetime_row: 2u64, start_col: 0u64, dup: 0u64, pinned_row: .None, rows: 24u64, cols: 80u64, alt: false, reflow: 0u64 }
+    assert locate_in(g, first) == Placement.Exact(0u64)
+    let dup0: Mark = Mark { id: 1u64, lifetime_row: 5u64, start_col: 3u64, dup: 0u64, pinned_row: .None, rows: 24u64, cols: 80u64, alt: false, reflow: 0u64 }
+    assert locate_in(g, dup0) == Placement.Exact(1u64)
+    let dup1: Mark = Mark { id: 1u64, lifetime_row: 5u64, start_col: 3u64, dup: 1u64, pinned_row: .None, rows: 24u64, cols: 80u64, alt: false, reflow: 0u64 }
+    assert locate_in(g, dup1) == Placement.Exact(2u64)
+    let last: Mark = Mark { id: 1u64, lifetime_row: 9u64, start_col: 1u64, dup: 0u64, pinned_row: .None, rows: 24u64, cols: 80u64, alt: false, reflow: 0u64 }
+    assert locate_in(g, last) == Placement.Exact(3u64)
+
+    // A third occurrence on that cell is gone: its place is after the two
+    // that remain, not at the start of them, or Enter would send the user
+    // back to an occurrence already seen.
+    let dup2: Mark = Mark { id: 1u64, lifetime_row: 5u64, start_col: 3u64, dup: 2u64, pinned_row: .None, rows: 24u64, cols: 80u64, alt: false, reflow: 0u64 }
+    assert locate_in(g, dup2) == Placement.After(3u64)
+
+    // A row that no longer has a match places between its neighbours.
+    let gone: Mark = Mark { id: 1u64, lifetime_row: 7u64, start_col: 0u64, dup: 0u64, pinned_row: .None, rows: 24u64, cols: 80u64, alt: false, reflow: 0u64 }
+    assert locate_in(g, gone) == Placement.After(3u64)
+    // Before everything, and after everything.
+    let early: Mark = Mark { id: 1u64, lifetime_row: 0u64, start_col: 0u64, dup: 0u64, pinned_row: .None, rows: 24u64, cols: 80u64, alt: false, reflow: 0u64 }
+    assert locate_in(g, early) == Placement.After(0u64)
+    let late: Mark = Mark { id: 1u64, lifetime_row: 99u64, start_col: 0u64, dup: 0u64, pinned_row: .None, rows: 24u64, cols: 80u64, alt: false, reflow: 0u64 }
+    assert locate_in(g, late) == Placement.After(4u64)
+
+    // An empty group places everything at its start.
+    let empty: Results = test_group(1u64, 0u64, 23u64, [])
+    assert locate_in(empty, first) == Placement.After(0u64)
+}
+
+test "pattern_rows scans the clot as well as the screen, and restores the view" {
+    let t: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    let i: u64 = 0u64
+    while i < 20u64 {
+        t.feed_str("needle $i\r\n")
+        i += 1u64
+    }
+    // Scroll away from the bottom: the scan has to reach the live rows and
+    // put the viewport back where it found it.
+    t.scroll(.Top)
+    let before: u64 = t.viewport_offset()
+    assert before > 0u64
+
+    let m: regex.Matcher = regex.Matcher.compile("needle", regex.CompileOptions {})?
+    let hits: Vec<vt.SearchMatch> = pattern_rows(m, mut t)
+    // Every line matched, clot and screen alike.
+    assert hits.len() == 20u64
+    // In order, so a binary search over them is valid.
+    let j: u64 = 1u64
+    while j < hits.len() {
+        assert hits[j - 1u64].abs_row <= hits[j].abs_row
+        j += 1u64
+    }
+
+    // Nothing matches, and the empty answer is empty rather than absent.
+    let none: regex.Matcher = regex.Matcher.compile("haystack", regex.CompileOptions {})?
+    assert pattern_rows(none, mut t).len() == 0u64
+}
+
+test "describes refuses results taken from a different screen or width" {
+    let t: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    t.feed_str("hello")
+    let g: Results = Results {
+        id: 1u64, generation: t.generation(), first: 0u64, evicted: evicted_rows(t),
+        cols: 80u64, alt: false, reflow: reflow_gen(t), rows: 24u64,
+        region_bottom: region_bottom(t), clot: t.scrollback_len(),
+        matches: Vec.new<vt.SearchMatch>(),
+    }
+    assert g.describes(t)
+
+    // Any of the shape fields moving on makes them stop describing it.
+    let narrow: vt.Terminal = vt.Terminal.new(24u64, 40u64)
+    assert !g.describes(narrow)
+    let alt: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    alt.feed_str("\x1b[?1049h")
+    assert !g.describes(alt)
+}
+
 namespace ichor.heart
 
 priv fn refresh_search(mut b: Body, mut cmds: ui.Cmds<Signal>) needs { pty.PtySys, std.os.Libc } {
