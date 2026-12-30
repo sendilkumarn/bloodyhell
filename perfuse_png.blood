@@ -7,22 +7,17 @@ namespace ichor.perfuse
 
 /// Decode a `vt.KittyImage` (RGB24, RGBA32, or PNG — including Sixel RGBA stored
 /// via `KittyGraphicsStore.place_rgba`) into tightly packed straight-alpha RGBA8888.
+/// `vt` pre-composites animation sub-frames into full-canvas RGBA on load, so any
+/// selected frame (`current_frame > 1`) decodes directly from `fr.data`.
 pub fn decode_kitty_image_rgba(img: vt.KittyImage) -> Option<(u32, u32, Vec<u8>)> {
     if img.width == 0u32 || img.height == 0u32 {
         return .None
     }
-    // If a full-size replacement animation frame is selected, decode it; otherwise decode root.
     if img.current_frame > 1u32 {
         let fi: u64 = 0u64
         while fi < img.frames.len() {
             let fr: vt.KittyFrame = img.frames[fi]
-            if fr.number == img.current_frame
-                && fr.x == 0u32
-                && fr.y == 0u32
-                && fr.width == img.width
-                && fr.height == img.height
-                && fr.base_frame == 0u32
-            {
+            if fr.number == img.current_frame {
                 return decode_kitty_image_data(fr.width, fr.height, fr.data)
             }
             fi += 1u64

@@ -733,18 +733,21 @@ If you want a terminal to depend on, use [Ghostty](https://github.com/ghostty-or
 Inline images are rendered for both the **Kitty graphics protocol** (direct
 `t=d` transmission in RGB24, RGBA32, and PNG `f=100`, z-index layering above
 cell backgrounds and beneath the cursor, source cropping, viewport clipping,
-grid scrolling, relative placements, and `U+10EEEE` Unicode placeholders) and
+grid scrolling, relative placements, `U+10EEEE` Unicode placeholders, and
+multi-frame animation playback with partial sub-frame compositing) and
 **DEC Sixel** (routed through `vt`'s unified graphics store), backed by a
 per-vein GPU texture cache keyed on `vt.Terminal.kitty_revision()`.
 
+**Deliberate security refusal — Kitty external transfer media (`t=f`, `t=t`, `t=s`):**
+`ichor` intentionally accepts **only direct (`t=d`)** image data and will not
+read local files or POSIX shared memory on a child's behalf. Allowing a remote
+host (e.g. over `ssh`) to request local file paths via Kitty graphics turns the
+terminal's error replies into a file-existence and file-size oracle against the
+user's machine. A regression test pins that `t=f`, `t=t`, and `t=s` never load
+images and emit identical replies for existing and missing paths.
+
 Remaining graphics gaps and other missing or unverified features:
 
-- **Kitty external transfer media (`t=f`, `t=t`, `t=s`).** `vein` feeds
-  `vt.Terminal.feed()` directly without reading local files or POSIX shared
-  memory on the child's behalf, so only direct (`t=d`) transfers render.
-- **Kitty animation playback.** `ichor` does not run a frame-advance timer
-  (`vt.Terminal.kitty_advance_frame`) or composite partial animation sub-frames;
-  it renders the active full frame statically.
 - **Sixel pixel aspect ratio.** `vt` currently decodes Sixel at a 1:1 pixel
   ratio (`P1` and raster aspect attributes are ignored).
 - **Automatic shell integration injection.** `ichor` handles OSC 133 marks
