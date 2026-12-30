@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>lol.bloodyhell.ichor</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Ichor</name>
+  <summary>A native, GPU-accelerated terminal emulator written in Blood</summary>
+  <description>
+    <p>
+      Ichor is an original native windowed terminal emulator written in Blood,
+      built on Blood's vt emulator core, pty shell runner, and GPU UI stack.
+    </p>
+    <p>
+      Features include heme-chemistry palettes (serums), split panes, terminal
+      search, named workspaces, OSC 133 shell integration, OSC 8 clickable links,
+      and inline Kitty and DEC Sixel graphics.
+    </p>
+  </description>
+  <launchable type="desktop-id">lol.bloodyhell.ichor.desktop</launchable>
+  <url type="homepage">https://github.com/sendilkumarn/bloodyhell</url>
+  <url type="bugtracker">https://github.com/sendilkumarn/bloodyhell/issues</url>
+  <developer id="lol.bloodyhell">
+    <name>Ichor Contributors</name>
+  </developer>
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-29" />
+  </releases>
+</component>
