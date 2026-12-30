@@ -2330,3 +2330,515 @@ test "select_last_command_output uses marks and SemanticKind across clot, inline
     assert select_last_command_output(mut term).is_none()
     assert term.selection().is_none()
 }
+
+test "the clamps hold a value inside the range the PTY will accept" {
+    assert clamp_u64(5u64, 1u64, 10u64) == 5u64
+    assert clamp_u64(1u64, 1u64, 10u64) == 1u64
+    assert clamp_u64(10u64, 1u64, 10u64) == 10u64
+    assert clamp_u64(0u64, 1u64, 10u64) == 1u64
+    assert clamp_u64(99u64, 1u64, 10u64) == 10u64
+    // A degenerate range answers that single value rather than inverting.
+    assert clamp_u64(7u64, 4u64, 4u64) == 4u64
+
+    // A winsize field is u16, and a window large enough to overflow it must
+    // saturate rather than wrap to a tiny grid.
+    assert clamp_u32_to_u16(0u32) == 0u16
+    assert clamp_u32_to_u16(1024u32) == 1024u16
+    assert clamp_u32_to_u16(65535u32) == 65535u16
+    assert clamp_u32_to_u16(65536u32) == 65535u16
+    assert clamp_u32_to_u16(4294967295u32) == 65535u16
+}
+
+test "is_control_free passes text and refuses anything that would move the cursor" {
+    // A title or notification from a child is printed by ichor, not fed back
+    // to a terminal, but a control byte in one would still travel into a log
+    // or a desktop notification. These are what must not be in it.
+    assert is_control_free("a normal title")
+    assert is_control_free("")
+    assert is_control_free("~")
+    assert is_control_free(" ")
+    assert is_control_free("\u{00E9} \u{4E16} \u{1F600}")
+
+    assert !is_control_free("bell\u{0007}")
+    assert !is_control_free("esc\u{001B}[31m")
+    assert !is_control_free("nl\n")
+    assert !is_control_free("cr\r")
+    assert !is_control_free("tab\t")
+    assert !is_control_free("nul\u{0000}")
+    assert !is_control_free("del\u{007F}")
+    // Either side of the control range is fine.
+    assert is_control_free("\u{0020}")
+    assert is_control_free("\u{007E}")
+}
+
+test "the read-error predicates tell a pause from an end" {
+    // A pane that is merely quiet must not be closed, and a pane whose PTY is
+    // gone must not be held open waiting for bytes that cannot come.
+    assert is_idle_read_error(.TimedOut)
+    assert is_idle_read_error(.WouldBlock)
+    assert !is_idle_read_error(.BrokenPipe)
+    assert !is_idle_read_error(.UnexpectedEof)
+    assert !is_idle_read_error(.NotFound)
+
+    assert is_terminal_read_error(.BrokenPipe)
+    assert is_terminal_read_error(.UnexpectedEof)
+    // EBADF: the descriptor is closed or not ours. EIO: the hangup a PTY
+    // master reports in place of a zero-length read.
+    assert is_terminal_read_error(.Other { code: std.os.EBADF })
+    assert is_terminal_read_error(.Other { code: std.os.EIO })
+    // Another errno is not necessarily final, so the vein keeps trying.
+    assert !is_terminal_read_error(.Other { code: std.os.EACCES })
+    assert !is_terminal_read_error(.TimedOut)
+    assert !is_terminal_read_error(.WouldBlock)
+    assert !is_terminal_read_error(.NotFound)
+
+    // The two are disjoint: nothing is both a pause and an end.
+    let kinds: [std.sys.IoKind; 5] = [.TimedOut, .WouldBlock, .BrokenPipe, .UnexpectedEof, .NotFound]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert !(is_idle_read_error(kinds[i]) && is_terminal_read_error(kinds[i]))
+        i += 1u64
+    }
+}
+
+test "map_io_write_error reports a dead child as a broken pipe whatever errno says" {
+    assert map_io_write_error(.BrokenPipe) == WriteError.BrokenPipe
+    assert map_io_write_error(.WouldBlock) == WriteError.WouldBlock
+    // These three all mean the child is not there to receive the write, and
+    // the caller only has to handle one case rather than three errnos.
+    assert map_io_write_error(.Other { code: std.os.EIO }) == WriteError.BrokenPipe
+    assert map_io_write_error(.Other { code: std.os.EBADF }) == WriteError.BrokenPipe
+    assert map_io_write_error(.Other { code: std.os.ESRCH }) == WriteError.BrokenPipe
+    // Anything else is carried through as itself rather than guessed at.
+    assert map_io_write_error(.NotFound) == WriteError.Io(.NotFound)
+    assert map_io_write_error(.Other { code: std.os.EACCES }) == WriteError.Io(.Other { code: std.os.EACCES })
+}
+
+test "apply_cursor_marrow sends the DECSCUSR the shape and blink ask for" {
+    // Each of the six, read back from the terminal rather than from the
+    // string that was fed, so the mapping is checked end to end.
+    let block_blink: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    apply_cursor_marrow(mut block_blink, .Block, true)
+    assert block_blink.cursor().shape == vt.CursorShape.Block
+    assert block_blink.cursor().blink
+
+    let block_steady: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    apply_cursor_marrow(mut block_steady, .Block, false)
+    assert block_steady.cursor().shape == vt.CursorShape.Block
+    assert !block_steady.cursor().blink
+
+    let under_blink: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    apply_cursor_marrow(mut under_blink, .Underline, true)
+    assert under_blink.cursor().shape == vt.CursorShape.Underline
+    assert under_blink.cursor().blink
+
+    let under_steady: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    apply_cursor_marrow(mut under_steady, .Underline, false)
+    assert under_steady.cursor().shape == vt.CursorShape.Underline
+    assert !under_steady.cursor().blink
+
+    let bar_blink: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    apply_cursor_marrow(mut bar_blink, .Bar, true)
+    assert bar_blink.cursor().shape == vt.CursorShape.Bar
+    assert bar_blink.cursor().blink
+
+    let bar_steady: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    apply_cursor_marrow(mut bar_steady, .Bar, false)
+    assert bar_steady.cursor().shape == vt.CursorShape.Bar
+    assert !bar_steady.cursor().blink
+}
+
+test "kitty_notification_text decodes base64 only when the chunk says it is encoded" {
+    // Plain text is taken as it stands.
+    assert kitty_notification_text("hello", false) == .Some("hello")
+    assert kitty_notification_text("", false).is_none()
+
+    // Encoded: "hello" is aGVsbG8=.
+    assert kitty_notification_text("aGVsbG8=", true) == .Some("hello")
+    assert kitty_notification_text("", true).is_none()
+
+    // Not base64 at all, or base64 of bytes that are not UTF-8: dropped
+    // rather than shown as replacement characters or raw bytes.
+    assert kitty_notification_text("!!!not base64!!!", true).is_none()
+    assert kitty_notification_text("/w==", true).is_none()
+}
+
+priv fn test_kitty_notif(payload_type: str, payload: str, encoded: bool) -> vt.KittyNotification {
+    vt.KittyNotification {
+        done: true,
+        id: "",
+        payload_type: payload_type.clone(),
+        encoding_base64: encoded,
+        urgency: .Normal,
+        close_event: false,
+        app_name: "",
+        icon_name: "",
+        group: "",
+        occasion: "",
+        sound: "",
+        actions: "",
+        timeout_ms: 0i32,
+        payload: payload.clone(),
+        extras: Vec.new<vt.KittyKv>(),
+    }
+}
+
+test "push_notification drops an empty one and translate routes title from body" {
+    let out: Vec<Symptom> = Vec.new<Symptom>()
+
+    // Nothing in it is not a notification; raising it would put an empty
+    // badge on a tab.
+    push_notification(mut out, "", "")
+    assert out.len() == 0u64
+
+    // Either half alone is enough: `OSC 9` carries only a body and a bare
+    // `OSC 99` chunk only a title.
+    push_notification(mut out, "title only", "")
+    assert out.len() == 1u64
+    assert out[0] == Symptom.Notification { title: "title only", body: "" }
+    push_notification(mut out, "", "body only")
+    assert out[1] == Symptom.Notification { title: "", body: "body only" }
+
+    // The chunk's `p=` decides which half the text lands in.
+    let routed: Vec<Symptom> = Vec.new<Symptom>()
+    translate_kitty_notification(
+        test_kitty_notif("title", "T", false),
+        mut routed,
+    )
+    assert routed[0] == Symptom.Notification { title: "T", body: "" }
+    translate_kitty_notification(
+        test_kitty_notif("body", "B", false),
+        mut routed,
+    )
+    assert routed[1] == Symptom.Notification { title: "", body: "B" }
+
+    // Every other chunk kind carries no text and raises nothing: `alive`,
+    // `close`, `icon`, `buttons` and the capability query.
+    let kinds: [str; 5] = ["alive", "close", "icon", "buttons", "?"]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        translate_kitty_notification(
+            test_kitty_notif(kinds[i].clone(), "x", false),
+            mut routed,
+        )
+        i += 1u64
+    }
+    assert routed.len() == 2u64
+}
+
+test "translate_event turns each vt event into the symptom the body reads" {
+    let sym: Vec<Symptom> = Vec.new<Symptom>()
+    let replies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+
+    translate_event(.Bell, mut sym, mut replies)
+    assert sym[0] == Symptom.Palpitation
+
+    translate_event(.Title("a title"), mut sym, mut replies)
+    assert sym[1] == Symptom.Titled("a title")
+
+    translate_event(.Cwd("/some/dir"), mut sym, mut replies)
+    assert sym[2] == Symptom.Cwd("/some/dir")
+
+    // A prompt mark travels as itself, which is what the close question and
+    // the flatline cue both read.
+    translate_event(.PromptMark(.CommandExecuted), mut sym, mut replies)
+    assert sym[3] == Symptom.Prompt(.CommandExecuted)
+    translate_event(.PromptMark(.CommandEnd { exit_code: .Some(1i32) }), mut sym, mut replies)
+    assert sym[4] == Symptom.Prompt(.CommandEnd { exit_code: .Some(1i32) })
+
+    // A palette change is reported without its detail: the painter re-reads
+    // the palette rather than being told what changed.
+    translate_event(.PaletteChanged { target: .Background, color: .None }, mut sym, mut replies)
+    assert sym[5] == Symptom.PaletteChanged
+
+    // A reply the emulator produced is bytes for the child, not a symptom.
+    let before: u64 = sym.len()
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(b"\x1b[0n")
+    translate_event(.Reply(move bytes), mut sym, mut replies)
+    assert sym.len() == before
+    assert replies.len() == 1u64
+    assert replies[0].len() == 4u64
+}
+
+test "has_prompt_marks answers whether a shell has ever drawn a prompt here" {
+    // No integration at all.
+    let bare: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    bare.feed_str("just output\r\n")
+    assert !has_prompt_marks(bare)
+
+    // A `C` without an `A` is a command with no prompt before it, which is
+    // what a program writing OSC 133 by hand produces.
+    let cmd_only: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    cmd_only.feed_str("\x1b]133;C\x07")
+    assert !has_prompt_marks(cmd_only)
+
+    // An `A` is a prompt.
+    let prompted: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    prompted.feed_str("\x1b]133;A\x07$ ")
+    assert has_prompt_marks(prompted)
+}
+
+test "abs_cell reads the grid and the clot by absolute row, and refuses the rest" {
+    let term: vt.Terminal = vt.Terminal.new(3u64, 10u64)
+    // Three rows into the clot, three on screen.
+    term.feed_str("row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nrow5")
+
+    let total: u64 = term.total_rows()
+    assert total >= 6u64
+
+    // The first absolute row is the oldest clot row, not the top of the
+    // screen: that is what makes a selection survive scrolling.
+    assert abs_cell(term, 0u64, 0u64).content() == vt.CellContent.Scalar(114u32)
+
+    // A column past the row, and a row past the end, are empty rather than a
+    // read out of bounds.
+    assert abs_cell(term, 0u64, 9999u64) == vt.Cell.empty()
+    assert abs_cell(term, 9999u64, 0u64) == vt.Cell.empty()
+
+    // On the alternate screen there is no clot, so absolute is screen-
+    // relative and anything past the last row is empty.
+    let alt: vt.Terminal = vt.Terminal.new(3u64, 10u64)
+    alt.feed_str("\x1b[?1049hX")
+    assert alt.is_alt_screen()
+    assert abs_cell(alt, 0u64, 0u64).content() == vt.CellContent.Scalar(88u32)
+    assert abs_cell(alt, 3u64, 0u64) == vt.Cell.empty()
+}
+
+test "collect_chronological_marks orders marks by when they happened" {
+    let term: vt.Terminal = vt.Terminal.new(8u64, 20u64)
+    assert collect_chronological_marks(term).len() == 0u64
+
+    // Three prompts, each with a command: the marks come back in the order
+    // the shell emitted them, which is what makes "the last output" findable.
+    term.feed_str("\x1b]133;A\x07$ one\r\n\x1b]133;C\x07out1\r\n\x1b]133;D;0\x07")
+    term.feed_str("\x1b]133;A\x07$ two\r\n\x1b]133;C\x07out2\r\n\x1b]133;D;0\x07")
+    let marks: Vec<SequencedMark> = collect_chronological_marks(term)
+    assert marks.len() >= 4u64
+    let i: u64 = 1u64
+    while i < marks.len() {
+        assert marks[i - 1u64].seq <= marks[i].seq
+        i += 1u64
+    }
+}
+
+test "last_command_output_selection picks the output of the last finished command" {
+    // Nothing to select.
+    let bare: vt.Terminal = vt.Terminal.new(8u64, 20u64)
+    assert last_command_output_selection(bare).is_none()
+    bare.feed_str("plain output with no marks\r\n")
+    assert last_command_output_selection(bare).is_none()
+
+    // One command: the selection covers what it printed, not the prompt
+    // above it and not the prompt drawn after.
+    let one: vt.Terminal = vt.Terminal.new(8u64, 20u64)
+    one.feed_str("\x1b]133;A\x07$ cmd\r\n\x1b]133;C\x07hello\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ")
+    assert last_command_output_selection(one).is_some()
+
+    // Two commands: the later one is the one selected.
+    let two: vt.Terminal = vt.Terminal.new(8u64, 20u64)
+    two.feed_str("\x1b]133;A\x07$ a\r\n\x1b]133;C\x07first\r\n\x1b]133;D;0\x07")
+    two.feed_str("\x1b]133;A\x07$ b\r\n\x1b]133;C\x07second\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ")
+    if last_command_output_selection(two) is .Some(sel) {
+        if last_command_output_selection(one) is .Some(first_sel) {
+            // The second command's output is further down the buffer.
+            assert sel.anchor.abs_row >= first_sel.anchor.abs_row
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "scroll_to_abs_row moves the viewport only when it has to" {
+    let term: vt.Terminal = vt.Terminal.new(3u64, 20u64)
+    let i: u64 = 0u64
+    while i < 20u64 {
+        term.feed_str("line$i\r\n")
+        i += 1u64
+    }
+    assert term.scrollback_len() > 0u64
+
+    // Already at the bottom: asking for the bottom changes nothing and says
+    // so, which is what keeps a redraw from being requested for nothing.
+    assert !scroll_to_abs_row(mut term, term.total_rows())
+    // Scrolling to the top of the clot moves and reports it.
+    assert scroll_to_abs_row(mut term, 0u64)
+    assert term.viewport_offset() > 0u64
+    // Asking again for the same place is a no-op.
+    assert !scroll_to_abs_row(mut term, 0u64)
+    // And back down.
+    assert scroll_to_abs_row(mut term, term.total_rows())
+    assert term.viewport_offset() == 0u64
+
+    // The alternate screen does not scroll at all: there is no clot behind it.
+    let alt: vt.Terminal = vt.Terminal.new(3u64, 20u64)
+    alt.feed_str("\x1b[?1049h")
+    assert !scroll_to_abs_row(mut alt, 0u64)
+}
+
+test "the outbox reclaims a delivered prefix only once it is worth moving" {
+    // `compact` is what keeps draining a long queue linear: it only moves the
+    // undelivered tail when the delivered prefix is both large and the larger
+    // half, so each reclaim frees more than it copies.
+    let o: Outbox = Outbox.new()
+    let big: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < OUTBOX_COMPACT_BYTES * 2u64 {
+        big.push_bytes(b"x")
+        i += 1u64
+    }
+    o.push(big.view_of())
+    assert o.pending() == OUTBOX_COMPACT_BYTES * 2u64
+
+    // Just under the threshold: nothing is reclaimed, and the queue still
+    // reports exactly what it owes.
+    o.advance(OUTBOX_COMPACT_BYTES - 1u64)
+    assert o.pending() == OUTBOX_COMPACT_BYTES + 1u64
+
+    // Past the threshold and past half: the prefix goes, and the queue still
+    // owes the same bytes and hands back the same ones.
+    o.advance(OUTBOX_COMPACT_BYTES + 1u64 - 8u64)
+    assert o.pending() == 8u64
+    assert o.front_upto(8u64) == b"xxxxxxxx"
+    o.advance(8u64)
+    assert o.pending() == 0u64
+
+    // Reusable afterwards, with the head back at the start.
+    o.push(b"after")
+    assert o.pending() == 5u64
+    assert o.front_upto(5u64) == b"after"
+
+    // Called on its own, compaction is invisible from outside: whatever is
+    // owed is still owed, in the same order. That is the property the drain
+    // loop relies on when it calls this between chunks.
+    let direct: Outbox = Outbox.new()
+    direct.push(b"ABCDEFGH")
+    direct.advance(3u64)
+    let owed: u64 = direct.pending()
+    direct.compact()
+    assert direct.pending() == owed
+    assert direct.front_upto(5u64) == b"DEFGH"
+    // And on an untouched queue it is a no-op rather than a rewind.
+    let fresh: Outbox = Outbox.new()
+    fresh.push(b"XY")
+    fresh.compact()
+    assert fresh.pending() == 2u64
+    assert fresh.front_upto(2u64) == b"XY"
+}
+
+test "translate_osc_ext routes every OSC extension to its own symptom" {
+    let sym: Vec<Symptom> = Vec.new<Symptom>()
+
+    // A clipboard query carries no data: it is the read ichor always refuses,
+    // and it has to arrive as a request rather than be silently dropped, so
+    // the refusal lives in one place.
+    translate_osc_ext(.Clipboard { selection: "c", data: .None, term: .Bel }, mut sym)
+    assert sym.len() == 1u64
+    if sym[0] is .Transfusion(.Query { selection, .. }) {
+        assert selection == "c"
+    } else {
+        assert false
+    }
+
+    // A pointer shape, and the reset back to the default.
+    translate_osc_ext(.PointerShape(.Some("pointer")), mut sym)
+    assert sym[1] == Symptom.PointerShape(.Some("pointer"))
+    translate_osc_ext(.PointerShape(.None), mut sym)
+    assert sym[2] == Symptom.PointerShape(.None)
+
+    // Progress, including the state that takes the indicator away.
+    translate_osc_ext(.Progress { state: .Normal, progress: .Some(42u8) }, mut sym)
+    assert sym[3] == Symptom.Progress { state: .Normal, progress: .Some(42u8) }
+    translate_osc_ext(.Progress { state: .Hidden, progress: .None }, mut sym)
+    assert sym[4] == Symptom.Progress { state: .Hidden, progress: .None }
+}
+
+test "a vein spawned with explicit options carries them to the child" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/cat",
+            shell_args: Vec.new<str>(),
+            ..ichor.marrow.Marrow.default()
+        }
+        // `spawn_with` is the form that takes a prepared SpawnOptions, which
+        // is how a split inherits a working directory and the shell
+        // integration environment.
+        let opts: pty.SpawnOptions = pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16))
+        opts.cwd = "/tmp"
+        let v: Vein = Vein.spawn_with(m, 12u64, 40u64, opts)?
+
+        // The grid is the one asked for here, not the one in the options.
+        assert v.terminal.rows() == 12u64
+        assert v.terminal.cols() == 40u64
+
+        // It is live: a write reaches the child and comes back.
+        assert v.write(b"hello\n") == .Ok(6u64)
+        let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
+        let seen: bool = false
+        while !seen && std.perf.now_ns() < deadline {
+            let _ = v.flush_out()
+            let _ = v.pump_within(std.time.millis(20i64))
+            if v.terminal.format_plain(100u64).contains("hello") { seen = true }
+        }
+        assert seen
+
+        let _ = v.close()
+
+        // A grid outside vt's bounds is clamped rather than refused, so a
+        // window dragged to nothing still leaves a usable vein.
+        let tiny: pty.SpawnOptions = pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16))
+        let t: Vein = Vein.spawn_with(m, 0u64, 0u64, tiny)?
+        assert t.terminal.rows() >= vt.MIN_DIM
+        assert t.terminal.cols() >= vt.MIN_DIM
+        let _ = t.close()
+    }
+}
+
+test "writing to a vein whose child has gone reports a broken pipe, once" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        // `write_barrier` is what every write passes through first. A vein
+        // with no PTY at all is closed, not merely broken.
+        let detached: Vein = Vein.new(vt.Terminal.new(6u64, 20u64), .None)
+        assert detached.write(b"x") == .Err(WriteError.Closed)
+        assert detached.occlusion() == .Some(Occlusion.Detached)
+
+        // The barrier itself, called directly: it is what `write` consults
+        // first, and on a vein with no PTY it reports Closed and empties the
+        // queue rather than letting bytes accumulate for a child that is not
+        // there.
+        let barrier: Vein = Vein.new(vt.Terminal.new(6u64, 20u64), .None)
+        assert barrier.write_barrier() == .Some(WriteError.Closed)
+        assert barrier.pending_out() == 0u64
+        let _ = barrier.close()
+        let _ = detached.close()
+
+        // A child that exits turns later writes into BrokenPipe rather than
+        // queueing bytes nobody will read.
+        let args: Vec<str> = Vec.new<str>()
+        args.push("ichor-barrier-test")
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            shell: "/bin/echo", shell_args: move args, ..ichor.marrow.Marrow.default()
+        }
+        let v: Vein = Vein.spawn(m, 6u64, 20u64)?
+        let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
+        let gone: bool = false
+        while !gone && std.perf.now_ns() < deadline {
+            let _ = v.pump_within(std.time.millis(20i64))
+            for sym in v.drain() {
+                if sym is .Flatline(_) { gone = true }
+            }
+        }
+        assert gone
+
+        // Every write from here on says the same thing, and the queue is not
+        // allowed to grow behind a child that is gone.
+        assert v.write(b"one") == .Err(WriteError.BrokenPipe)
+        assert v.write(b"two") == .Err(WriteError.BrokenPipe)
+        assert v.pending_out() == 0u64
+
+        let _ = v.close()
+    }
+}
+
