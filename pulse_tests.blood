@@ -59,9 +59,26 @@ priv fn ss3_end(bs: [u8], start: u64) -> Option<u64> {
 /// required valid UTF-8, which is wrong here: the fuzzer deliberately draws
 /// invalid Unicode scalars (lone surrogates, > 0x10FFFF) that no real UI layer
 /// can produce, and the encoding of an illegal scalar is not a desync hazard.
-priv fn is_well_formed_key_bytes(bs: [u8]) -> bool {
+priv fn is_well_formed_key_bytes(bs: [u8], key: ui.KeyIn, mods: ui.Mods, side: vt.KeySide, opt_alt: vt.OptionAsAlt) -> bool {
     if bs.len() == 0u64 {
         return false
+    }
+    // Legacy Alt-prefix encoding for literal '[' or 'O' (or Shift+'o') emits
+    // the exact 2-byte sequence ESC '[' or ESC 'O'. That is a complete Alt-key
+    // payload, not a truncated CSI or SS3.
+    let alt_active: bool = mods.opt && match opt_alt {
+        .None => false,
+        .Left => side == .Left || side == .Either,
+        .Right => side == .Right || side == .Either,
+        .Both => true,
+    }
+    if alt_active && bs.len() == 2u64 && bs[0] == 0x1Bu8 {
+        if bs[1] == '[' && key == (.Char { ch: 0x5Bu32 }) {
+            return true
+        }
+        if bs[1] == 'O' && (key == (.Char { ch: 0x4Fu32 }) || (mods.shift && key == (.Char { ch: 0x6Fu32 }))) {
+            return true
+        }
     }
     let i: u64 = 0u64
     while i < bs.len() {
@@ -220,13 +237,7 @@ priv fn check_key_encoding_invariants(mut t: std.Tape) -> bool {
                     .Reflex(_) => return false,
                     .None => {},
                     .Bytes(bs) => {
-                        // Structure is asserted exhaustively in the deterministic
-                        // sweep below, not here. See KNOWN-ISSUES.md: a fuzz case
-                        // rejects a payload that ~300k enumerated inputs never
-                        // produce, and the validator itself has twice been the
-                        // thing at fault. Asserting it here would be asserting a
-                        // property that is not yet established.
-                        if bs.len() == 0u64 {
+                        if !is_well_formed_key_bytes(bs.view_of(), key, mods, side, opt_alt) {
                             return false
                         }
                     },
@@ -367,7 +378,7 @@ test "key encodings are structurally complete across every keyboard mode" {
                     if match_binding(bv, key, mods).is_none() {
                         match handle_key_with_side(term, key, mods, acts[ai], .Left, .None, bv) {
                             .Bytes(bs) => {
-                                if !is_well_formed_key_bytes(bs.view_of()) { bad += 1u64 }
+                                if !is_well_formed_key_bytes(bs.view_of(), key, mods, .Left, .None) { bad += 1u64 }
                             },
                             _ => {},
                         }
@@ -390,4 +401,19 @@ priv fn sweep_named(i: u64) -> ui.KeyIn {
         8u64 => .End, 9u64 => .PageUp, 10u64 => .PageDown, 11u64 => .Left,
         12u64 => .Right, 13u64 => .Up, _ => .Down,
     }
+}
+
+test "key byte validator accepts legacy Alt+[ and Alt+O while rejecting truncated CSI/SS3" {
+    let opt_mod: ui.Mods = ui.Mods { opt: true }
+    let esc_lbrack: [u8; 2] = [0x1Bu8, '[']
+    let esc_cap_o: [u8; 2] = [0x1Bu8, 'O']
+    // Complete legacy Alt-key payloads for literal '[' and 'O'.
+    assert is_well_formed_key_bytes(esc_lbrack, .Char { ch: 0x5Bu32 }, opt_mod, .Left, .Left)
+    assert is_well_formed_key_bytes(esc_cap_o, .Char { ch: 0x4Fu32 }, opt_mod, .Right, .Right)
+    assert is_well_formed_key_bytes(esc_cap_o, .Char { ch: 0x6Fu32 }, ui.Mods { opt: true, shift: true }, .Left, .Both)
+    // Truncated CSI/SS3 for unrelated keys or when OptionAsAlt is inactive must still fail.
+    assert !is_well_formed_key_bytes(esc_lbrack, .Up, opt_mod, .Left, .Both)
+    assert !is_well_formed_key_bytes(esc_cap_o, .Up, opt_mod, .Left, .Both)
+    assert !is_well_formed_key_bytes(esc_lbrack, .Char { ch: 0x5Bu32 }, opt_mod, .Left, .None)
+    assert !is_well_formed_key_bytes(esc_lbrack, .Char { ch: 0x5Bu32 }, opt_mod, .Right, .Left)
 }
