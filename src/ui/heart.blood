@@ -2735,6 +2735,12 @@ priv fn apply_prompt_symptom(mut b: Body, idx: u64, pe: vt.PromptEvent) -> bool 
     if idx >= b.panes.len() {
         return false
     }
+    // The close question's backstop for a command that soft-resets the
+    // terminal: `C` starts one, and any `D` or the next prompt's `A`/`B` ends
+    // it. Every arm below sets this, including the two that change nothing on
+    // screen, so the lifecycle is never half-folded.
+    b.panes[idx].command_running = pe is .CommandExecuted
+
     match pe {
         .CommandEnd { exit_code: .Some(code) } if code != 0i32 => {
             let was_failed: bool = b.panes[idx].cursor_failed

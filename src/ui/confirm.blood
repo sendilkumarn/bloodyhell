@@ -21,7 +21,7 @@ pub enum Intent {
 
 /// Whether closing a pane would take work with it.
 ///
-/// Two pieces of positive evidence, either of which is enough:
+/// Three pieces of positive evidence, any of which is enough:
 ///
 /// - **A command is running.** `vt` keeps the OSC 133 semantic region the pen is
 ///   in, which is `.Output` from `OSC 133;C` (a command started running) until
@@ -31,6 +31,16 @@ pub enum Intent {
 ///   than folded from drained events because the event queue is bounded: a pane
 ///   that floods it between drains can lose the `C` entirely, and a lost `C`
 ///   would mean closing someone's build without a word.
+/// - **`command_running`**, the same lifecycle folded from the drained
+///   `PromptEvent`s and kept by the caller, which is what sees a command that
+///   soft-resets the terminal. `CSI ! p` (`DECSTR`) clears the semantic region
+///   along with the rest of the pen state, so the signal above goes idle while
+///   the command keeps working. This one lives outside the emulator and so
+///   survives the reset.
+///
+///   The two cover each other: the region survives a flooded event queue, and
+///   the flag survives a soft reset. Both are needed because each is blind
+///   where the other sees.
 /// - **The alternate screen is active**, which a full-screen program such as
 ///   `vim`, `less` or `htop` switches to and a shell at its prompt never does.
 ///   This is all there is to go on with no shell integration at all.
@@ -38,13 +48,14 @@ pub enum Intent {
 /// Nothing else counts. ichor cannot see the process table from inside the
 /// emulator, so a pane on the primary screen with no shell integration is taken
 /// to be idle: it would rather close quietly than ask on every close.
-pub fn work_to_lose(t: vt.Terminal) -> bool {
+pub fn work_to_lose(t: vt.Terminal, command_running: bool) -> bool {
     // A pane on the alternate screen is work whatever its marks say, and the
     // screen it is not on keeps whatever region it was left in: a `C` emitted
     // on the alternate screen is still `.Output` there long after its `D`
     // landed on the primary one, so only the live screen may be believed.
     if t.is_alt_screen() { return true }
-    t.primary.semantic is .Output
+    if t.primary.semantic is .Output { return true }
+    command_running
 }
 
 /// A close waiting on the user's answer.
@@ -239,7 +250,7 @@ priv fn close_scope(b: Body, intent: ichor.confirm.Intent) -> Vec<u64> {
 /// Whether vein `idx` is running something a close would stop.
 pub fn Body.vein_has_work(b: Body, idx: u64) -> bool {
     if idx >= b.panes.len() { return false }
-    ichor.confirm.work_to_lose(b.panes[idx].vein.terminal)
+    ichor.confirm.work_to_lose(b.panes[idx].vein.terminal, b.panes[idx].command_running)
 }
 
 /// How many panes a close of `intent` would interrupt.

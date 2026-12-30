@@ -75,6 +75,23 @@ pub struct Pane {
     pub progress: Option<ProgressIndicator> = .None,
     /// The last notification this pane raised (`OSC 9`, `OSC 777`, `OSC 99`).
     pub notification: Option<PaneNotification> = .None,
+    /// Whether a command is running, folded from this pane's drained
+    /// `OSC 133` marks: set by `C`, cleared by any `D` and by the `A`/`B` of
+    /// the next prompt.
+    ///
+    /// `vt` keeps the same lifecycle as a semantic region, and that region is
+    /// the signal `ichor.confirm.work_to_lose` reads first. This copy exists
+    /// because a soft reset (`CSI ! p`) clears the region along with the rest
+    /// of the pen state, so a command that resets the terminal and then keeps
+    /// working would look idle. Held out here, the lifecycle survives it.
+    ///
+    /// Folding events has the opposite weakness — the event queue is bounded,
+    /// so a pane that floods it between drains can lose a mark — which is why
+    /// this does not replace the region but sits beside it. A lost `D` is
+    /// self-correcting: the next `A`, `B`, `C` or `D` puts the flag right, and
+    /// in a shell that is the very next thing that happens. A lost `C` is
+    /// covered by the region, which no flood disturbs.
+    pub command_running: bool = false,
 }
 
 /// Build the pane for a freshly spawned vein.

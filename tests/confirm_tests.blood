@@ -3,23 +3,23 @@ namespace ichor.confirm
 test "work to lose follows the OSC 133 lifecycle, or the alternate screen" {
     let t: vt.Terminal = vt.Terminal.new(6u64, 20u64)
     // A fresh shell with no shell integration at all is not work.
-    assert !work_to_lose(t)
+    assert !work_to_lose(t, false)
 
     // The lifecycle, exactly: a command runs between `C` and its `D`.
     t.feed_str("\x1b]133;A\x07")
-    assert !work_to_lose(t)
+    assert !work_to_lose(t, false)
     t.feed_str("\x1b]133;B\x07$ sleep 60\r\n")
-    assert !work_to_lose(t)
+    assert !work_to_lose(t, false)
     t.feed_str("\x1b]133;C\x07")
-    assert work_to_lose(t)
+    assert work_to_lose(t, false)
     t.feed_str("\x1b]133;D;0\x07")
-    assert !work_to_lose(t)
+    assert !work_to_lose(t, false)
 
     // A lost `D` is ended by the next prompt rather than stranding the pane.
     t.feed_str("\x1b]133;C\x07")
-    assert work_to_lose(t)
+    assert work_to_lose(t, false)
     t.feed_str("\x1b]133;A\x07")
-    assert !work_to_lose(t)
+    assert !work_to_lose(t, false)
 
     // The lifecycle is read from the emulator, not folded from drained events,
     // so a pane that saturates the bounded event queue cannot lose its `C` and
@@ -32,23 +32,52 @@ test "work to lose follows the OSC 133 lifecycle, or the alternate screen" {
         i += 1u64
     }
     noisy.feed_str("\x1b]133;C\x07")
-    assert work_to_lose(noisy)
+    assert work_to_lose(noisy, false)
 
     // With no integration, the alternate screen is the only evidence there is.
     let full: vt.Terminal = vt.Terminal.new(6u64, 20u64)
     full.feed_str("\x1b[?1049h")
-    assert work_to_lose(full)
+    assert work_to_lose(full, false)
     full.feed_str("\x1b[?1049l")
-    assert !work_to_lose(full)
+    assert !work_to_lose(full, false)
 
     // The screen a pane is not on keeps whatever region it was left in, and
     // later marks only reach the live one: believing both would leave a pane
     // that ran a full-screen program busy at its prompt for ever.
     let back: vt.Terminal = vt.Terminal.new(6u64, 20u64)
     back.feed_str("\x1b]133;A\x07\x1b[?1049h\x1b]133;C\x07")
-    assert work_to_lose(back)
+    assert work_to_lose(back, false)
     back.feed_str("\x1b[?1049l\x1b]133;D;0\x07\x1b]133;A\x07")
-    assert !work_to_lose(back)
+    assert !work_to_lose(back, false)
+}
+
+test "a command that soft-resets the terminal is still work to lose" {
+    // `CSI ! p` (DECSTR) clears the pen state, and the OSC 133 semantic region
+    // goes with it. A command that resets the terminal and then keeps working
+    // therefore looks idle to the emulator, however plainly it said `C`.
+    let reset: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    reset.feed_str("\x1b]133;A\x07\x1b]133;B\x07$ make\r\n\x1b]133;C\x07")
+    assert reset.primary.semantic is .Output
+    reset.feed_str("\x1b[!p")
+    assert !(reset.primary.semantic is .Output)
+
+    // Which is why the folded lifecycle is consulted as well. It lives outside
+    // the emulator, so the reset does not reach it.
+    assert !work_to_lose(reset, false)
+    assert work_to_lose(reset, true)
+
+    // A full reset (RIS) loses the region the same way.
+    let ris: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    ris.feed_str("\x1b]133;A\x07\x1b]133;C\x07\x1bc")
+    assert !(ris.primary.semantic is .Output)
+    assert work_to_lose(ris, true)
+
+    // The flag is only ever evidence *for* work. It cannot keep a pane that is
+    // genuinely at its prompt from closing quietly, because the region is read
+    // first and a pane with neither signal is idle.
+    let idle: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    idle.feed_str("\x1b]133;A\x07\x1b]133;B\x07")
+    assert !work_to_lose(idle, false)
 }
 
 test "the panel fades in under full motion and is simply there under calm and still" {
@@ -164,6 +193,54 @@ test "a pane running a command asks before it closes, and only yes closes it" {
         assert !b.confirm.open
         assert b.panes.len() == 1u64
         assert !b.should_quit
+        assert_body_panes_consistent(b)
+
+        b.clamp_all()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a command that soft-resets the terminal still asks before its pane closes" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+        let b: Body = body_running_a_command(m, 2u64)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // The running command soft-resets the terminal and carries on working.
+        b.panes[0].vein.terminal.feed_str("\x1b[!p")
+        on(mut b, Signal.Pump, mut cmds)
+
+        // The emulator's own signal went with the pen state, so it alone would
+        // now close this pane without a word.
+        assert !(b.panes[0].vein.terminal.primary.semantic is .Output)
+        assert !b.panes[0].vein.terminal.is_alt_screen()
+
+        // The lifecycle folded from the drained marks is still here, and the
+        // pane is still busy on the strength of it.
+        assert b.panes[0].command_running
+        assert b.vein_has_work(0u64)
+
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert b.confirm.open
+        assert b.confirm.intent == ichor.confirm.Intent.Pane(1u64)
+        assert b.confirm.busy == 1u64
+        assert b.panes.len() == 2u64
+
+        // Say no, and let the command end with a *bare* `D`, carrying no exit
+        // code. That is the case `vt`'s retained marks cannot tell apart from
+        // no `D` at all, and the reason a marks-based rule would have reported
+        // this pane busy for ever. The event carries it, so the pane goes
+        // quiet and the next close asks nothing.
+        on(mut b, Signal.KeyDown { key: .Escape, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert !b.confirm.open
+        b.panes[0].vein.terminal.feed_str("\x1b]133;D\x07")
+        on(mut b, Signal.Pump, mut cmds)
+        assert !b.panes[0].command_running
+        assert !b.vein_has_work(0u64)
+
+        on(mut b, Signal.Reflex(.Clamp), mut cmds)
+        assert !b.confirm.open
+        assert b.panes.len() == 1u64
         assert_body_panes_consistent(b)
 
         b.clamp_all()

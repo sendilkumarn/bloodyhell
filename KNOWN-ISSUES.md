@@ -145,26 +145,55 @@ them, but nobody has confirmed what reaches the glass:
 Settling either means looking at a window, so neither can be closed from a
 test suite.
 
-## 6. A soft reset hides a running command from the close question
+## 6. A soft reset hid a running command from the close question
 
-[Closing something that is busy](README.md#closing-something-that-is-busy) reads
-`vt`'s retained OSC 133 semantic region to know whether a command is running. A
-soft reset (`CSI ! p` / `DECSTR`) clears that region along with the rest of the
-pen state, so a command that resets the terminal and then keeps working looks
-idle, and closing its pane asks nothing.
+**Status:** fixed. One honest limit remains, below.
 
-The obvious backstop — reading the prompt marks instead, which outlive the pen —
-does not work. `PromptMarks` records `A`, `B` and `C` as marks but keeps a `D`
+`ichor.confirm.work_to_lose` read `vt`'s retained OSC 133 semantic region to
+know whether a command is running. A soft reset (`CSI ! p` / `DECSTR`) clears
+that region along with the rest of the pen state, so a command that reset the
+terminal and then kept working looked idle, and closing its pane asked nothing.
+A full reset (`RIS`) lost it the same way.
+
+The backstop that does not work is reading the prompt *marks* instead, which
+outlive the pen. `PromptMarks` records `A`, `B` and `C` as marks but keeps a `D`
 only as the exit code on the preceding `.Prompt` mark, and a bare `OSC 133;D`
 with no code is indistinguishable from no `D` at all. Shell integrations that
 emit a bare `D` are common, so a marks-based rule would report those panes as
 busy for ever: a question on every single close, which is the one failure mode
 the whole design is built to avoid.
 
-Missing a command that soft-resets mid-flight is the rarer and smaller harm, so
-that is the trade this takes. Closing the window or a tab still asks whenever
-any *other* pane in it has evidence, and a full-screen program is still caught by
-the alternate screen regardless of its marks.
+What does work is the *event* stream, which the marks list is not. A bare `D`
+arrives as `PromptEvent.CommandEnd { exit_code: .None }` — a distinct event, not
+an absence — so folding the lifecycle out of the drained marks distinguishes
+exactly the case the retained marks cannot. `Pane.command_running` now holds
+that fold: set by `C`, cleared by any `D` and by the `A` or `B` of the next
+prompt. It lives outside the emulator, so a reset does not reach it, and
+`work_to_lose` takes it as a third piece of positive evidence beside the
+semantic region and the alternate screen.
+
+The two signals are kept side by side because each is blind where the other
+sees, and the fold does **not** replace the region:
+
+- The region survives a flooded event queue. The queue is bounded, and marks
+  really are dropped: feeding `A`, then 800 bells, then `C` and draining once
+  yields **one** prompt mark, not two. Eviction is oldest-first — the `C`
+  is the one that survives — so the mark nearest a close is the mark that
+  arrives.
+- The fold survives a soft reset, which no amount of reading the emulator can.
+
+**The limit:** a `D` buried under enough later events to be evicted inside a
+single frame leaves the pane reported busy until the next prompt event. Unlike
+the marks rule this is self-correcting — the next `A`, `B`, `C` or `D` puts the
+flag right, and in a shell that is the very next thing that happens — so it
+costs at most one extra question, not a question for ever. The one case neither
+signal covers is a `D` lost to a flood *and* a soft reset in the same pane.
+
+Covered by `confirm_tests.blood`: a unit test over the predicate (`DECSTR` and
+`RIS` each clearing the region while the fold holds, and the fold never making
+an idle pane busy), and an end-to-end test through a real `Body` — a command
+that soft-resets mid-flight still raises the question, and then ends with a
+bare `D` and closes without a word. Both fail if the fold is removed.
 
 ## 7. Search marks and rows pinned below a scrolling region
 
