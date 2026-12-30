@@ -480,3 +480,173 @@ test "tmux reattaches to the same shell after its PTY client closes" {
         assert captured.contains("result-survived")
     }
 }
+
+test "is_plain_interactive admits only a shell that will draw a prompt" {
+    // Session recovery reattaches a shell. That only makes sense for one that
+    // sits at a prompt: a `-c` command has already decided what it is doing.
+    let none: Vec<str> = Vec.new<str>()
+    assert is_plain_interactive(none.view_of())
+
+    let login: Vec<str> = Vec.new<str>()
+    login.push("-l")
+    assert is_plain_interactive(login.view_of())
+
+    let command: Vec<str> = Vec.new<str>()
+    command.push("-c")
+    command.push("make")
+    assert !is_plain_interactive(command.view_of())
+
+    // `-l` only counts alone: `-l -c ...` is still a command.
+    let both: Vec<str> = Vec.new<str>()
+    both.push("-l")
+    both.push("-c")
+    assert !is_plain_interactive(both.view_of())
+
+    // And any other single argument is not the login flag.
+    let other: Vec<str> = Vec.new<str>()
+    other.push("-i")
+    assert !is_plain_interactive(other.view_of())
+}
+
+test "usable_start rejects the directory a double-click reports" {
+    assert usable_start("/Users/me/src")
+    assert usable_start("/tmp")
+    // The two that mean "we know nothing": no directory at all, and the root
+    // of the disk, which is what a Finder, Dock or launchd start reports.
+    // Opening a shell there is never what anybody meant.
+    assert !usable_start("")
+    assert !usable_start("/")
+}
+
+test "is_relative_path spots a word the child resolves against its own cwd" {
+    // A relative path with a slash: the thing that means something different
+    // depending on which directory the child happens to be in.
+    assert is_relative_path("./my-shell")
+    assert is_relative_path("bin/sh")
+    assert is_relative_path("../up/one")
+
+    // Absolute is absolute wherever it runs.
+    assert !is_relative_path("/bin/sh")
+    assert !is_relative_path("/")
+
+    // A bare name is a PATH lookup as a program, and usually not a path at
+    // all as an argument, so it is not anchored.
+    assert !is_relative_path("sh")
+    assert !is_relative_path("-l")
+    assert !is_relative_path("")
+}
+
+test "trimmed_relative drops a leading dot-slash and nothing else" {
+    assert trimmed_relative("./my-shell") == "my-shell"
+    assert trimmed_relative("my-shell") == "my-shell"
+    // Only the first, and only at the front: `./a/./b` keeps its inner one.
+    assert trimmed_relative("./a/./b") == "a/./b"
+    assert trimmed_relative("../up") == "../up"
+    assert trimmed_relative("/abs") == "/abs"
+    assert trimmed_relative("") == ""
+    assert trimmed_relative(".") == "."
+}
+
+test "is_open_dir and is_executable_in answer from the filesystem, not the name" {
+    provide { std.os.Libc } {
+        // A directory that is there and searchable.
+        assert is_open_dir("/")
+        assert is_open_dir("/usr")
+
+        // Not a directory, not there at all, and the empty name.
+        assert !is_open_dir("/usr/bin/env")
+        assert !is_open_dir("/ichor-no-such-directory-anywhere")
+        assert !is_open_dir("")
+
+        // A program that is really there and really executable, named
+        // relative to a directory that is really open.
+        assert is_executable_in("/usr/bin", "env")
+        assert is_executable_in("/bin", "sh")
+
+        // Present but not executable, absent, and a directory that will not
+        // open: each answers false rather than failing.
+        assert !is_executable_in("/usr/bin", "ichor-no-such-program")
+        assert !is_executable_in("/ichor-no-such-directory-anywhere", "sh")
+        assert !is_executable_in("", "sh")
+    }
+}
+
+test "read_path_env tells an absolute PATH from one that moves with the shell" {
+    // Nothing set is treated as absolute: there is no relative entry to worry
+    // about, and refusing to start over a missing PATH would help nobody.
+    provide { std.sys.Env.Empty } {
+        assert read_path_env() == .Absolute
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?) } {
+        assert read_path_env() == .Absolute
+    }
+    // An empty entry means "the current directory" to a shell, so a PATH
+    // carrying one resolves differently depending on where the child starts.
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin::/bin")])?) } {
+        assert read_path_env() == .CwdRelative
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", ".:/usr/bin")])?) } {
+        assert read_path_env() == .CwdRelative
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "")])?) } {
+        assert read_path_env() == .CwdRelative
+    }
+}
+
+test "ensure_private creates a private directory and refuses a shared one" {
+    provide { std.os.Libc } {
+        // Session snapshots hold display text from the user's shells, so the
+        // directory they live in has to be theirs alone. This is the check
+        // that enforces it.
+        let dir: str = "/tmp/ichor-ensure-private-test"
+
+        // Created fresh: 0700 and owned by us, so it is accepted.
+        match try ensure_private(dir) {
+            .Ok(_) => {},
+            .Err(e) => { assert false },
+        }
+        // And accepted again, because an existing directory that already
+        // satisfies the rule is not an error -- every launch calls this.
+        match try ensure_private(dir) {
+            .Ok(_) => {},
+            .Err(_) => { assert false },
+        }
+
+        // Clean up before the refusals, so a failure below leaves nothing.
+        match try std.os.DirFd.open_dir("/tmp") {
+            .Ok(d) => {
+                let _ = try d.unlink_at("ichor-ensure-private-test", std.os.AT_REMOVEDIR)
+                d.close_quiet()
+            },
+            .Err(_) => {},
+        }
+
+        // A directory everyone can write is refused however ordinary it looks:
+        // /tmp is mode 1777, so a snapshot there could be read or replaced by
+        // any other user on the machine.
+        match try ensure_private("/tmp") {
+            .Ok(_) => { assert false },
+            .Err(e) => { assert e.code == std.os.EACCES },
+        }
+
+        // So is one owned by somebody else.
+        match try ensure_private("/") {
+            .Ok(_) => { assert false },
+            .Err(_) => {},
+        }
+
+        // A path that is a file, not a directory, fails rather than being
+        // treated as one.
+        match try ensure_private("/usr/bin/env") {
+            .Ok(_) => { assert false },
+            .Err(_) => {},
+        }
+
+        // And one that cannot be created at all.
+        match try ensure_private("/ichor-no-such-root/nested") {
+            .Ok(_) => { assert false },
+            .Err(_) => {},
+        }
+    }
+}
+
