@@ -18,16 +18,16 @@ let
 
   sources = {
     x86_64-linux = {
-      url = "https://github.com/sendilkumarn/bloodyhell/releases/download/v${version}/ichor-${version}-linux-x86_64.tar.gz";
+      url = "https://github.com/sendilkumarn/ichor/releases/download/v${version}/ichor-${version}-linux-x86_64.tar.gz";
       # Run `nix-prefetch-url` or replace with the SRI hash for a release build.
       hash = lib.fakeHash;
     };
     aarch64-linux = {
-      url = "https://github.com/sendilkumarn/bloodyhell/releases/download/v${version}/ichor-${version}-linux-arm64.tar.gz";
+      url = "https://github.com/sendilkumarn/ichor/releases/download/v${version}/ichor-${version}-linux-arm64.tar.gz";
       hash = lib.fakeHash;
     };
     aarch64-darwin = {
-      url = "https://github.com/sendilkumarn/bloodyhell/releases/download/v${version}/ichor-${version}-macos-arm64.zip";
+      url = "https://github.com/sendilkumarn/ichor/releases/download/v${version}/ichor-${version}-macos-arm64.zip";
       hash = lib.fakeHash;
     };
   };
@@ -83,7 +83,7 @@ stdenv.mkDerivation {
 
   meta = with lib; {
     description = "A native, GPU-accelerated terminal emulator written in Blood";
-    homepage = "https://github.com/sendilkumarn/bloodyhell";
+    homepage = "https://github.com/sendilkumarn/ichor";
     license = licenses.mit;
     mainProgram = "ichor";
     platforms = [

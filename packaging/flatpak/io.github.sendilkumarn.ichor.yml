@@ -1,0 +1,27 @@
+id: io.github.sendilkumarn.ichor
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: ichor
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=host
+  - --talk-name=org.freedesktop.Flatpak
+  - --talk-name=org.freedesktop.Notifications
+  - --env=TERM=xterm-256color
+
+modules:
+  - name: ichor
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 ichor /app/bin/ichor
+      - install -Dm644 packaging/ichor.desktop /app/share/applications/io.github.sendilkumarn.ichor.desktop
+      - sed -i 's/^Icon=ichor$/Icon=io.github.sendilkumarn.ichor/' /app/share/applications/io.github.sendilkumarn.ichor.desktop
+      - install -Dm644 packaging/flatpak/io.github.sendilkumarn.ichor.metainfo.xml /app/share/metainfo/io.github.sendilkumarn.ichor.metainfo.xml
+      - install -Dm644 docs/images/ichor-icon.png /app/share/icons/hicolor/512x512/apps/io.github.sendilkumarn.ichor.png
+    sources:
+      - type: dir
+        path: ../..

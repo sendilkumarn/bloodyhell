@@ -17,7 +17,7 @@ set -eu
 
 version=${1:?usage: homebrew-formula.sh <version> <SHA256SUMS.txt>}
 sums=${2:?usage: homebrew-formula.sh <version> <SHA256SUMS.txt>}
-repo=${ICHOR_REPO:-sendilkumarn/bloodyhell}
+repo=${ICHOR_REPO:-sendilkumarn/ichor}
 base="https://github.com/$repo/releases/download/v$version"
 
 [ -f "$sums" ] || { echo "homebrew-formula: no such file: $sums" >&2; exit 1; }

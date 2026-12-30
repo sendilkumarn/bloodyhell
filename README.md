@@ -53,7 +53,7 @@ ichor --version
 
 ### Release artifacts
 
-Download from the [latest release](https://github.com/sendilkumarn/bloodyhell/releases/latest):
+Download from the [latest release](https://github.com/sendilkumarn/ichor/releases/latest):
 
 | Platform | Artifact | Notes |
 |---|---|---|
@@ -70,7 +70,7 @@ Each packaging target lives in its own directory under `packaging/`:
 | Target | Directory | Quick start |
 |---|---|---|
 | **macOS** (`.app`, `.dmg`, Homebrew) | [`packaging/macos/`](packaging/macos/) | `./packaging/macos/build-app.sh` |
-| **Flatpak** (Freedesktop 24.08) | [`packaging/flatpak/`](packaging/flatpak/) | `flatpak-builder --user --install --force-clean build-flatpak packaging/flatpak/lol.bloodyhell.ichor.yml` |
+| **Flatpak** (Freedesktop 24.08) | [`packaging/flatpak/`](packaging/flatpak/) | `flatpak-builder --user --install --force-clean build-flatpak packaging/flatpak/io.github.sendilkumarn.ichor.yml` |
 | **Snap** (`core24`, classic) | [`packaging/snap/`](packaging/snap/) | `snapcraft pack --directory packaging/snap` |
 | **Nix** (flake + derivation + devShell) | [`packaging/nix/`](packaging/nix/) | `nix develop ./packaging/nix` or `nix build ./packaging/nix` |
 
