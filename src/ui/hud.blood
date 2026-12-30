@@ -138,3 +138,126 @@ test "FrameStats tracks rolling average, max, and compact duration formatting" {
     assert s.avg_frame_us() == 500u64
     assert s.max_frame_us() == 500u64
 }
+
+test "the rolling window evicts exactly the oldest sample and keeps the other 63" {
+    // The existing coverage fills the window with one repeated value, which
+    // cannot tell a correct ring from one that is off by one: every answer is
+    // the same number. These samples are all distinct, so a miscounted cursor
+    // or a `count` capped a sample early changes the average.
+    let s: FrameStats = FrameStats.new()
+    let i: u64 = 1u64
+    while i <= WINDOW_LEN {
+        s.record_frame(i * 1000u64)
+        i += 1u64
+    }
+    // 1us..64us: mean 32.5us, truncated to 32us by integer division.
+    assert s.total_frames == WINDOW_LEN
+    assert s.avg_frame_us() == 32u64
+    assert s.max_frame_us() == 64u64
+
+    // One more sample drops the 1us sample and nothing else, leaving 2us..65us:
+    // mean 33.5us, max 65us.
+    s.record_frame(65u64 * 1000u64)
+    assert s.total_frames == WINDOW_LEN + 1u64
+    assert s.avg_frame_us() == 33u64
+    assert s.max_frame_us() == 65u64
+
+    // And a full lap later the window holds only the newest 64 again.
+    let j: u64 = 0u64
+    while j < WINDOW_LEN {
+        s.record_frame(7u64 * 1000u64)
+        j += 1u64
+    }
+    assert s.avg_frame_us() == 7u64
+    assert s.max_frame_us() == 7u64
+}
+
+test "format_duration switches unit exactly at one millisecond and truncates the rest" {
+    // Below the switch, down to a frame too short to register as a microsecond
+    // at all.
+    assert format_duration(0u64) == "0us"
+    assert format_duration(999u64) == "0us"
+    assert format_duration(1_000u64) == "1us"
+    assert format_duration(999_000u64) == "999us"
+
+    // The switch itself: 1000us is the first value to read as milliseconds, and
+    // it keeps both decimal places.
+    assert format_duration(1_000_000u64) == "1.00ms"
+    assert format_duration(1_009_000u64) == "1.00ms"
+    assert format_duration(1_010_000u64) == "1.01ms"
+    assert format_duration(1_999_000u64) == "1.99ms"
+
+    // The hundredths are truncated, never rounded: 9.999ms is not 10.00ms.
+    assert format_duration(9_999_000u64) == "9.99ms"
+    assert format_duration(10_000_000u64) == "10.00ms"
+
+    // A 60 Hz budget and a frame that missed several of them.
+    assert format_duration(16_670_000u64) == "16.67ms"
+    assert format_duration(100_000_000u64) == "100.00ms"
+}
+
+test "a HUD that has seen nothing reports zeros rather than dividing by zero" {
+    let s: FrameStats = FrameStats.new()
+    assert s.total_frames == 0u64 && s.total_pumps == 0u64
+    assert s.avg_frame_us() == 0u64 && s.max_frame_us() == 0u64
+    assert s.avg_pump_us() == 0u64 && s.max_pump_us() == 0u64
+    assert s.summary() == "frame 0us (max 0us) · pump 0us · 0f"
+}
+
+test "frame and pump metrics never contaminate each other" {
+    // Two rings in one struct: a lopsided load is the way to catch them sharing
+    // a cursor, a count, or a sample array.
+    let s: FrameStats = FrameStats.new()
+    let i: u64 = 0u64
+    while i < 100u64 {
+        s.record_frame(5_000_000u64)
+        i += 1u64
+    }
+    s.record_pump(1_000u64)
+
+    assert s.total_frames == 100u64
+    assert s.total_pumps == 1u64
+    assert s.avg_frame_us() == 5000u64
+    assert s.max_frame_us() == 5000u64
+    // The pump has seen exactly one 1us sample, not a share of the frames.
+    assert s.avg_pump_us() == 1u64
+    assert s.max_pump_us() == 1u64
+    assert s.summary() == "frame 5.00ms (max 5.00ms) · pump 1us · 100f"
+}
+
+test "a clock that runs backwards reads as an enormous sample until the window clears" {
+    // `heart` measures a frame as `now_ns().wrapping_sub(frame_t0)`, so a clock
+    // that is not monotonic does not produce a small or negative number: it
+    // produces one just below `u64`'s maximum. This pins what the HUD then
+    // shows, because the number is alarming and the explanation is not in it.
+    let backwards: u64 = 10u64.wrapping_sub(20u64)
+    let s: FrameStats = FrameStats.new()
+    s.record_frame(5_000_000u64)
+    s.record_frame(backwards)
+
+    // The max tells the truth about what it was given: a frame of over five
+    // thousand seconds, from one that really took five milliseconds.
+    assert s.max_frame_us() > 1_000_000_000u64
+
+    // The average does not, and this is the trap worth knowing about. `avg_ns`
+    // sums with `wrapping_add`, so the near-maximum sample wraps the total back
+    // down — 5_000_000 + (2^64 - 10) is 4_999_990 — and the mean of the two
+    // reads as a wholly plausible 2.5ms. The HUD can therefore show a sane
+    // average beside an absurd max, and the disagreement is the only clue that
+    // the clock, not the renderer, is what misbehaved.
+    assert s.avg_frame_us() == 2499u64
+
+    // The counters stay truthful throughout.
+    assert s.total_frames == 2u64
+
+    // It is bounded, though: the ring drops it after a full window of real
+    // frames rather than keeping it for the life of the process.
+    let i: u64 = 0u64
+    while i < WINDOW_LEN {
+        s.record_frame(5_000_000u64)
+        i += 1u64
+    }
+    assert s.avg_frame_us() == 5000u64
+    assert s.max_frame_us() == 5000u64
+    assert s.total_frames == WINDOW_LEN + 2u64
+}
