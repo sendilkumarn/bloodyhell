@@ -81,6 +81,8 @@ pub enum Symptom {
     Prompt(vt.PromptEvent),
     /// Dynamic palette override or reset (`OSC 4/10/11/12`, `OSC 104/110/111/112`).
     PaletteChanged,
+    /// Mouse pointer cursor shape requested by the child (`OSC 22`).
+    PointerShape(Option<str>),
     /// The child process exited with the given status (emitted at most once).
     Flatline(pty.ExitStatus),
 }
@@ -1222,6 +1224,9 @@ priv fn translate_osc_ext(move ext: vt.OscExtEvent, mut out_symptoms: Vec<Sympto
                     }
                 },
             }
+        },
+        .PointerShape(shape) => {
+            out_symptoms.push(.PointerShape(move shape))
         },
         // Everything else here is reported by `vt` and not yet acted on. That
         // includes `OSC 5522`, the Kitty multi-MIME clipboard protocol: it does

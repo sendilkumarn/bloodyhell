@@ -158,3 +158,62 @@ test "a declared OSC 8 link is preferred, and a refused scheme opens nothing" {
         b.clamp_all()
     }
 }
+
+test "Cmd+hover tracks link column span and sets Pointer cursor, while OSC 22 drives cursor shape" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds = ui.Cmds.new<Signal>()
+        b.panes[0].vein.terminal.feed_str("see https://example.test/ok here")
+
+        let pad = m.window_padding
+        let r = active_rect(b)
+        let on_x = r.x + pad + b.metrics.cell_width * 8.5f32
+        let off_x = r.x + pad + b.metrics.cell_width * 0.5f32
+        let y = r.y + pad + b.metrics.cell_height * 0.5f32
+
+        // Default cursor before hover or OSC 22.
+        assert b.effective_cursor() == .Default
+        assert b.hovered_link.is_none()
+
+        // Plain hover without Cmd does not underline or switch cursor.
+        on(mut b, .PointerMove { x: on_x, y, mods: ui.Mods {} }, mut cmds)
+        assert b.hovered_link.is_none()
+        assert b.effective_cursor() == .Default
+
+        // Cmd+hover over the URL records [4, 27) and switches cursor to .Pointer.
+        on(mut b, .PointerMove { x: on_x, y, mods: ui.Mods { cmd: true } }, mut cmds)
+        assert b.hovered_link == .Some(ichor.links.LinkHover {
+            pane_id: b.panes[0].id,
+            row: 0u64,
+            start_col: 4u64,
+            end_col: 27u64,
+        })
+        assert b.effective_cursor() == .Pointer
+
+        // Moving off the URL clears hover and restores default cursor.
+        on(mut b, .PointerMove { x: off_x, y, mods: ui.Mods { cmd: true } }, mut cmds)
+        assert b.hovered_link.is_none()
+        assert b.effective_cursor() == .Default
+
+        // OSC 22 sets pointer shapes and empty OSC 22 resets to default.
+        b.panes[0].vein.terminal.feed_str("\x1b]22;text\x07")
+        on(mut b, .Pump, mut cmds)
+        assert b.effective_cursor() == .Text
+
+        b.panes[0].vein.terminal.feed_str("\x1b]22;ew-resize\x07")
+        on(mut b, .Pump, mut cmds)
+        assert b.effective_cursor() == .ResizeEW
+
+        // Link hover takes precedence over OSC 22 while Cmd is held over a link.
+        on(mut b, .PointerMove { x: on_x, y, mods: ui.Mods { cmd: true } }, mut cmds)
+        assert b.effective_cursor() == .Pointer
+        on(mut b, .PointerCancel, mut cmds)
+        assert b.effective_cursor() == .ResizeEW
+
+        b.panes[0].vein.terminal.feed_str("\x1b]22;\x07")
+        on(mut b, .Pump, mut cmds)
+        assert b.effective_cursor() == .Default
+        b.clamp_all()
+    }
+}
