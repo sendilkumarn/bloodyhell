@@ -816,10 +816,6 @@ Remaining graphics gaps and other missing or unverified features:
 
 - **Sixel pixel aspect ratio.** `vt` currently decodes Sixel at a 1:1 pixel
   ratio (`P1` and raster aspect attributes are ignored).
-- **Automatic shell integration injection.** `ichor` handles OSC 133 marks
-  emitted by your shell (prompt jumping, last-output selection, and the
-  flatline failure cue), but does not auto-inject integration scripts into
-  `zsh`/`bash`/`fish`; configure your shell to emit OSC 133 sequences.
 - **Ligatures and complex shaping** are untested.
 - **Mouse selection** hit-testing is settled and guarded by a test: `on_input`
   binds to the terminal stack, not the root column, so pointer coordinates and

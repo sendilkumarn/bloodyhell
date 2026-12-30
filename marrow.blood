@@ -14,6 +14,7 @@ pub const DEFAULT_CURSOR_BLINK: bool = true
 pub const DEFAULT_WINDOW_PADDING: f32 = 12.0f32
 pub const DEFAULT_SHELL: str = "/bin/sh"
 pub const DEFAULT_CONFIRM_ON_CLOSE: bool = true
+pub const DEFAULT_SHELL_INTEGRATION: bool = true
 
 /// Motion preference controlling ichor's cardiac and reactive animations.
 @derive(Copy, Eq, Hash, Show)
@@ -125,6 +126,12 @@ pub struct Marrow {
     pub tmux_socket: str = "ichor",
     pub save_session: bool = false,
     pub confirm_on_close: bool = DEFAULT_CONFIRM_ON_CLOSE,
+    pub shell_integration: bool = DEFAULT_SHELL_INTEGRATION,
+    /// Staged directory for automatic shell integration shims (populated at launch).
+    pub shell_integration_dir: str = "",
+    /// Original ZDOTDIR / XDG_DATA_DIRS captured at launch for shim chaining.
+    pub shell_orig_zdotdir: str = "",
+    pub shell_orig_xdg_data_dirs: str = "",
     pub motion: Motion = DEFAULT_MOTION,
     /// Who may replace the system clipboard through `OSC 52`. Clipboard *reads*
     /// (`OSC 52;Pc;?`) have no setting: ichor never answers one.
@@ -341,6 +348,11 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
         } else if norm_key == "confirm_on_close" || norm_key == "confirm_on_clamp" {
             match try setting_bool(val_raw, line_no, key_raw) {
                 .Ok(v) => { m.confirm_on_close = v },
+                .Err(e) => { errors.push(e) },
+            }
+        } else if norm_key == "shell_integration" {
+            match try setting_bool(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.shell_integration = v },
                 .Err(e) => { errors.push(e) },
             }
         } else if norm_key == "motion" {
