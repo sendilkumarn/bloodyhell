@@ -233,9 +233,14 @@ test "wide CJK and emoji in run coalescing, style boundaries, line wrap, mid-cel
     // colour wherever a coloured line ends in a wide glyph that had to wrap.
     narrow.feed_str("\x1b[3;1H\x1b[44mabcd🚀\x1b[0m")
     let w2: Vec<StyledRun> = coalesce_row(narrow, 2u64, pal, false)
-    assert w2.len() == 1u64
-    assert w2[0].start_col == 0u64 && w2[0].end_col == 5u64
+    // Two runs now, not one: the ASCII keeps the single-draw fast path and the
+    // spacer is positioned on its own. Together they still cover [0, 5), so the
+    // blue still reaches the edge of the row.
+    assert w2.len() == 2u64
+    assert w2[0].start_col == 0u64 && w2[0].end_col == 4u64 && w2[0].text == "abcd"
+    assert w2[1].start_col == 4u64 && w2[1].end_col == 5u64
     assert w2[0].style.bg == rgb_to_ui(ser.ansi[4])
+    assert w2[1].style.bg == rgb_to_ui(ser.ansi[4])
     assert narrow.style_at(2u64, 4u64).bg == narrow.style_at(2u64, 0u64).bg
     let w3: Vec<StyledRun> = coalesce_row(narrow, 3u64, pal, false)
     assert w3.len() == 1u64
@@ -288,13 +293,22 @@ test "wide CJK and emoji in run coalescing, style boundaries, line wrap, mid-cel
     assert !cache.has_active_bleed()
 
     // Overwrite cols 2..4 with a fresh wide emoji while col 0..2 ('日') and col 4 ('a') stay calm,
-    // all sharing the identical default ResolvedStyle (single coalesced StyledRun).
+    // all sharing the identical default ResolvedStyle. They are three runs
+    // rather than one because each wide glyph is positioned on its own column
+    // (KNOWN-ISSUES.md #5), which is independent of the bleed tracking below:
+    // bleed is recorded per cell, not per run.
     bleed_term.feed_str("\x1b[1;3H🚀")
     assert cache.sync_and_clear(mut bleed_term, pal, 200_000_000u64, true) == true
-    assert cache.row_runs[0].runs.len() == 1u64
+    assert cache.row_runs[0].runs.len() == 3u64
     assert cache.row_runs[0].runs[0].start_col == 0u64
-    assert cache.row_runs[0].runs[0].end_col == 5u64
-    assert cache.row_runs[0].runs[0].text == "日🚀a"
+    assert cache.row_runs[0].runs[0].end_col == 2u64
+    assert cache.row_runs[0].runs[0].text == "日"
+    assert cache.row_runs[0].runs[1].start_col == 2u64
+    assert cache.row_runs[0].runs[1].end_col == 4u64
+    assert cache.row_runs[0].runs[1].text == "🚀"
+    assert cache.row_runs[0].runs[2].start_col == 4u64
+    assert cache.row_runs[0].runs[2].end_col == 5u64
+    assert cache.row_runs[0].runs[2].text == "a"
     assert cache.bleed_started_at(0u64, 0u64).is_none()
     assert cache.bleed_started_at(0u64, 2u64) == .Some(200_000_000u64)
     assert cache.bleed_started_at(0u64, 4u64).is_none()

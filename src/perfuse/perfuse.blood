@@ -573,6 +573,33 @@ pub fn derive_grid_size_with_chrome(
 }
 
 /// Walk one viewport row of `term` and coalesce contiguous cells sharing a `ResolvedStyle`
+/// True when a cell can safely share a text run with its neighbours.
+///
+/// A run is painted as one string at one origin, so every glyph after the
+/// first is placed by the text engine from the font's own advances rather than
+/// at its own cell. That is only harmless when the advance is exactly one cell,
+/// which holds for printable ASCII in the monospace face ichor measured its
+/// metrics from -- and for nothing else.
+///
+/// A wide cell reserves two columns the face may not honour, and any
+/// non-ASCII scalar may come from a fallback face with its own advances
+/// entirely: Cascadia Code, say, has no CJK, no Hangul, no emoji and no
+/// private-use area, so all four are drawn by whatever the system substitutes.
+/// Measured, a CJK ideograph came out at 85% of its two columns, a Hangul
+/// syllable at 74% and an emoji at 93%, and because a run accumulates, every
+/// glyph after one of those slid left by the running total. See
+/// KNOWN-ISSUES.md #5.
+///
+/// So these cells are given a run to themselves and land on their own column.
+/// ASCII keeps the single-draw fast path, which is what makes an ordinary row
+/// cheap.
+priv fn cell_joins_run(text: str, width: vt.CellWidth) -> bool {
+    if !(width is .Narrow) { return false }
+    if text.len() != 1u64 { return false }
+    let b: u8 = text.byte(0u64)
+    b >= 0x20u8 && b <= 0x7Eu8
+}
+
 /// into `StyledRun`s. Blank cells with a no-op style are trimmed from leading and trailing
 /// edges so empty default-style cells emit zero draw work.
 pub fn coalesce_row(
@@ -618,8 +645,13 @@ pub fn coalesce_row(
             continue
         }
 
-        // Flush the open run when the resolved style changes.
-        if has_open && style != run_style {
+        // A cell the text engine would misplace inside a run gets a run of its
+        // own, so the paint pass puts it at `start_col * cell_width`.
+        let alone: bool = !cell_joins_run(cell_text, width)
+
+        // Flush the open run when the resolved style changes, or when this cell
+        // has to be positioned on its own.
+        if has_open && (style != run_style || alone) {
             let finished_buf: std.text.Builder = std.mem.replace(mut run_buf, std.text.Builder.new())
             flush_run(
                 mut out,
@@ -659,6 +691,27 @@ pub fn coalesce_row(
             run_has_text = true
             run_last_nonblank_end = run_end
             run_last_nonblank_bytes = run_buf.len()
+        }
+
+        // Close it straight away: whatever follows starts at its own column
+        // rather than after this glyph's advance.
+        if alone {
+            let solo_buf: std.text.Builder = std.mem.replace(mut run_buf, std.text.Builder.new())
+            flush_run(
+                mut out,
+                row,
+                run_start,
+                run_end,
+                run_style,
+                move solo_buf,
+                run_has_text,
+                run_last_nonblank_end,
+                run_last_nonblank_bytes,
+            )
+            has_open = false
+            run_has_text = false
+            run_last_nonblank_end = 0u64
+            run_last_nonblank_bytes = 0u64
         }
 
         col += span
@@ -1465,11 +1518,17 @@ test "coalesce_row merges same-style cells, splits on style boundaries, trims de
     let r3: Vec<StyledRun> = coalesce_row(term, 3u64, pal, false)
     assert r3.len() == 0u64
 
+    // Each wide glyph is a run of its own, so the paint pass puts it at its own
+    // `start_col * cell_width` rather than wherever the previous glyph's
+    // advance happened to leave the pen. The ASCII tail keeps its own run.
     let r4: Vec<StyledRun> = coalesce_row(term, 4u64, pal, false)
-    assert r4.len() == 1u64
-    assert r4[0].start_col == 0u64
-    assert r4[0].end_col == 5u64 // 2 + 2 + 1
-    assert r4[0].text == "日本a"
+    assert r4.len() == 3u64
+    assert r4[0].start_col == 0u64 && r4[0].end_col == 2u64 && r4[0].text == "日"
+    assert r4[1].start_col == 2u64 && r4[1].end_col == 4u64 && r4[1].text == "本"
+    assert r4[2].start_col == 4u64 && r4[2].end_col == 5u64 && r4[2].text == "a"
+    // Contiguous and in order: every column from 0 to 5 is covered exactly once.
+    assert r4[0].end_col == r4[1].start_col
+    assert r4[1].end_col == r4[2].start_col
 }
 
 test "PerfusionCache uses generation and dirty_words to skip unchanged frames and only rebuild dirty rows" {
@@ -1665,3 +1724,89 @@ test "PerfusionCache tracks per-cell bleed across writes and scrolls without bre
     assert cache.sync_and_clear(mut term, pal, 600_000_000u64, false) == true
     assert !cache.has_active_bleed()
 }
+
+test "no run mixes a cell the font would misplace with one it would not" {
+    // The invariant behind KNOWN-ISSUES.md #5. A run is painted as one string
+    // at one origin, so a run may only hold cells whose advance is exactly one
+    // cell in the measured face: printable ASCII. Anything else -- a wide cell,
+    // or a scalar a fallback face would draw -- has to be alone in its run, or
+    // everything after it in that run is placed by the font instead of by the
+    // grid.
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(6u64, 40u64)
+    term.set_palette(pal.clone())
+
+    // A line mixing every kind: ASCII, CJK, emoji, a private-use glyph and a
+    // combining sequence, with ASCII between them.
+    term.feed_str("ab\u{4E16}cd\u{1F600}ef\u{E0B0}gh e\u{0301}ij")
+    let runs: Vec<StyledRun> = coalesce_row(term, 0u64, pal, false)
+
+    let i: u64 = 0u64
+    while i < runs.len() {
+        let r: StyledRun = runs[i]
+        // Every run is either all printable ASCII, or exactly one cell's worth.
+        let all_ascii: bool = {
+            let ok: bool = true
+            let b: u64 = 0u64
+            while b < r.text.len() {
+                let byte: u8 = r.text.byte(b)
+                if byte < 0x20u8 || byte > 0x7Eu8 { ok = false }
+                b += 1u64
+            }
+            ok
+        }
+        if !all_ascii {
+            // A non-ASCII run covers one cell position: one narrow column, or
+            // the two a wide glyph reserves.
+            let span: u64 = r.end_col - r.start_col
+            assert span == 1u64 || span == 2u64
+        }
+        i += 1u64
+    }
+
+    // Runs go left to right and never overlap, so no column is drawn twice.
+    // They need not be contiguous: a blank cell in the default style paints
+    // nothing and is skipped rather than given a run, which is where a gap
+    // comes from.
+    let j: u64 = 1u64
+    while j < runs.len() {
+        assert runs[j - 1u64].end_col <= runs[j].start_col
+        j += 1u64
+    }
+
+    // And an all-ASCII row is still a single run: the fast path is intact, and
+    // this change costs an ordinary line of output nothing.
+    term.feed_str("\x1b[2;1Hthe quick brown fox jumps")
+    let plain: Vec<StyledRun> = coalesce_row(term, 1u64, pal, false)
+    assert plain.len() == 1u64
+    assert plain[0].start_col == 0u64
+    assert plain[0].text == "the quick brown fox jumps"
+}
+
+test "cell_joins_run admits printable ASCII in a narrow cell and nothing else" {
+    // Printable ASCII at both ends of the range, in a narrow cell.
+    assert cell_joins_run("a", .Narrow)
+    assert cell_joins_run(" ", .Narrow)
+    assert cell_joins_run("~", .Narrow)
+    assert cell_joins_run("0", .Narrow)
+
+    // Just outside printable ASCII.
+    assert !cell_joins_run("\u{001F}", .Narrow)
+    assert !cell_joins_run("\u{007F}", .Narrow)
+
+    // Anything multi-byte: a fallback face may draw it with its own advance.
+    assert !cell_joins_run("\u{00E9}", .Narrow)
+    assert !cell_joins_run("\u{20AC}", .Narrow)
+    assert !cell_joins_run("\u{E0B0}", .Narrow)
+    assert !cell_joins_run("e\u{0301}", .Narrow)
+    assert !cell_joins_run("", .Narrow)
+
+    // A wide cell never joins, whatever it holds -- it reserves two columns
+    // the face may not honour.
+    assert !cell_joins_run("\u{4E16}", .Wide)
+    assert !cell_joins_run("a", .Wide)
+    assert !cell_joins_run(" ", .WideHead)
+    assert !cell_joins_run(" ", .WideTail)
+}
+

@@ -134,10 +134,9 @@ advance for ASCII and does not for anything drawn from a fallback face, so
 selection on a row containing CJK, Hangul or emoji does pick the wrong cell.
 The origin was never the problem.
 
-## 5. Wide glyphs render narrower than the cells reserved for them
+## 5. Wide glyphs rendered narrower than the cells reserved for them
 
-**Status:** verified on screen, and it is a bug. Measured, root cause found,
-not yet fixed.
+**Status:** fixed, and verified on screen the same way it was found.
 
 Somebody finally looked at the glass. A sheet was rendered in which every
 payload is exactly 8 columns by `vt`'s own reckoning — measured by feeding each
@@ -187,16 +186,41 @@ CJK or emoji has its right-hand border in the wrong column, `ls` output with
 emoji misaligns, and mouse selection on such a row picks the wrong cell — which
 is the half of issue 4 that could not be settled by reasoning about origins.
 
-**The fix is not "position every cell separately".** That would give up the
-single-draw fast path that makes an ASCII row cheap. The narrower change is to
-break a run wherever a cell is not a plain narrow one, so wide and fallback
-glyphs are drawn at their own cell origin while ASCII keeps its fast path. That
-is what other terminals do, and it is a change to run building in
-`perfuse.blood` plus the paint loop above.
+**The fix** is not "position every cell separately", which would give up the
+single-draw fast path that makes an ASCII row cheap. `coalesce_row` now ends a
+run at any cell that is not printable ASCII in a narrow cell, so such a cell
+gets a run to itself; since the paint pass already places a run at
+`start_col * cell_width`, a solo run lands on its own column by construction and
+the paint pass did not change at all.
 
-**Still unverified:** whether a wide glyph is also *clipped* rather than merely
-advanced short, and how this behaves with a font that does cover CJK natively
-(the error may be a fallback-face property rather than a universal one).
+Re-rendered and re-measured: every closing delimiter now sits at 476, on every
+row.
+
+| Row | Before | After |
+|---|---|---|
+| ascii, combining, ligatures | 464 | 476 |
+| cjk, kana | 434 (−1.17 cells) | **476** |
+| hangul | 410 (−2.10 cells) | **476** |
+| emoji, zwj family, flag, skin tone | 450 (−0.55 cells) | **476** |
+
+The private-use row lands at 478, two pixels out, which is the ink edge of the
+replacement box rather than a delimiter; all eight of its glyphs now render
+where only four did before. They are still boxes: see issue 9.
+
+**What it costs**, measured against the same commit without the change:
+coalescing an all-ASCII viewport goes from 182.0 us to 188 us (+3%), and a
+viewport of wide and emoji text from 213.0 us to 247.1 us (+16%), which is the
+extra draw calls doing their job. An idle frame is unchanged at 30 ns.
+`bench_render_coalesce_viewport_wide` was added so the second number stays
+visible.
+
+A first version of the predicate cost +7.9% on the ASCII path because it ran on
+cells that are skipped as blanks; moving it below the skip recovered that.
+
+**Still unverified:** how this behaves with a font that covers CJK natively. The
+advances measured here came from fallback faces, and a font with its own CJK may
+differ -- though the fix no longer depends on the advance being right, only on
+the glyph being alone in its run.
 
 ## 6. A soft reset hid a running command from the close question
 

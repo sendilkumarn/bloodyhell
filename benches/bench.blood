@@ -113,6 +113,25 @@ pub fn bench_render_coalesce_viewport(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+/// Coalescing a viewport of wide and fallback glyphs, which is the case that
+/// costs more since each such cell is given a run of its own so it can be
+/// painted at its own column (KNOWN-ISSUES.md #5). Beside
+/// `bench_render_coalesce_viewport`, which is all ASCII, this is the price of
+/// placing those glyphs correctly.
+pub fn bench_render_coalesce_viewport_wide(mut b: std.perf.Bencher) -> u64 {
+    let term: vt.Terminal = fresh_terminal()
+    let pal: vt.Palette = ichor.serum.arterial().to_palette()
+    term.set_palette(ichor.serum.arterial().to_palette())
+    term.feed(wide_payload().view_of())
+
+    let acc: u64 = 0u64
+    while b.step() {
+        let rows: Vec<ichor.perfuse.RowRuns> = ichor.perfuse.coalesce_viewport(term, pal)
+        acc = acc.wrapping_add(rows.len())
+    }
+    acc
+}
+
 /// The idle frame. The README claims dirty-word tracking means an idle frame
 /// rebuilds nothing; this is what makes that claim a number rather than a
 /// promise. It should be far cheaper than the two benchmarks around it.

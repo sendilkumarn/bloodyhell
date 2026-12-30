@@ -397,11 +397,6 @@ docs/                    Performance measurements, Quick Terminal, releasing, ic
 See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) for open findings. The two worth knowing
 before you install:
 
-- **Wide glyphs render narrower than the cells reserved for them.** A CJK
-  ideograph draws at about 85% of its two columns, a Hangul syllable at about
-  74%, an emoji at about 93%, and everything after it on the row slides left by
-  the difference. Rows of plain text and ligatures are exact; rows containing
-  CJK, Hangul or emoji are not. Measured, root cause found, not yet fixed.
 - **`clot_lines` is a byte budget** converted once at the configured width — a
   line floor, not a cap.
 
