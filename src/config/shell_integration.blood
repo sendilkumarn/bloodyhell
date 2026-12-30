@@ -301,3 +301,146 @@ test "stage_for_kind writes OSC 133 and OSC 7 shims for zsh, bash, and fish" {
         assert fishc.contains("133;A") && fishc.contains("133;C") && fishc.contains("133;D")
     }
 }
+
+test "shell_basename takes the program name, login dash and all" {
+    assert shell_basename("/bin/zsh") == "zsh"
+    assert shell_basename("zsh") == "zsh"
+    assert shell_basename("/opt/homebrew/bin/fish") == "fish"
+    // A login shell is spelled with a leading dash by convention, and the name
+    // underneath it is what identifies the shell.
+    assert shell_basename("-zsh") == "zsh"
+    assert shell_basename("/bin/-bash") == "bash"
+    // Degenerate paths answer empty rather than reading past the end.
+    assert shell_basename("/") == ""
+    assert shell_basename("/bin/") == ""
+    assert shell_basename("-") == ""
+    assert shell_basename("") == ""
+}
+
+test "has_non_interactive_arg spots every flag that means this is not a prompt" {
+    // Integration injects hooks into a shell that will draw a prompt. These
+    // flags each say it will not, and injecting anyway would run our shim in
+    // front of somebody's `-c` command.
+    let flags: [str; 8] = ["-c", "-lc", "--command", "--norc", "--noprofile", "--no-rcs", "-f", "-e"]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let one: Vec<str> = Vec.new<str>()
+        one.push(flags[i].clone())
+        assert has_non_interactive_arg(one.view_of())
+        // And found wherever it sits, not only first.
+        let later: Vec<str> = Vec.new<str>()
+        later.push("-l")
+        later.push(flags[i].clone())
+        assert has_non_interactive_arg(later.view_of())
+        i += 1u64
+    }
+
+    // The arguments of an ordinary interactive shell.
+    let none: Vec<str> = Vec.new<str>()
+    assert !has_non_interactive_arg(none.view_of())
+    let login: Vec<str> = Vec.new<str>()
+    login.push("-l")
+    assert !has_non_interactive_arg(login.view_of())
+    let interactive: Vec<str> = Vec.new<str>()
+    interactive.push("-i")
+    assert !has_non_interactive_arg(interactive.view_of())
+}
+
+test "every shim emits the OSC 133 lifecycle and an OSC 7 directory report" {
+    // These strings are the whole of ichor's shell integration: prompt
+    // jumping, the flatline cue and CWD inheritance all depend on a shell
+    // printing these exact sequences, so each shim has to carry them.
+    let zshrc: str = zsh_zshrc_script()
+    assert zshrc.contains("133;A")
+    assert zshrc.contains("133;C")
+    assert zshrc.contains("133;D;%d")
+    assert zshrc.contains("7;file://")
+    // Registered as hooks rather than by overwriting the user's prompt.
+    assert zshrc.contains("add-zsh-hook precmd")
+    assert zshrc.contains("add-zsh-hook preexec")
+    // And guarded, so sourcing it twice does not install the hooks twice.
+    assert zshrc.contains("_ICHOR_SHELL_INTEGRATION")
+    // The user's own rc file is still sourced: integration is additive.
+    assert zshrc.contains(".zshrc")
+
+    // The zshenv shim exists to restore the real ZDOTDIR before zsh goes on,
+    // because ichor pointed ZDOTDIR at its own directory to get here.
+    let zshenv: str = zsh_zshenv_script()
+    assert zshenv.contains("ICHOR_ORIG_ZDOTDIR")
+    assert zshenv.contains(".zshenv")
+
+    let bash: str = bash_rc_script()
+    assert bash.contains("133;A")
+    assert bash.contains("133;C")
+    assert bash.contains("133;D;%d")
+    assert bash.contains("7;file://")
+    assert bash.contains("trap '_ichor_preexec' DEBUG")
+    assert bash.contains("PROMPT_COMMAND")
+    assert bash.contains("_ICHOR_SHELL_INTEGRATION")
+    assert bash.contains(".bashrc")
+
+    let fish: str = fish_conf_script()
+    assert fish.contains("133;A")
+    assert fish.contains("133;C")
+    assert fish.contains("133;D;%d")
+    assert fish.contains("7;file://")
+    assert fish.contains("--on-event fish_prompt")
+    assert fish.contains("--on-event fish_preexec")
+    assert fish.contains("--on-event fish_postexec")
+    // Fish has no interactive guard variable; it leaves instead.
+    assert fish.contains("status is-interactive")
+}
+
+test "stage_if_enabled follows XDG_STATE_HOME, then HOME, and stages nothing without either" {
+    // The preferred location.
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_STATE_HOME", "/xdg")])?) } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/zsh", shell_integration: true }
+        assert stage_if_enabled(m) == "/xdg/ichor/shell"
+    }
+
+    // Falling back to HOME when XDG_STATE_HOME is unset.
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/me")])?) } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/bash", shell_integration: true }
+        assert stage_if_enabled(m) == "/home/me/.local/state/ichor/shell"
+    }
+
+    // With neither there is nowhere to put the shims, so nothing is staged and
+    // the shell opens without integration rather than failing to open.
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/zsh", shell_integration: true }
+        assert stage_if_enabled(m) == ""
+    }
+
+    // Turned off, and an unsupported shell, each stage nothing.
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/me")])?) } {
+        let off: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/zsh", shell_integration: false }
+        assert stage_if_enabled(off) == ""
+        let other: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/ksh", shell_integration: true }
+        assert stage_if_enabled(other) == ""
+    }
+}
+
+test "push_env adds to an overlay and turns an inherited environment into one" {
+    // Starting from inherit, which is what a fresh SpawnOptions carries.
+    let fresh: pty.SpawnOptions = pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16))
+    push_env(mut fresh, "ICHOR_A", "1")
+    match fresh.env {
+        .Overlay { set, .. } => {
+            assert set.len() == 1u64
+            assert set[0].0 == "ICHOR_A" && set[0].1 == "1"
+        },
+        _ => { assert false },
+    }
+
+    // A second variable joins the overlay rather than replacing it: the shims
+    // need several set at once, and losing one leaves a half-configured shell.
+    push_env(mut fresh, "ICHOR_B", "2")
+    match fresh.env {
+        .Overlay { set, .. } => {
+            assert set.len() == 2u64
+            assert set[1].0 == "ICHOR_B" && set[1].1 == "2"
+        },
+        _ => { assert false },
+    }
+}
+

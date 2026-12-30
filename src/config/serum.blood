@@ -404,3 +404,81 @@ test "serum palette integrates with vt.Terminal" {
     assert term.palette_color(.Cursor) == s.cursor
     assert term.palette_color(.Palette(1u8)) == s.ansi[1]
 }
+
+test "apply_overrides replaces only the tokens marrow names" {
+    let base: Serum = arterial()
+    let none: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+
+    // With nothing overridden the serum is unchanged, token for token.
+    let same: Serum = apply_overrides(base, none)
+    assert same.bg == base.bg
+    assert same.fg == base.fg
+    assert same.cursor == base.cursor
+    assert same.selection_bg == base.selection_bg
+    assert same.selection_fg == base.selection_fg
+
+    // One override changes one token and leaves the other four, which is what
+    // makes `color_cursor = #ff00aa` a tweak rather than a new serum.
+    let pink: vt.Rgb = vt.Rgb.new(255u8, 0u8, 170u8)
+    let one: ichor.marrow.Marrow = ichor.marrow.Marrow { color_cursor: .Some(pink) }
+    let tweaked: Serum = apply_overrides(base, one)
+    assert tweaked.cursor == pink
+    assert tweaked.bg == base.bg
+    assert tweaked.fg == base.fg
+    assert tweaked.selection_bg == base.selection_bg
+    assert tweaked.selection_fg == base.selection_fg
+
+    // The ANSI slots are not overridable and come through untouched.
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert tweaked.ansi[i] == base.ansi[i]
+        i += 1u64
+    }
+
+    // All five at once.
+    let a: vt.Rgb = vt.Rgb.new(1u8, 2u8, 3u8)
+    let b: vt.Rgb = vt.Rgb.new(4u8, 5u8, 6u8)
+    let c: vt.Rgb = vt.Rgb.new(7u8, 8u8, 9u8)
+    let d: vt.Rgb = vt.Rgb.new(10u8, 11u8, 12u8)
+    let e: vt.Rgb = vt.Rgb.new(13u8, 14u8, 15u8)
+    let all: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        color_bg: .Some(a),
+        color_fg: .Some(b),
+        color_cursor: .Some(c),
+        color_selection_bg: .Some(d),
+        color_selection_fg: .Some(e),
+    }
+    let full: Serum = apply_overrides(base, all)
+    assert full.bg == a && full.fg == b && full.cursor == c
+    assert full.selection_bg == d && full.selection_fg == e
+}
+
+test "srgb_channel_to_linear follows the WCAG curve on both sides of its knee" {
+    // The ends are exact.
+    assert srgb_channel_to_linear(0u8) == 0.0f64
+    let white: f64 = srgb_channel_to_linear(255u8)
+    assert white > 0.999f64 && white <= 1.0f64
+
+    // Below the knee the curve is the straight 1/12.92 division. 10/255 is
+    // 0.0392, which is under 0.04045, so it takes that branch.
+    let low: f64 = srgb_channel_to_linear(10u8)
+    let expect_low: f64 = (10.0f64 / 255.0f64) / 12.92f64
+    assert low > expect_low - 1e-12f64 && low < expect_low + 1e-12f64
+
+    // Above it the curve is the 2.4 power, which bends well below the straight
+    // line: mid grey is about 0.2159, not 0.5.
+    let mid: f64 = srgb_channel_to_linear(128u8)
+    assert mid > 0.21f64 && mid < 0.22f64
+
+    // And it only ever climbs, which is what makes a luminance comparison mean
+    // anything at all.
+    let prev: f64 = 0.0f64
+    let v: u64 = 0u64
+    while v <= 255u64 {
+        let cur: f64 = srgb_channel_to_linear(v.to_u8())
+        assert cur >= prev
+        prev = cur
+        v += 1u64
+    }
+}
+
