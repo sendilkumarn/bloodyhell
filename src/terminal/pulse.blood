@@ -1420,3 +1420,148 @@ test "GridMetrics.is_valid refuses metrics that would divide by zero or by NaN" 
     assert !GridMetrics { cell_width: 8.0f32, cell_height: 16.0f32, scale: std.f32.NAN }.is_valid()
 }
 
+test "key_in_to_vt maps every named key the host can send" {
+    assert key_in_to_vt(.Tab) == .Some(vt.Key.Tab)
+    assert key_in_to_vt(.Enter) == .Some(vt.Key.Enter)
+    assert key_in_to_vt(.Escape) == .Some(vt.Key.Escape)
+    assert key_in_to_vt(.Backspace) == .Some(vt.Key.Backspace)
+    // Space arrives as a named key and leaves as the character, because that
+    // is what a child expects to read.
+    assert key_in_to_vt(.Space) == .Some(vt.Key.Char(32u32))
+    assert key_in_to_vt(.Insert) == .Some(vt.Key.Insert)
+    assert key_in_to_vt(.Delete) == .Some(vt.Key.Delete)
+    assert key_in_to_vt(.Home) == .Some(vt.Key.Home)
+    assert key_in_to_vt(.End) == .Some(vt.Key.End)
+
+    // A character comes through as itself.
+    assert key_in_to_vt(.Char { ch: 97u32 }) == .Some(vt.Key.Char(97u32))
+
+    // A hotkey is ichor's own, not the child's: it must never be encoded and
+    // sent on, or summoning the Quick Terminal would type into the shell.
+    assert key_in_to_vt(.Hotkey { id: 1u32 }).is_none()
+}
+
+test "key_to_vt_event refuses what must not be sent and honours the Alt side" {
+    let none: ui.Mods = ui.Mods {}
+
+    // An ordinary press becomes an event carrying the character.
+    if key_to_vt_event(.Char { ch: 97u32 }, none, .Press) is .Some(ev) {
+        assert ev.key == vt.Key.Char(97u32)
+        assert ev.action is .Press
+    } else {
+        assert false
+    }
+
+    // A scalar that is not a character is refused rather than encoded into
+    // bytes no program can read back.
+    assert key_to_vt_event(.Char { ch: 0u32 }, none, .Press).is_none()
+    assert key_to_vt_event(.Char { ch: 0xD800u32 }, none, .Press).is_none()
+    assert key_to_vt_event(.Char { ch: 0x110000u32 }, none, .Press).is_none()
+
+    // A hotkey never reaches the child.
+    assert key_to_vt_event(.Hotkey { id: 1u32 }, none, .Press).is_none()
+
+    // Release is carried, which the Kitty keyboard protocol needs.
+    if key_to_vt_event(.Enter, none, .Release) is .Some(ev) {
+        assert ev.action is .Release
+    } else {
+        assert false
+    }
+
+    // The Alt side travels, so `option_as_alt = left` can distinguish the two
+    // Option keys rather than treating either as both.
+    let opt: ui.Mods = ui.Mods { opt: true }
+    if key_to_vt_event_with_side(.Char { ch: 97u32 }, opt, .Press, .Left) is .Some(ev) {
+        assert ev.mods.alt
+    } else {
+        assert false
+    }
+    if key_to_vt_event_with_side(.Char { ch: 97u32 }, opt, .Press, .Either) is .Some(ev) {
+        assert ev.mods.alt
+    } else {
+        assert false
+    }
+    // And the modifiers travel with it.
+    let all: ui.Mods = ui.Mods { cmd: true, shift: true, ctrl: true, opt: true }
+    if key_to_vt_event(.Char { ch: 97u32 }, all, .Press) is .Some(ev) {
+        assert ev.mods.ctrl && ev.mods.shift && ev.mods.alt && ev.mods.super_key
+    } else {
+        assert false
+    }
+}
+
+test "pointer_to_vt refuses impossible geometry and clamps a point to the grid" {
+    let m: GridMetrics = GridMetrics { cell_width: 8.0f32, cell_height: 16.0f32 }
+    let grid: vt.GridSize = vt.GridSize { rows: 24u64, cols: 80u64 }
+    let none: ui.Mods = ui.Mods {}
+
+    // A press inside the grid lands on the cell under it.
+    if pointer_to_vt(.Down { button: .Left, clicks: 1u32 }, 8.5f32, 16.5f32, none, .None, m, grid) is .Some(ev) {
+        assert ev.col == 1u64 && ev.row == 1u64
+        assert ev.button == vt.MouseButton.Left
+        assert ev.action is .Press
+    } else {
+        assert false
+    }
+
+    // Past the edge is clamped into the grid rather than reported as a cell
+    // that is not there.
+    if pointer_to_vt(.Down { button: .Left, clicks: 1u32 }, 100000.0f32, 100000.0f32, none, .None, m, grid) is .Some(ev) {
+        assert ev.col == 79u64 && ev.row == 23u64
+    } else {
+        assert false
+    }
+    // And so is a point above and left of the origin.
+    if pointer_to_vt(.Down { button: .Left, clicks: 1u32 }, -50.0f32, -50.0f32, none, .None, m, grid) is .Some(ev) {
+        assert ev.col == 0u64 && ev.row == 0u64
+    } else {
+        assert false
+    }
+
+    // Motion reports the held button, which is what makes a drag a drag.
+    if pointer_to_vt(.Move, 8.5f32, 16.5f32, none, .Some(.Left), m, grid) is .Some(ev) {
+        assert ev.button == vt.MouseButton.Left
+        assert ev.action is .Move
+    } else {
+        assert false
+    }
+    if pointer_to_vt(.Move, 8.5f32, 16.5f32, none, .None, m, grid) is .Some(ev) {
+        assert ev.button == vt.MouseButton.None
+    } else {
+        assert false
+    }
+
+    // Geometry that cannot be divided by, a grid with no cells, and a
+    // non-finite coordinate: each answers nothing rather than a wrong cell.
+    let bad: GridMetrics = GridMetrics { cell_width: 0.0f32, cell_height: 16.0f32 }
+    assert pointer_to_vt(.Down { button: .Left, clicks: 1u32 }, 8.0f32, 8.0f32, none, .None, bad, grid).is_none()
+    let empty: vt.GridSize = vt.GridSize { rows: 0u64, cols: 80u64 }
+    assert pointer_to_vt(.Down { button: .Left, clicks: 1u32 }, 8.0f32, 8.0f32, none, .None, m, empty).is_none()
+    assert pointer_to_vt(.Down { button: .Left, clicks: 1u32 }, std.f32.NAN, 8.0f32, none, .None, m, grid).is_none()
+    // A wheel event with no movement is not a scroll.
+    assert pointer_to_vt(.Wheel { dx: 0.0f32, dy: 0.0f32, precise: false }, 8.0f32, 8.0f32, none, .None, m, grid).is_none()
+}
+
+test "bytes_to_impulse distinguishes nothing to send from something to send" {
+    // Nothing encoded means nothing goes to the child: an empty write would
+    // still cost a syscall and a wakeup.
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert bytes_to_impulse(move empty) is .None
+
+    let one: std.bytes.Bytes = std.bytes.Bytes.new()
+    one.push_bytes(b"a")
+    if bytes_to_impulse(move one) is .Bytes(b) {
+        assert b.len() == 1u64
+    } else {
+        assert false
+    }
+
+    let seq: std.bytes.Bytes = std.bytes.Bytes.new()
+    seq.push_bytes(b"\x1b[A")
+    if bytes_to_impulse(move seq) is .Bytes(b) {
+        assert b.len() == 3u64
+    } else {
+        assert false
+    }
+}
+
