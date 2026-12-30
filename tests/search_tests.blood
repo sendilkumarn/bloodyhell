@@ -452,6 +452,259 @@ test "a scrolling region that moves stops anchoring the rows it pinned" {
     assert s.current == 1u64
 }
 
+/// A 24-row group whose scrolling region ends where the caller says, so the
+/// rows below it are pinned there.
+priv fn region_group(id: u64, clot: u64, region_bottom: u64, rows: [u64]) -> Results {
+    let matches = Vec.new<vt.SearchMatch>()
+    for row in rows {
+        matches.push(vt.SearchMatch { abs_row: row, start_col: 0u64, end_col: 3u64 })
+    }
+    Results {
+        id, generation: 1u64, first: 0u64, evicted: 0u64, cols: 80u64, alt: false,
+        reflow: 0u64, rows: 24u64, region_bottom, clot, matches: move matches,
+    }
+}
+
+test "lifetime_row names a match by what the clot has already dropped" {
+    // The clot only ever grows at the top, so a match keeps its lifetime row
+    // while eviction renumbers its absolute one. That is what lets a
+    // selection survive output arriving underneath it.
+    let fresh: Results = one_group(1u64, 1u64, 0u64, 80u64, [2u64, 5u64])
+    assert fresh.lifetime_row(0u64) == 2u64
+    assert fresh.lifetime_row(1u64) == 5u64
+
+    let evicted: Results = one_group(1u64, 1u64, 100u64, 80u64, [2u64, 5u64])
+    assert evicted.lifetime_row(0u64) == 102u64
+    assert evicted.lifetime_row(1u64) == 105u64
+
+    // It wraps rather than trapping, because the counter is the emulator's
+    // and nothing here may decide the pane has had too much output.
+    let huge: Results = one_group(1u64, 1u64, 18_446_744_073_709_551_615u64, 80u64, [2u64])
+    assert huge.lifetime_row(0u64) == 1u64
+}
+
+test "has_pinned_rows and pinned_row find the rows a region leaves behind" {
+    // A region covering the whole screen pins nothing: every row scrolls.
+    let whole: Results = region_group(1u64, 0u64, 23u64, [2u64, 20u64])
+    assert !whole.has_pinned_rows()
+    assert whole.pinned_row(0u64).is_none()
+    assert whole.pinned_row(1u64).is_none()
+
+    // A region ending above the last row pins what is under it -- a status
+    // line, typically. With 30 rows of clot and the region ending at 20,
+    // rows 0..20 of the screen scroll and 21..23 do not.
+    let partial: Results = region_group(1u64, 30u64, 20u64, [25u64, 52u64])
+    assert partial.has_pinned_rows()
+    // An absolute row inside the scrolling part is named by its lifetime row.
+    assert partial.pinned_row(0u64).is_none()
+    // One below the region is named by the screen row it sits on, which is
+    // what stays put while the region scrolls beneath it.
+    assert partial.pinned_row(1u64) == .Some(22u64)
+
+    // The boundary itself belongs to the scrolling part, not the pinned part.
+    let boundary: Results = region_group(1u64, 30u64, 20u64, [50u64, 51u64])
+    assert boundary.pinned_row(0u64).is_none()
+    assert boundary.pinned_row(1u64) == .Some(21u64)
+}
+
+test "duplicates_before counts the matches sharing one cell before this one" {
+    // Searching for one scalar of a grapheme can match the same cell twice.
+    // Nothing but the order tells those apart, so the count has to be exact.
+    let matches = Vec.new<vt.SearchMatch>()
+    matches.push(vt.SearchMatch { abs_row: 5u64, start_col: 3u64, end_col: 4u64 })
+    matches.push(vt.SearchMatch { abs_row: 5u64, start_col: 3u64, end_col: 4u64 })
+    matches.push(vt.SearchMatch { abs_row: 5u64, start_col: 3u64, end_col: 4u64 })
+    matches.push(vt.SearchMatch { abs_row: 5u64, start_col: 9u64, end_col: 10u64 })
+    matches.push(vt.SearchMatch { abs_row: 6u64, start_col: 3u64, end_col: 4u64 })
+    let g: Results = Results {
+        id: 1u64, generation: 1u64, first: 0u64, evicted: 0u64, cols: 80u64,
+        alt: false, reflow: 0u64, rows: 24u64, region_bottom: 23u64, clot: 0u64,
+        matches: move matches,
+    }
+
+    assert g.duplicates_before(0u64) == 0u64
+    assert g.duplicates_before(1u64) == 1u64
+    assert g.duplicates_before(2u64) == 2u64
+    // A different column on the same row starts the count again.
+    assert g.duplicates_before(3u64) == 0u64
+    // So does the same column on a different row.
+    assert g.duplicates_before(4u64) == 0u64
+}
+
+test "is_current refuses coordinates taken from a screen that has moved on" {
+    let g: Results = one_group(1u64, 7u64, 0u64, 80u64, [2u64])
+    assert g.is_current(7u64)
+    // One generation on, the rows describe text that has since been
+    // overwritten; painting them would highlight whatever took those cells.
+    assert !g.is_current(8u64)
+    assert !g.is_current(6u64)
+    assert !g.is_current(0u64)
+}
+
+test "the shape helpers read the screen that is actually showing" {
+    let t: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    assert screen_rows(t) == 24u64
+    // vt keeps the region at the last row until DECSTBM narrows it.
+    assert region_bottom(t) == 23u64
+    assert evicted_rows(t) == 0u64
+    let gen0: u64 = reflow_gen(t)
+
+    // A narrowed region, then put back.
+    t.feed_str("\x1b[1;20r")
+    assert region_bottom(t) == 19u64
+    t.feed_str("\x1b[r")
+    assert region_bottom(t) == 23u64
+
+    // A rewrapping resize advances the reflow generation, which is what says
+    // old row numbers mean nothing now even when width and eviction look
+    // unchanged.
+    t.resize(24u64, 40u64)
+    assert reflow_gen(t) != gen0
+
+    // The alternate screen is read from its own fields, which is the whole
+    // reason these three helpers exist rather than reading `Terminal.size`
+    // and the primary screen directly.
+    let alt: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    alt.feed_str("\x1b[?1049h")
+    assert alt.is_alt_screen()
+    assert region_bottom(alt) == 23u64
+    assert screen_rows(alt) == 24u64
+    assert evicted_rows(alt) == 0u64
+
+    // A region narrowed while the alternate screen is up is still narrow
+    // after switching back, which is worth knowing and is not a bug: margins
+    // are not part of what `?1049` saves and restores, and xterm behaves the
+    // same way. It is why a well-behaved full-screen program emits `[r` on
+    // the way out.
+    //
+    // For search it means `region_bottom` has to be read live rather than
+    // assumed to be the last row on the primary screen -- a pane whose
+    // `less` exited without resetting really does have rows pinned below a
+    // partial region, and the anchoring has to hold there too.
+    alt.feed_str("\x1b[1;10r")
+    assert region_bottom(alt) == 9u64
+    alt.feed_str("\x1b[?1049l")
+    assert !alt.is_alt_screen()
+    assert region_bottom(alt) == 9u64
+    // Putting it back is what `[r` does.
+    alt.feed_str("\x1b[r")
+    assert region_bottom(alt) == 23u64
+}
+
+test "group_matches_shape carries a scroll across and refuses a rewrap" {
+    let t: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    let s: Search = Search {}
+    s.groups.push(Results {
+        id: 1u64, generation: 1u64, first: 0u64, evicted: 0u64, cols: 80u64,
+        alt: false, reflow: reflow_gen(t), rows: 24u64, region_bottom: 23u64,
+        clot: 0u64, matches: Vec.new<vt.SearchMatch>(),
+    })
+    assert group_matches_shape(s, 1u64, t)
+
+    // A pane with no group of its own is trivially in shape: there is
+    // nothing held for it to be stale.
+    assert group_matches_shape(s, 99u64, t)
+
+    // Scrolling does not change the shape, which is the point -- a scroll
+    // may be carried across a rebuild.
+    let i: u64 = 0u64
+    while i < 40u64 {
+        t.feed_str("row$i\r\n")
+        i += 1u64
+    }
+    t.scroll(.Top)
+    assert group_matches_shape(s, 1u64, t)
+    t.scroll(.Bottom)
+
+    // A width change does.
+    t.resize(24u64, 40u64)
+    assert !group_matches_shape(s, 1u64, t)
+}
+
+test "advance steps and wraps in both directions, and does nothing with no matches" {
+    let empty: Search = Search {}
+    empty.advance(false)
+    assert empty.current == 0u64
+    empty.advance(true)
+    assert empty.current == 0u64
+
+    let s: Search = Search { count: 3u64 }
+    s.advance(false)
+    assert s.current == 1u64
+    s.advance(false)
+    assert s.current == 2u64
+    // Forward off the end wraps to the first.
+    s.advance(false)
+    assert s.current == 0u64
+    // Backward off the front wraps to the last.
+    s.advance(true)
+    assert s.current == 2u64
+    s.advance(true)
+    assert s.current == 1u64
+
+    // A single match stays where it is however far it is stepped.
+    let one: Search = Search { count: 1u64 }
+    one.advance(false)
+    assert one.current == 0u64
+    one.advance(true)
+    assert one.current == 0u64
+}
+
+test "target names the pane and row the selection is on" {
+    let s: Search = Search {}
+    s.groups.push(one_group(7u64, 1u64, 0u64, 80u64, [2u64, 5u64]))
+    let second: Results = one_group(9u64, 1u64, 0u64, 80u64, [11u64])
+    second.first = 2u64
+    s.groups.push(move second)
+    s.count = 3u64
+
+    // The first group owns indices 0 and 1, the second owns 2.
+    s.current = 0u64
+    assert s.target() == .Some((7u64, 2u64))
+    s.current = 1u64
+    assert s.target() == .Some((7u64, 5u64))
+    s.current = 2u64
+    assert s.target() == .Some((9u64, 11u64))
+
+    // An index past the end names nothing rather than the nearest thing.
+    s.current = 3u64
+    assert s.target().is_none()
+    let none: Search = Search {}
+    assert none.target().is_none()
+}
+
+test "reveal scrolls a row into view and says where the bar must go" {
+    let t: vt.Terminal = vt.Terminal.new(10u64, 20u64)
+    let i: u64 = 0u64
+    while i < 60u64 {
+        t.feed_str("row$i\r\n")
+        i += 1u64
+    }
+
+    // The answer is not "did it get there" -- it is what `show_search_result`
+    // assigns to `bar_above`: true when the match sits in the last rows,
+    // where a bar drawn at the bottom would cover the very thing the user
+    // just jumped to.
+    let top: u64 = ichor.perfuse.viewport_top_abs_row(t)
+    assert !reveal(mut t, top + 2u64)
+    assert ichor.perfuse.viewport_top_abs_row(t) == top
+    assert reveal(mut t, top + 9u64)
+    assert reveal(mut t, top + 8u64)
+    assert !reveal(mut t, top + 7u64)
+
+    // A row far above is scrolled to, and lands roughly centred rather than
+    // jammed against an edge -- so the bar can stay where it is.
+    assert !reveal(mut t, 5u64)
+    let after: u64 = ichor.perfuse.viewport_top_abs_row(t)
+    assert 5u64 >= after && 5u64 < after + 10u64
+    assert after < top
+
+    // And back down to the end of the buffer.
+    let _ = reveal(mut t, 58u64)
+    let down: u64 = ichor.perfuse.viewport_top_abs_row(t)
+    assert 58u64 >= down && 58u64 < down + 10u64
+}
+
 namespace ichor.heart
 
 test "search captures input, reveals history, navigates veins and toggles regex and case" {
