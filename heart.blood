@@ -239,6 +239,10 @@ pub struct Body {
     /// Opt-in runtime frame-time and pump-time telemetry HUD (`ICHOR_STATS=1` or `Cmd+Shift+I`).
     pub hud_open: bool = false,
     pub stats: ichor.hud.FrameStats = ichor.hud.FrameStats.new(),
+    /// Resolved marrow config file path for live reload (`Cmd+Shift+,`).
+    pub marrow_path: str = "",
+    /// Set by `Reflex.ReloadMarrow` and flushed by the `run` loop.
+    priv pending_reload: bool = false,
 }
 
 /// Construct initial organism state and draw the first terminal vein.
@@ -405,7 +409,7 @@ pub fn Body.from_veins(
         font_size,
         focused: true,
         serum: serum.clone(),
-        bindings: ichor.pulse.default_bindings(),
+        bindings: ichor.pulse.bindings_for_marrow(marrow),
         metrics,
         window_w: DEFAULT_WINDOW_WIDTH,
         window_h: DEFAULT_WINDOW_HEIGHT,
@@ -1588,6 +1592,12 @@ pub fn run(
         // Hand any link the user clicked to the desktop.
         flush_pending_open(mut b)
 
+        // Live-reload marrow config if requested via Cmd+Shift+,.
+        if b.pending_reload {
+            b.pending_reload = false
+            flush_pending_reload(mut b)
+        }
+
         // Sync host mouse pointer cursor (link hover hand or OSC 22 shape).
         let want_cursor: ui.PointerCursor = b.effective_cursor()
         if want_cursor != b.last_cursor && r.is_open(ui.app.MAIN) {
@@ -2374,6 +2384,9 @@ priv fn handle_reflex(
             b.hud_open = !b.hud_open
             b.needs_redraw = true
         },
+        .ReloadMarrow => {
+            b.pending_reload = true
+        },
     }
 }
 
@@ -2400,6 +2413,63 @@ priv fn draw_hud(b: Body, mut v: ui.View<Signal>, faces: ichor.perfuse.FontFaces
         color: fg,
         font: ui.Font.sized(11.0f32, faces.regular),
     })
+}
+
+/// Apply a newly loaded `Marrow` to a live `Body` without interrupting any
+/// running shell: updates serum + color overrides, palettes, font size,
+/// padding, motion, clipboard/close policy, and custom keybindings.
+pub fn Body.reload_marrow(mut b: Body, move next: ichor.marrow.Marrow) needs { pty.PtySys } {
+    let base_ser: ichor.serum.Serum = ichor.serum.lookup(next.serum) ?? ichor.serum.arterial()
+    let eff_ser: ichor.serum.Serum = ichor.serum.apply_overrides(base_ser, next)
+    let next_pal: vt.Palette = eff_ser.to_palette()
+    let layout_changed: bool = next.font_size != b.marrow.font_size
+        || next.window_padding != b.marrow.window_padding
+        || next.font_family != b.marrow.font_family
+    b.bindings = ichor.pulse.bindings_for_marrow(next)
+    b.font_size = next.font_size
+    b.serum = move eff_ser
+    b.palette = next_pal.clone()
+    b.marrow = move next
+    for i in 0u64..b.panes.len() {
+        b.panes[i].vein.terminal.set_palette(next_pal.clone())
+        let pal: vt.Palette = b.panes[i].vein.terminal.palette.clone()
+        let _ = b.panes[i].cache.sync_and_clear(
+            mut b.panes[i].vein.terminal,
+            pal,
+            b.now_ns,
+            b.marrow.motion.allows_effects(),
+        )
+    }
+    if layout_changed {
+        b.metrics = ichor.perfuse.fallback_cell_metrics(b.font_size)
+        b.metrics_dirty = true
+        resize_all_veins(mut b)
+    }
+    b.needs_redraw = true
+}
+
+priv fn flush_pending_reload(mut b: Body) needs { std.sys.Fs, std.sys.Stdio, pty.PtySys } {
+    if b.marrow_path.is_empty() {
+        notify(mut b, "marrow reload: no config file")
+        return
+    }
+    let loaded: Option<ichor.marrow.ParseResult> = try {
+        .Some(ichor.marrow.load_file(b.marrow_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(res) = move loaded else {
+        notify(mut b, "marrow reload: could not read config")
+        return
+    }
+    if !res.errors.is_empty() {
+        let first = res.errors[0]
+        notify(mut b, "marrow error line ${first.line}: ${first.detail}")
+        return
+    }
+    b.reload_marrow(move res.marrow)
+    notify(mut b, "reloaded marrow")
 }
 
 priv fn draw_new_vein(

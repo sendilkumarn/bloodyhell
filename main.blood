@@ -120,7 +120,7 @@ pub fn load_marrow() -> ichor.marrow.Marrow needs { std.sys.Fs, std.sys.Env, std
 /// Resolve the configured serum name, logging available serums and falling back
 /// to the default `"arterial"` serum when unknown.
 pub fn resolve_serum(m: ichor.marrow.Marrow) -> ichor.serum.Serum needs { std.sys.Stdio } {
-    match ichor.serum.lookup(m.serum) {
+    let base: ichor.serum.Serum = match ichor.serum.lookup(m.serum) {
         .Some(s) => s,
         .None => {
             let bad: str = m.serum
@@ -130,6 +130,7 @@ pub fn resolve_serum(m: ichor.marrow.Marrow) -> ichor.serum.Serum needs { std.sy
             ichor.serum.default_serum()
         },
     }
+    ichor.serum.apply_overrides(base, m)
 }
 
 /// Write `text` to stdout, answering with the exit code the caller should use.
@@ -269,6 +270,7 @@ priv fn launch(mut m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, nam
             body.workspace = name.clone()
             body.quick = name == "quick"
             body.hud_open = (std.sys.Env.var_non_empty("ICHOR_STATS") ?? "") == "1"
+            body.marrow_path = resolve_marrow_path() ?? ""
             ichor.heart.run(move body, dir)
         },
         .Err(e) => {

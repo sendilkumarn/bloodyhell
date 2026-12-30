@@ -33,13 +33,14 @@ pub enum Reflex {
     SelectLastOutput,
     Flush,
     ToggleHud,
+    ReloadMarrow,
 }
 
 /// Whether a reflex should fire again on OS key auto-repeat.
 pub fn Reflex.is_repeatable(r: Reflex) -> bool {
     match r {
         .Dilate | .Constrict | .NextVein | .PrevVein | .MoveVeinLeft | .MoveVeinRight | .ResizePane { .. } | .ScrollPageUp | .ScrollPageDown | .PrevPrompt | .NextPrompt => true,
-        .Split(_) | .ZoomPane | .FocusPane { .. } | .EqualizePanes | .VeinAt(_) | .LastVein | .RecentVein | .SelectAll | .CopyViewport | .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .SelectLastOutput | .Flush | .ToggleHud => false,
+        .Split(_) | .ZoomPane | .FocusPane { .. } | .EqualizePanes | .VeinAt(_) | .LastVein | .RecentVein | .SelectAll | .CopyViewport | .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .SelectLastOutput | .Flush | .ToggleHud | .ReloadMarrow => false,
     }
 }
 
@@ -164,6 +165,127 @@ pub fn default_bindings() -> Vec<Binding> {
     out.push(Binding { key: .Char { ch: 97u32 }, mods: cmd_shift, reflex: .SelectLastOutput }) // Cmd+Shift+A
     out.push(Binding { key: .Char { ch: 107u32 }, mods: cmd, reflex: .Flush })         // Cmd+k
     out.push(Binding { key: .Char { ch: 105u32 }, mods: cmd_shift, reflex: .ToggleHud }) // Cmd+Shift+I
+    out.push(Binding { key: .Char { ch: 44u32 }, mods: cmd_shift, reflex: .ReloadMarrow }) // Cmd+Shift+,
+    out
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 0x41u8 && c <= 0x5Au8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.finish()
+}
+
+/// Parse a reflex action name used in `marrow`'s `bind = chord = action`.
+pub fn parse_reflex_name(name: str) -> Option<Reflex> {
+    match ascii_lower_str(name.trim()) {
+        "aspirate" | "copy" => .Some(.Aspirate),
+        "transfuse" | "paste" => .Some(.Transfuse),
+        "draw" | "new_tab" => .Some(.Draw),
+        "clamp" | "close" => .Some(.Clamp),
+        "split_right" | "split_horizontal" => .Some(.Split(true)),
+        "split_down" | "split_vertical" => .Some(.Split(false)),
+        "zoom_pane" | "zoom" => .Some(.ZoomPane),
+        "next_vein" | "next_tab" => .Some(.NextVein),
+        "prev_vein" | "prev_tab" => .Some(.PrevVein),
+        "recent_vein" => .Some(.RecentVein),
+        "last_vein" => .Some(.LastVein),
+        "select_all" => .Some(.SelectAll),
+        "copy_viewport" => .Some(.CopyViewport),
+        "dilate" | "zoom_in" => .Some(.Dilate),
+        "constrict" | "zoom_out" => .Some(.Constrict),
+        "normalize" | "zoom_reset" => .Some(.Normalize),
+        "scroll_page_up" => .Some(.ScrollPageUp),
+        "scroll_page_down" => .Some(.ScrollPageDown),
+        "scroll_to_top" => .Some(.ScrollToTop),
+        "scroll_to_bottom" => .Some(.ScrollToBottom),
+        "prev_prompt" => .Some(.PrevPrompt),
+        "next_prompt" => .Some(.NextPrompt),
+        "select_last_output" => .Some(.SelectLastOutput),
+        "flush" | "clear_scrollback" => .Some(.Flush),
+        "reload_marrow" | "reload_config" => .Some(.ReloadMarrow),
+        _ => .None,
+    }
+}
+
+/// Parse one `marrow.BindOverride` (`"cmd+shift+r"`, `"reload_marrow"`) into a `Binding`.
+pub fn parse_bind_override(ov: ichor.marrow.BindOverride) -> Option<Binding> {
+    let .Some(reflex) = parse_reflex_name(ov.action) else { return .None }
+    let chord: str = ascii_lower_str(ov.chord.trim())
+    if chord.is_empty() { return .None }
+
+    let mods: ui.Mods = ui.Mods {}
+    let key_part: str = ""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= chord.len() {
+        if i == chord.len() || chord.byte(i) == '+' {
+            let tok: str = chord[start..i].trim()
+            if !tok.is_empty() {
+                if tok == "cmd" || tok == "super" || tok == "meta" {
+                    mods.cmd = true
+                } else if tok == "shift" {
+                    mods.shift = true
+                } else if tok == "opt" || tok == "alt" {
+                    mods.opt = true
+                } else if tok == "ctrl" || tok == "control" {
+                    mods.ctrl = true
+                } else {
+                    key_part = move tok
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if key_part.is_empty() { return .None }
+
+    let key: Option<ui.KeyIn> = match key_part {
+        "enter" | "return" => .Some(.Enter),
+        "tab" => .Some(.Tab),
+        "escape" | "esc" => .Some(.Escape),
+        "backspace" => .Some(.Backspace),
+        "space" => .Some(.Space),
+        "up" => .Some(.Up),
+        "down" => .Some(.Down),
+        "left" => .Some(.Left),
+        "right" => .Some(.Right),
+        "pageup" => .Some(.PageUp),
+        "pagedown" => .Some(.PageDown),
+        "home" => .Some(.Home),
+        "end" => .Some(.End),
+        "plus" => .Some(.Char { ch: 43u32 }),
+        "comma" => .Some(.Char { ch: 44u32 }),
+        _ => if key_part.len() == 1u64 {
+            .Some(.Char { ch: key_part.byte(0u64).to_u32() })
+        } else {
+            .None
+        },
+    }
+    let .Some(k) = key else { return .None }
+    .Some(Binding { key: k, mods, reflex })
+}
+
+/// Build the active binding table from `m.binds` (highest precedence) followed
+/// by `default_bindings()`.
+pub fn bindings_for_marrow(m: ichor.marrow.Marrow) -> Vec<Binding> {
+    let out: Vec<Binding> = Vec.new<Binding>()
+    for ov in m.binds {
+        if parse_bind_override(ov) is .Some(b) {
+            out.push(b)
+        }
+    }
+    for def in default_bindings() {
+        out.push(def)
+    }
     out
 }
 

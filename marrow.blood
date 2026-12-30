@@ -105,6 +105,13 @@ pub const MIN_FONT_SIZE: f32 = 4.0f32
 pub const MAX_FONT_SIZE: f32 = 256.0f32
 pub const MAX_WINDOW_PADDING: f32 = 256.0f32
 
+/// One custom keybinding override (`bind = <chord> = <action>`).
+@derive(Eq, Show)
+pub struct BindOverride {
+    pub chord: str,
+    pub action: str,
+}
+
 /// Application settings for ichor.
 @derive(Eq, Show)
 pub struct Marrow {
@@ -136,6 +143,14 @@ pub struct Marrow {
     /// Who may replace the system clipboard through `OSC 52`. Clipboard *reads*
     /// (`OSC 52;Pc;?`) have no setting: ichor never answers one.
     pub clipboard_write: ClipboardWrite = DEFAULT_CLIPBOARD_WRITE,
+    /// Optional custom keybinding overrides (`bind = <chord> = <action>`).
+    pub binds: Vec<BindOverride> = Vec.new<BindOverride>(),
+    /// Optional per-token hex color overrides applied on top of the active serum.
+    pub color_bg: Option<vt.Rgb> = .None,
+    pub color_fg: Option<vt.Rgb> = .None,
+    pub color_cursor: Option<vt.Rgb> = .None,
+    pub color_selection_bg: Option<vt.Rgb> = .None,
+    pub color_selection_fg: Option<vt.Rgb> = .None,
 }
 
 /// Build a `Marrow` populated with all defaults.
@@ -366,6 +381,36 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
                 .Ok(v) => { m.clipboard_write = v },
                 .Err(e) => { errors.push(e) },
             }
+        } else if norm_key == "bind" {
+            match try setting_bind_override(val_raw, line_no, key_raw) {
+                .Ok(ov) => { m.binds.push(move ov) },
+                .Err(e) => { errors.push(e) },
+            }
+        } else if norm_key == "color_bg" {
+            match try setting_hex_rgb(val_raw, line_no, key_raw) {
+                .Ok(c) => { m.color_bg = .Some(c) },
+                .Err(e) => { errors.push(e) },
+            }
+        } else if norm_key == "color_fg" {
+            match try setting_hex_rgb(val_raw, line_no, key_raw) {
+                .Ok(c) => { m.color_fg = .Some(c) },
+                .Err(e) => { errors.push(e) },
+            }
+        } else if norm_key == "color_cursor" {
+            match try setting_hex_rgb(val_raw, line_no, key_raw) {
+                .Ok(c) => { m.color_cursor = .Some(c) },
+                .Err(e) => { errors.push(e) },
+            }
+        } else if norm_key == "color_selection_bg" {
+            match try setting_hex_rgb(val_raw, line_no, key_raw) {
+                .Ok(c) => { m.color_selection_bg = .Some(c) },
+                .Err(e) => { errors.push(e) },
+            }
+        } else if norm_key == "color_selection_fg" {
+            match try setting_hex_rgb(val_raw, line_no, key_raw) {
+                .Ok(c) => { m.color_selection_fg = .Some(c) },
+                .Err(e) => { errors.push(e) },
+            }
         } else {
             warnings.push(MarrowWarning {
                 line: line_no,
@@ -512,6 +557,16 @@ priv fn normalize_key(key: str) -> str {
     lower.replace("-", "_")
 }
 
+priv fn is_hex_color_at(s: str, at: u64) -> bool {
+    if at + 7u64 > s.len() || s.byte(at) != '#' { return false }
+    let k: u64 = 1u64
+    while k <= 6u64 {
+        if hex_nibble(s.byte(at + k)).is_none() { return false }
+        k += 1u64
+    }
+    at + 7u64 == s.len() || s.byte(at + 7u64) == ' ' || s.byte(at + 7u64) == '\t' || s.byte(at + 7u64) == '#'
+}
+
 priv fn strip_inline_comment(raw: str) -> str {
     let n: u64 = raw.len()
     let i: u64 = 0u64
@@ -535,6 +590,10 @@ priv fn strip_inline_comment(raw: str) -> str {
             }
         } else {
             if b == 0x23u8 {
+                if i > 0u64 && (raw.byte(i - 1u64) == ' ' || raw.byte(i - 1u64) == '\t' || raw.byte(i - 1u64) == '=') && is_hex_color_at(raw, i) {
+                    i += 7u64
+                    continue
+                }
                 return raw[0..i].trim()
             } else if b == 0x22u8 {
                 in_double = true
@@ -568,6 +627,50 @@ priv fn unquote_value(s: str, line: u64, key: str) -> str fails { ParseError } {
         return s[1..(n - 1u64)].clone()
     }
     s.clone()
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 0x30u8 && b <= 0x39u8 { return .Some(b - 0x30u8) }
+    if b >= 0x41u8 && b <= 0x46u8 { return .Some(b - 0x41u8 + 10u8) }
+    if b >= 0x61u8 && b <= 0x66u8 { return .Some(b - 0x61u8 + 10u8) }
+    .None
+}
+
+priv fn setting_hex_rgb(val_raw: str, line: u64, key: str) -> vt.Rgb fails { ParseError } {
+    let s: str = unquote_value(val_raw, line, key)?.trim()
+    let hex: str = if s.len() == 7u64 && s.byte(0u64) == '#' { s[1..7].clone() } else { s.clone() }
+    if hex.len() != 6u64 {
+        fail bad_value(line, key, val_raw, "expected #RRGGBB hex color")
+    }
+    let .Some(r0) = hex_nibble(hex.byte(0u64)) else { fail bad_value(line, key, val_raw, "invalid hex digit") }
+    let .Some(r1) = hex_nibble(hex.byte(1u64)) else { fail bad_value(line, key, val_raw, "invalid hex digit") }
+    let .Some(g0) = hex_nibble(hex.byte(2u64)) else { fail bad_value(line, key, val_raw, "invalid hex digit") }
+    let .Some(g1) = hex_nibble(hex.byte(3u64)) else { fail bad_value(line, key, val_raw, "invalid hex digit") }
+    let .Some(b0) = hex_nibble(hex.byte(4u64)) else { fail bad_value(line, key, val_raw, "invalid hex digit") }
+    let .Some(b1) = hex_nibble(hex.byte(5u64)) else { fail bad_value(line, key, val_raw, "invalid hex digit") }
+    vt.Rgb { r: (r0 << 4u8) | r1, g: (g0 << 4u8) | g1, b: (b0 << 4u8) | b1 }
+}
+
+priv fn setting_bind_override(val_raw: str, line: u64, key: str) -> BindOverride fails { ParseError } {
+    let s: str = unquote_value(val_raw, line, key)?.trim()
+    let eq_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '=' {
+            eq_idx = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(pos) = eq_idx else {
+        fail bad_value(line, key, val_raw, "expected 'chord = action' (e.g. cmd+shift+r = reload_marrow)")
+    }
+    let chord: str = s[0..pos].trim()
+    let action: str = s[(pos + 1u64)..s.len()].trim()
+    if chord.is_empty() || action.is_empty() {
+        fail bad_value(line, key, val_raw, "bind requires both a chord and an action")
+    }
+    BindOverride { chord: move chord, action: move action }
 }
 
 priv fn unescape_double_quoted(inner: str, line: u64, key: str, raw: str) -> str fails { ParseError } {
