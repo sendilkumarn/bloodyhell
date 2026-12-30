@@ -265,6 +265,7 @@ priv fn launch(mut m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, nam
         .Ok(body) => {
             body.workspace = name.clone()
             body.quick = name == "quick"
+            body.hud_open = (std.sys.Env.var_non_empty("ICHOR_STATS") ?? "") == "1"
             ichor.heart.run(move body, dir)
         },
         .Err(e) => {

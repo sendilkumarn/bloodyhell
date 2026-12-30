@@ -32,13 +32,14 @@ pub enum Reflex {
     NextPrompt,
     SelectLastOutput,
     Flush,
+    ToggleHud,
 }
 
 /// Whether a reflex should fire again on OS key auto-repeat.
 pub fn Reflex.is_repeatable(r: Reflex) -> bool {
     match r {
         .Dilate | .Constrict | .NextVein | .PrevVein | .MoveVeinLeft | .MoveVeinRight | .ResizePane { .. } | .ScrollPageUp | .ScrollPageDown | .PrevPrompt | .NextPrompt => true,
-        .Split(_) | .ZoomPane | .FocusPane { .. } | .EqualizePanes | .VeinAt(_) | .LastVein | .RecentVein | .SelectAll | .CopyViewport | .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .SelectLastOutput | .Flush => false,
+        .Split(_) | .ZoomPane | .FocusPane { .. } | .EqualizePanes | .VeinAt(_) | .LastVein | .RecentVein | .SelectAll | .CopyViewport | .Aspirate | .Transfuse | .Draw | .Clamp | .Normalize | .ScrollToTop | .ScrollToBottom | .SelectLastOutput | .Flush | .ToggleHud => false,
     }
 }
 
@@ -162,6 +163,7 @@ pub fn default_bindings() -> Vec<Binding> {
     out.push(Binding { key: .Down, mods: cmd, reflex: .NextPrompt })                   // Cmd+Down
     out.push(Binding { key: .Char { ch: 97u32 }, mods: cmd_shift, reflex: .SelectLastOutput }) // Cmd+Shift+A
     out.push(Binding { key: .Char { ch: 107u32 }, mods: cmd, reflex: .Flush })         // Cmd+k
+    out.push(Binding { key: .Char { ch: 105u32 }, mods: cmd_shift, reflex: .ToggleHud }) // Cmd+Shift+I
     out
 }
 

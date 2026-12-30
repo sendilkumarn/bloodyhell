@@ -1869,3 +1869,30 @@ test "progress and notifications stay with the pane that reported them across a 
         body.clamp_all()
     }
 }
+
+test "ToggleHud reflex toggles runtime telemetry HUD and records pump timing" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { motion: .Still, ..ichor.marrow.Marrow.default() }
+        let t: vt.Terminal = ichor.vein.build_terminal(m, 10u64, 40u64)
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t, .None))
+        let b: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        assert !b.hud_open
+        assert b.stats.total_pumps == 0u64
+        on(mut b, .Pump, mut cmds)
+        assert b.stats.total_pumps == 0u64
+
+        // Toggle HUD open via Cmd+Shift+I reflex.
+        on(mut b, Signal.KeyDown { key: .Char { ch: 105u32 }, mods: ui.Mods { cmd: true, shift: true }, repeat: false }, mut cmds)
+        assert b.hud_open
+        on(mut b, .Pump, mut cmds)
+        assert b.stats.total_pumps == 1u64
+
+        // Toggle HUD closed again.
+        on(mut b, Signal.KeyDown { key: .Char { ch: 105u32 }, mods: ui.Mods { cmd: true, shift: true }, repeat: false }, mut cmds)
+        assert !b.hud_open
+        b.clamp_all()
+    }
+}
