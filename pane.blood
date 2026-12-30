@@ -28,6 +28,8 @@ pub struct Pane {
     pub cursor_failed: bool = false,
     /// When this pane's last command failed, while the flatline cue runs.
     pub flatline_start: Option<u64> = .None,
+    /// Mouse pointer shape requested by the child via `OSC 22`, if any.
+    pub pointer_shape: Option<str> = .None,
 }
 
 /// Build the pane for a freshly spawned vein.

@@ -191,6 +191,10 @@ pub struct Body {
     /// desktop. Opening it means running a program, which the input path
     /// does not do.
     priv pending_open: Option<str> = .None,
+    /// Openable link currently underlined under Cmd+hover, if any.
+    pub hovered_link: Option<ichor.links.LinkHover> = .None,
+    /// Last pointer cursor pushed to the host window, so unchanged frames skip `set_cursor`.
+    priv last_cursor: ui.PointerCursor = .Default,
     priv pending_transfuse_request: bool,
     priv notice: Option<Notice> = .None,
     priv drain_moving: bool = true,
@@ -593,6 +597,32 @@ pub fn Body.has_active_bleed(b: Body) -> bool {
     false
 }
 
+/// Map an `OSC 22` pointer shape name to a host `ui.PointerCursor`.
+pub fn pointer_cursor_for_shape(shape: str) -> ui.PointerCursor {
+    match shape {
+        "pointer" | "hand" | "grab" | "grabbing" => .Pointer,
+        "text" | "vertical-text" | "xterm" => .Text,
+        "ew-resize" | "col-resize" | "e-resize" | "w-resize" => .ResizeEW,
+        "ns-resize" | "row-resize" | "n-resize" | "s-resize" => .ResizeNS,
+        _ => .Default,
+    }
+}
+
+/// Effective mouse pointer cursor for the active window: pointing hand while
+/// hovering an openable link with Cmd held, otherwise the active pane's
+/// `OSC 22` pointer shape if set, otherwise `.Default`.
+pub fn Body.effective_cursor(b: Body) -> ui.PointerCursor {
+    if b.hovered_link.is_some() {
+        return .Pointer
+    }
+    if b.active_vein < b.panes.len() {
+        if b.panes[b.active_vein].pointer_shape is .Some(shape) {
+            return pointer_cursor_for_shape(shape)
+        }
+    }
+    .Default
+}
+
 /// True when any pane on the active tab has a placed Kitty animation that is
 /// currently playing and needs frame-advance ticks.
 priv fn Body.has_running_kitty_animations(b: Body) -> bool {
@@ -855,6 +885,9 @@ pub fn Body.pump_all(
                         any_visual = true
                     }
                 },
+                .PointerShape(shape) => {
+                    b.panes[i].pointer_shape = move shape
+                },
                 .Flatline(_) => {
                     flatlined = true
                 },
@@ -1098,6 +1131,17 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                                 b.image_cache,
                                 pane.id,
                             )
+                            if b.hovered_link is .Some(hl) {
+                                if hl.pane_id == pane.id && hl.end_col > hl.start_col {
+                                    let ux: f32 = opts.origin_x + hl.start_col.to_f32() * opts.metrics.cell_width
+                                    let uy: f32 = opts.origin_y + (hl.row + 1u64).to_f32() * opts.metrics.cell_height - 1.5f32
+                                    let uw: f32 = (hl.end_col - hl.start_col).to_f32() * opts.metrics.cell_width
+                                    let _ = v.paint_rect(ui.PaintRect {
+                                        at: ui.Rect { x: ux, y: uy, w: uw, h: 1.5f32 },
+                                        fill: fg_ui,
+                                    })
+                                }
+                            }
                             if b.search.open {
                                 v.col("matches", ui.Box.fill()) { mut v =>
                                     ichor.search.highlight(mut v, b.search, pane.id, b.panes[idx].vein.terminal, opts, fg_ui)
@@ -1293,6 +1337,15 @@ pub fn on(
                 b.needs_redraw = true
                 return
             }
+            let next_hover: Option<ichor.links.LinkHover> = if mods.cmd && !b.selecting {
+                link_hover_at_point(b, x, y)
+            } else {
+                .None
+            }
+            if next_hover != b.hovered_link {
+                b.hovered_link = next_hover
+                b.needs_redraw = true
+            }
             dispatch_pointer_move(mut b, x, y, mods, mut cmds)
         },
         .Wheel { dx, dy, precise, x, y, mods } => {
@@ -1305,6 +1358,10 @@ pub fn on(
             b.dragging = .None
             b.pointer.reset()
             b.selecting = false
+            if b.hovered_link.is_some() {
+                b.hovered_link = .None
+                b.needs_redraw = true
+            }
         },
         .FocusChanged(focused) => {
             handle_focus_change(mut b, focused)
@@ -1466,6 +1523,15 @@ pub fn run(
 
         // Hand any link the user clicked to the desktop.
         flush_pending_open(mut b)
+
+        // Sync host mouse pointer cursor (link hover hand or OSC 22 shape).
+        let want_cursor: ui.PointerCursor = b.effective_cursor()
+        if want_cursor != b.last_cursor && r.is_open(ui.app.MAIN) {
+            let _ = r.with_window(ui.app.MAIN) { mut win =>
+                let _ = win.set_cursor(want_cursor)
+            }
+            b.last_cursor = want_cursor
+        }
 
         if b.needs_redraw {
             b.needs_redraw = false
