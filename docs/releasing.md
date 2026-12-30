@@ -156,7 +156,7 @@ produced them. A checksum proves a file did not change in transit; provenance
 proves which build made it. Anyone can check one:
 
 ```sh
-gh attestation verify ichor-0.1.0-linux-x86_64.tar.gz --repo sendilkumarn/bloodyhell
+gh attestation verify ichor-0.1.0-linux-x86_64.tar.gz --repo sendilkumarn/ichor
 ```
 
 The `publish` job needs `id-token: write` to sign and `attestations: write` to

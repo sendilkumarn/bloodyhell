@@ -11,8 +11,8 @@ description: |
 grade: stable
 confinement: classic
 license: MIT
-source-code: https://github.com/sendilkumarn/bloodyhell
-issues: https://github.com/sendilkumarn/bloodyhell/issues
+source-code: https://github.com/sendilkumarn/ichor
+issues: https://github.com/sendilkumarn/ichor/issues
 
 architectures:
   - build-on: amd64

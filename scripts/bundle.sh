@@ -35,7 +35,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>Ichor</string>
   <key>CFBundleDisplayName</key><string>Ichor</string>
-  <key>CFBundleIdentifier</key><string>lol.bloodyhell.ichor</string>
+  <key>CFBundleIdentifier</key><string>io.github.sendilkumarn.ichor</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleExecutable</key><string>ichor</string>
@@ -53,9 +53,9 @@ PLIST
 # build can do; CODESIGN_IDENTITY overrides it once a certificate exists.
 identity=${CODESIGN_IDENTITY:--}
 if command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign "$identity" --identifier lol.bloodyhell.ichor \
+    codesign --force --sign "$identity" --identifier io.github.sendilkumarn.ichor \
         --options runtime --timestamp=none "$app" >/dev/null 2>&1 ||
-        codesign --force --sign "$identity" --identifier lol.bloodyhell.ichor "$app" >/dev/null 2>&1 ||
+        codesign --force --sign "$identity" --identifier io.github.sendilkumarn.ichor "$app" >/dev/null 2>&1 ||
         echo "bundle: codesign failed; the bundle stays unsigned" >&2
     codesign --verify --deep --strict "$app" >/dev/null 2>&1 ||
         echo "bundle: codesign --verify did not pass" >&2

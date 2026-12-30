@@ -4,7 +4,7 @@
 <dict>
   <key>CFBundleName</key><string>Ichor</string>
   <key>CFBundleDisplayName</key><string>Ichor</string>
-  <key>CFBundleIdentifier</key><string>lol.bloodyhell.ichor</string>
+  <key>CFBundleIdentifier</key><string>io.github.sendilkumarn.ichor</string>
   <key>CFBundleVersion</key><string>@VERSION@</string>
   <key>CFBundleShortVersionString</key><string>@VERSION@</string>
   <key>CFBundleExecutable</key><string>ichor</string>

@@ -10,7 +10,7 @@ set -eu
 version=${1:?usage: release-notes.sh <version> <SHA256SUMS.txt>}
 sums=${2:?usage: release-notes.sh <version> <SHA256SUMS.txt>}
 root=$(cd "$(dirname "$0")/.." && pwd)
-repo=${ICHOR_REPO:-sendilkumarn/bloodyhell}
+repo=${ICHOR_REPO:-sendilkumarn/ichor}
 # Homebrew addresses a tap by its repository name minus the homebrew- prefix,
 # so sendilkumarn/homebrew-tap is installed from as sendilkumarn/tap.
 tap_repo=${HOMEBREW_TAP_REPO:-sendilkumarn/homebrew-tap}
