@@ -4,6 +4,22 @@
 
 **A native, GPU-accelerated terminal emulator written from scratch in [Blood](https://github.com/anomalyco/blood).**
 
+[![Test Ichor](https://github.com/sendilkumarn/ichor/actions/workflows/ichor.yml/badge.svg)](https://github.com/sendilkumarn/ichor/actions/workflows/ichor.yml)
+[![Lint CI](https://github.com/sendilkumarn/ichor/actions/workflows/lint.yml/badge.svg)](https://github.com/sendilkumarn/ichor/actions/workflows/lint.yml)
+[![Latest release](https://img.shields.io/github/v/release/sendilkumarn/ichor?label=release)](https://github.com/sendilkumarn/ichor/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Ichor is a whole terminal — VT emulation, splits, tabs, workspaces, shell
+integration, inline images — standing on three Blood packages and nothing else:
+`vt` does the emulation, `pty` runs the child shell, `ui` opens a native GPU
+window. Ichor's own code contains zero `std.Unsafe` and zero raw FFI.
+
+It also looks like nothing else. The palette is a centrifuged blood sample —
+straw plasma over packed-cell maroon, the sixteen ANSI slots named for real heme
+chemistry — and the cursor does not blink on a square wave but beats at 72 bpm
+on a cardiac curve, dicrotic notch included. The reasoning is in
+[DESIGN.md](DESIGN.md).
+
 ![ichor demo](docs/images/ichor-demo.gif)
 
 *Rendered from the shipped values — the `arterial` serum, Menlo at real cell
@@ -15,110 +31,113 @@ metrics, and the 72 bpm systole cursor curve with its dicrotic notch.*
 |---|---|
 | ![three veins open](docs/images/ichor-veins.png) | ![one vein](docs/images/ichor-single-vein.png) |
 
+**Contents** — [Quick start](#quick-start) · [Highlights](#highlights) ·
+[Vocabulary](#vocabulary) · [Marrow](#marrow-configuration) ·
+[Keybindings](#keybindings) · [Command line](#command-line) ·
+[Install](#install) · [Building](#building-from-source) ·
+[Security](#security-policy) · [Layout](#project-layout) · [Docs](#documentation)
+
+> **Inspired by [Ghostty](https://github.com/ghostty-org/ghostty)** by
+> [Mitchell Hashimoto](https://github.com/mitchellh). If you want a
+> battle-tested terminal to rely on every day, use Ghostty. Ichor is an
+> independent implementation written from scratch in Blood: it shares **no
+> source code, assets, configuration format, or branding** with Ghostty — only
+> the open terminal standards (ECMA-48 / DEC VT / xterm, Kitty keyboard &
+> graphics, OSC 7 / 8 / 9 / 22 / 52 / 99 / 133 / 777, Sixel) and the MIT license.
+
+---
+
+## Quick start
+
+```sh
+brew install sendilkumarn/tap/ichor   # or grab a release artifact, below
+ichor                                 # opens a window on the arterial serum
+```
+
+Then, to make it yours:
+
+```sh
+mkdir -p ~/.config/ichor
+printf 'serum = venous\nfont_size = 15\n' > ~/.config/ichor/marrow
+```
+
+Press **`Cmd+Shift+,`** in a running window and the new settings apply without
+interrupting the shells. Nothing else needs configuring: shell integration for
+`zsh`, `bash`, and `fish` is injected automatically, so prompt jumping
+(`Cmd+Up` / `Cmd+Down`), CWD inheritance for new panes, and the `flatline`
+failure cue work on first launch.
+
 ---
 
 ## Highlights
 
-- **Original Blood stack** — `vt` for terminal emulation, `pty` for child shells, `ui` + `ui.app` for native GPU windows. Zero `std.Unsafe` and zero raw FFI in `ichor` itself.
-- **Heme-chemistry serums** — `arterial` (default), `venous`, `plasma`, and `oxide`, plus per-pane dynamic `OSC 4/10/11/12` palette overrides and `#RRGGBB` config overrides.
-- **Restrained cardiac motion** — `systole` cursor beat, `bleed` fresh-output fade, `flush` bell warmth, `clamp` tab underline glide, and `flatline` non-zero exit cue (`motion = full | calm | still`).
-- **Panes, tabs, and workspaces** — nested horizontal/vertical splits, keyboard resize & equalize, pane zoom, tab reordering, named workspaces, macOS Quick Terminal (`Control-Option-Space`), and opt-in `tmux` Circulation recovery.
-- **Automatic shell integration** — out-of-the-box `OSC 133` + `OSC 7` injection for `zsh`, `bash`, and `fish` (prompt jumping, select-last-output, flatline failure cue, CWD inheritance, and busy-pane close confirmation).
-- **Rich terminal protocols** — `OSC 9;4` progress bars in the vein bar, `OSC 9` / `777` / `99` notifications with unread tab badges, `Cmd`+hover link underlining & `Cmd`+click `OSC 8`/URL opening, `OSC 22` pointer shapes, Kitty graphics (including multi-frame animations and `U+10EEEE` placeholders), and DEC Sixel.
-- **Live customization & telemetry** — live `marrow` config reload (`Cmd+Shift+,`), custom `bind` overrides, and an opt-in zero-allocation runtime frame-timing HUD (`Cmd+Shift+I` or `ICHOR_STATS=1`).
+**Original Blood stack.** `vt` for terminal emulation, `pty` for child shells,
+`ui` + `ui.app` for native GPU windows. No `std.Unsafe`, no raw FFI in `ichor`
+itself.
+
+**Heme-chemistry serums.** `arterial` (default), `venous`, `plasma`, and
+`oxide`, plus per-pane dynamic `OSC 4/10/11/12` palette overrides and
+`#RRGGBB` config overrides.
+
+**Restrained cardiac motion.** `systole` cursor beat, `bleed` fresh-output fade,
+`flush` bell warmth, `clamp` tab underline glide, and `flatline` non-zero exit
+cue. All of it obeys `motion = full | calm | still`, and `still` is genuinely
+still.
+
+**Panes, tabs, and workspaces.** Nested horizontal/vertical splits, keyboard
+resize and equalize, pane zoom, tab reordering, named workspaces, macOS Quick
+Terminal (`Control-Option-Space`), and opt-in `tmux` Circulation recovery.
+
+**Automatic shell integration.** `OSC 133` + `OSC 7` injection for `zsh`,
+`bash`, and `fish` — prompt jumping, select-last-output, the flatline failure
+cue, CWD inheritance, and busy-pane close confirmation, with no dotfile edits.
+
+**Rich terminal protocols.** `OSC 9;4` progress bars in the vein bar, `OSC 9` /
+`777` / `99` notifications with unread tab badges, `Cmd`+hover link underlining
+and `Cmd`+click `OSC 8`/URL opening, `OSC 22` pointer shapes, Kitty graphics
+(multi-frame animations and `U+10EEEE` placeholders included), and DEC Sixel.
+
+**Live customization and telemetry.** Live `marrow` reload (`Cmd+Shift+,`),
+custom `bind` overrides, and an opt-in zero-allocation frame-timing HUD
+(`Cmd+Shift+I` or `ICHOR_STATS=1`).
 
 ---
 
-## Inspired by Ghostty
+## Vocabulary
 
-This project was inspired by **[Ghostty](https://github.com/ghostty-org/ghostty)**
-by [Mitchell Hashimoto](https://github.com/mitchellh). If you want a battle-tested
-terminal to rely on every day, use Ghostty.
+Ichor names its parts from the body outward. The words are not decoration —
+they are what the config file, the key actions, and the source tree are called.
 
-`ichor` is an independent implementation written from scratch in Blood. It shares
-**no source code, assets, configuration format, or branding** with Ghostty — only
-the open terminal standards (ECMA-48 / DEC VT / xterm, Kitty keyboard & graphics,
-OSC 7 / 8 / 9 / 22 / 52 / 99 / 133 / 777, Sixel) and the MIT license.
+| Term | Means |
+|---|---|
+| **marrow** | the configuration file — marrow is where blood originates |
+| **serum** | a color theme |
+| **vein** | one pane: one shell in one pseudo-terminal |
+| **clot** | scrollback — congealed history |
+| **pulse** | input — keystrokes as beats |
+| **perfuse** | rendering — perfusion is blood reaching tissue |
+| **heart** | the app loop that pumps every vein |
+| **systole, bleed, flush, clamp, flatline** | the five motions |
+| **draw / clamp** | open a new vein / close one |
+| **aspirate / transfuse** | copy / paste |
+| **dilate / constrict** | grow / shrink the font |
+| **circulation** | opt-in session recovery, `tmux`-backed |
 
----
-
-## Install
-
-### Homebrew (Apple silicon macOS & Linux)
-
-```sh
-brew install sendilkumarn/tap/ichor
-ichor --version
-```
-
-### Release artifacts
-
-Download from the [latest release](https://github.com/sendilkumarn/ichor/releases/latest):
-
-| Platform | Artifact | Notes |
-|---|---|---|
-| macOS (Apple silicon) | `Ichor-<version>-macos-arm64.dmg` / `.zip` | Ad-hoc signed; strip quarantine with `xattr -dr com.apple.quarantine /Applications/Ichor.app` if downloaded via browser |
-| Linux `x86_64` | `ichor-<version>-linux-x86_64.AppImage` / `.tar.gz` | `chmod +x` the AppImage |
-| Linux `arm64` | `ichor-<version>-linux-arm64.AppImage` / `.tar.gz` | `chmod +x` the AppImage |
-
-*(There is no Intel Mac build because Blood does not publish a `macos-x86_64` toolchain.)*
-
-### Native packaging (out of the box)
-
-Each packaging target lives in its own directory under `packaging/`:
-
-| Target | Directory | Quick start |
-|---|---|---|
-| **macOS** (`.app`, `.dmg`, Homebrew) | [`packaging/macos/`](packaging/macos/) | `./packaging/macos/build-app.sh` |
-| **Flatpak** (Freedesktop 24.08) | [`packaging/flatpak/`](packaging/flatpak/) | `flatpak-builder --user --install --force-clean build-flatpak packaging/flatpak/io.github.sendilkumarn.ichor.yml` |
-| **Snap** (`core24`, classic) | [`packaging/snap/`](packaging/snap/) | `snapcraft pack --directory packaging/snap` |
-| **Nix** (flake + derivation + devShell) | [`packaging/nix/`](packaging/nix/) | `nix develop ./packaging/nix` or `nix build ./packaging/nix` |
-
-On Debian/Ubuntu Linux when running the standalone binary, install the host
-windowing and text stack:
-
-```sh
-sudo apt install libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 \
-  libharfbuzz0b libfontconfig1 libfreetype6 libdbus-1-3
-```
+The full lexicon, and the one pun deliberately left out of it, are in
+[DESIGN.md](DESIGN.md#lexicon).
 
 ---
 
-## Building from Source
+## Marrow (configuration)
 
-Requires the [Blood](https://github.com/anomalyco/blood) toolchain (pinned in
-[`.github/blood-toolchain.env`](.github/blood-toolchain.env)). On macOS, keep
-`/usr/bin` ahead of any Swift toolchain `clang` shim so Blood's store sandbox
-accepts `pkg/ui`'s C sources:
-
-```sh
-export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
-./build.sh build --frozen
-./ichor --version
-```
-
-Run tests and lints (headless — no desktop window needed):
-
-```sh
-blood check --frozen
-blood lint
-BLOOD_NO_VERDICT_CACHE=1 blood test --frozen
-```
-
----
-
-## Marrow (Configuration)
-
-Ichor reads a `key = value` configuration file (`marrow`) from the first present
-location:
+Ichor reads a `key = value` file (`marrow`) from the first location present:
 
 1. `$ICHOR_MARROW` / `$ICHOR_CONFIG`
 2. `$XDG_CONFIG_HOME/ichor/marrow`
 3. `$HOME/.config/ichor/marrow`
 
-Reload live at any time with **`Cmd+Shift+,`** without interrupting running shells.
-
-### Example `marrow`
+Unknown keys are collected as warnings rather than refused, so a marrow written
+for a newer build still boots. Reload live with **`Cmd+Shift+,`**.
 
 ```ini
 # Appearance
@@ -144,13 +163,26 @@ confirm_on_close = true
 clipboard_write = focused     # deny | focused | allow
 shell_integration = true      # auto-inject OSC 133 + OSC 7 for zsh/bash/fish
 
+# The child process
+# shell = /bin/zsh
+# shell_args = -l
+
+# Circulation (session recovery) — both are off by default
+# save_session = true         # restore each tab's clot text on relaunch
+# tmux_path = /opt/homebrew/bin/tmux   # back veins with tmux, surviving a quit
+
 # Custom keybinding overrides (highest precedence)
 # bind = cmd+shift+r = reload_marrow
 ```
 
+Session recovery needs a plain interactive shell: leave `shell_args` empty or
+set it to `-l`, otherwise Ichor says so and opens an independent shell.
+
 ---
 
 ## Keybindings
+
+`Cmd` is `ui`'s super modifier — Command on macOS, Super on Linux.
 
 | Shortcut | Action |
 |---|---|
@@ -173,14 +205,121 @@ shell_integration = true      # auto-inject OSC 133 + OSC 7 for zsh/bash/fish
 | `Cmd+Shift+,` | Live-reload `marrow` configuration |
 | `Cmd+Shift+I` | Toggle runtime frame-timing telemetry HUD |
 | `Cmd+click` (`Cmd+hover` underlines) | Open `OSC 8` hyperlink or URL (`http`/`https`/`mailto`/`ftp`) |
-| `Control-Option-Space` | Summon / hide macOS Quick Terminal (`./ichor --quick`) |
+| `Control-Option-Space` | Summon / hide macOS Quick Terminal (`ichor --quick`) |
+
+Any of these can be overridden with `bind = <chord> = <action>` in marrow.
 
 ---
 
-## Security Policy
+## Command line
+
+```text
+usage: ichor [OPTIONS]
+
+options:
+  --workspace NAME   open or focus the named workspace (1-40 chars of a-z, 0-9, - or _)
+  --quick            open the floating quick workspace (macOS)
+  --list-workspaces  print the names of saved workspaces, one per line
+  --version, -V      print the version and exit
+  --help, -h         print this message and exit
+
+environment:
+  ICHOR_WORKSPACE    the workspace to open, when --workspace is absent
+  ICHOR_MARROW       path to the marrow settings file, before ICHOR_CONFIG
+
+exit codes:
+  0  clean exit
+  1  failed to spawn the initial shell vein
+  2  failed to open the native desktop window
+```
+
+Two more environment variables are read but not listed by `--help`:
+`ICHOR_CONFIG` (a fallback for `ICHOR_MARROW`) and `ICHOR_STATS=1` (start with
+the frame-timing HUD open).
+
+---
+
+## Install
+
+### Homebrew (Apple silicon macOS & Linux)
+
+```sh
+brew install sendilkumarn/tap/ichor
+ichor --version
+```
+
+A formula, not a cask: Homebrew stopped accepting casks that fail Gatekeeper
+checks, and Ichor is ad-hoc signed without a Developer ID. Formula installs set
+no quarantine flag, so there is no right-click-Open dance.
+
+### Release artifacts
+
+Download from the [latest release](https://github.com/sendilkumarn/ichor/releases/latest).
+Every artifact carries signed build provenance, verifiable with
+`gh attestation verify`.
+
+| Platform | Artifact | Notes |
+|---|---|---|
+| macOS (Apple silicon) | `Ichor-<version>-macos-arm64.dmg` / `.zip` | Ad-hoc signed; strip quarantine with `xattr -dr com.apple.quarantine /Applications/Ichor.app` if downloaded via browser |
+| Linux `x86_64` | `ichor-<version>-linux-x86_64.AppImage` / `.tar.gz` | `chmod +x` the AppImage |
+| Linux `arm64` | `ichor-<version>-linux-arm64.AppImage` / `.tar.gz` | `chmod +x` the AppImage |
+
+*(There is no Intel Mac build because Blood does not publish a `macos-x86_64` toolchain.)*
+
+On Debian/Ubuntu, the standalone binary needs the host windowing and text stack:
+
+```sh
+sudo apt install libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 \
+  libharfbuzz0b libfontconfig1 libfreetype6 libdbus-1-3
+```
+
+### Native packaging (out of the box)
+
+Each packaging target lives in its own directory under `packaging/`:
+
+| Target | Directory | Quick start |
+|---|---|---|
+| **macOS** (`.app`, `.dmg`, Homebrew) | [`packaging/macos/`](packaging/macos/) | `./packaging/macos/build-app.sh` |
+| **Flatpak** (Freedesktop 24.08) | [`packaging/flatpak/`](packaging/flatpak/) | `flatpak-builder --user --install --force-clean build-flatpak packaging/flatpak/io.github.sendilkumarn.ichor.yml` |
+| **Snap** (`core24`, classic) | [`packaging/snap/`](packaging/snap/) | `snapcraft pack --directory packaging/snap` |
+| **Nix** (flake + derivation + devShell) | [`packaging/nix/`](packaging/nix/) | `nix develop ./packaging/nix` or `nix build ./packaging/nix` |
+
+---
+
+## Building from source
+
+Requires the [Blood](https://github.com/anomalyco/blood) toolchain (pinned in
+[`.github/blood-toolchain.env`](.github/blood-toolchain.env)). On macOS, keep
+`/usr/bin` ahead of any Swift toolchain `clang` shim so Blood's store sandbox
+accepts `pkg/ui`'s C sources:
+
+```sh
+export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+./build.sh build --frozen
+./ichor --version
+```
+
+Tests and lints run headless — no desktop window needed:
+
+```sh
+blood check --frozen
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen
+```
+
+`blood check` and `blood test` are expected to be green on every commit; CI runs
+both, plus `actionlint` and `shellcheck` over the workflows and packaging
+scripts. Contributions should keep all four green and respect the rules in
+[AGENTS.md](AGENTS.md) and [SPEC.md](SPEC.md) — in particular: `pkg/vt` is a
+complete emulator and is never reimplemented here, and this package adds no
+`std.Unsafe` or raw FFI.
+
+---
+
+## Security policy
 
 A terminal renders untrusted bytes from remote hosts, build logs, and `cat`ted
-files. Ichor makes two deliberate, tested security refusals:
+files. Ichor makes three deliberate, tested refusals:
 
 1. **Clipboard (`OSC 52` & `OSC 5522`)**
    - **Reads (`OSC 52;Pc;?`) are always refused** with no toggle — a remote
@@ -200,9 +339,24 @@ files. Ichor makes two deliberate, tested security refusals:
    - Only `http://`, `https://`, `mailto:`, and `ftp://` are opened, passed as a
      single direct argument to `/usr/bin/open` or `xdg-open` with no shell.
 
+Saved Circulation transcripts hold display text only: PTY input is never
+persisted, and a saved escape sequence is never interpreted on the next launch.
+
 ---
 
-## Project Layout
+## Performance & diagnostics
+
+- **Microbenchmarks:** `blood bench` — `1.93 GB/s` plain feed, `210 us` full
+  viewport rebuild, `32 ns` idle frame, which is what confirms dirty-word
+  tracking makes a quiet frame free. See
+  [docs/performance.md](docs/performance.md) for what this does and does not
+  cover (GPU submission and on-screen frame time are not yet measured).
+- **Live telemetry:** press `Cmd+Shift+I` or run `ICHOR_STATS=1 ichor` for a
+  64-sample rolling frame/pump latency HUD. Zero overhead when closed.
+
+---
+
+## Project layout
 
 ```text
 package.blood            Package manifest & Blood dependencies
@@ -224,18 +378,26 @@ docs/                    Performance measurements, Quick Terminal, releasing, ic
 
 ---
 
-## Performance & Diagnostics
+## Documentation
 
-- **Microbenchmarks:** `blood bench` (see [docs/performance.md](docs/performance.md) — `1.93 GB/s` plain feed, `210 us` full viewport rebuild, `32 ns` idle frame).
-- **Live runtime telemetry:** press `Cmd+Shift+I` or run `ICHOR_STATS=1 ./ichor` to toggle the 64-sample rolling frame/pump latency HUD (zero overhead when closed).
+| Document | What's in it |
+|---|---|
+| [DESIGN.md](DESIGN.md) | The palette, the motion curves, the lexicon, the mark, the quality floor |
+| [SPEC.md](SPEC.md) | Layer boundaries and the contract of each module |
+| [CHANGELOG.md](CHANGELOG.md) | What shipped, release by release |
+| [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | Open findings, honestly listed |
+| [docs/performance.md](docs/performance.md) | Benchmark method and limits |
+| [docs/quick-terminal.md](docs/quick-terminal.md) | macOS Quick Terminal setup |
+| [docs/releasing.md](docs/releasing.md) | The release process |
 
 ---
 
-## Known Issues & Disclaimer
+## Known issues & disclaimer
 
-See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) for open findings (notably: `clot_lines`
-is a byte budget converted once at width, and on-screen wide CJK/emoji/ligature
-rendering awaits visual verification).
+See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) for open findings — notably that
+`clot_lines` is a byte budget converted once at the configured width (a line
+floor, not a cap), and that on-screen wide CJK, emoji, and ligature rendering
+still awaits visual verification.
 
 `ichor` is an experimental project under active development. Use at your own
 risk.
