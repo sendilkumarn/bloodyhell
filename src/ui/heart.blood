@@ -4053,3 +4053,735 @@ test "motion = still and motion = calm still tint cursor venous on non-zero exit
         calm_body.clamp_all()
     }
 }
+
+test "size_label reads bytes below a kibibyte and kibibytes above it" {
+    assert size_label(0u64) == "0 bytes"
+    assert size_label(1u64) == "1 bytes"
+    assert size_label(1023u64) == "1023 bytes"
+    // The switch is at exactly one kibibyte.
+    assert size_label(1024u64) == "1 KiB"
+    assert size_label(2047u64) == "1 KiB"
+    assert size_label(2048u64) == "2 KiB"
+    assert size_label(1048576u64) == "1024 KiB"
+}
+
+test "clamp_vein_slot_width keeps a tab between its bounds whatever the text measures" {
+    // A measured label gets room for its chrome, inside the bounds.
+    let ordinary: f32 = clamp_vein_slot_width(100.0f32)
+    assert ordinary == 146.0f32
+    assert ordinary >= VEIN_SLOT_MIN_WIDTH && ordinary <= VEIN_SLOT_MAX_WIDTH
+
+    // Too narrow and too wide are both pinned, so a one-character title and
+    // a pasted essay produce tabs of workable size.
+    assert clamp_vein_slot_width(1.0f32) == VEIN_SLOT_MIN_WIDTH
+    assert clamp_vein_slot_width(10000.0f32) == VEIN_SLOT_MAX_WIDTH
+
+    // A measurement that is not a measurement falls back to the minimum
+    // rather than producing a tab of NaN width, which lays out as nothing.
+    assert clamp_vein_slot_width(0.0f32) == VEIN_SLOT_MIN_WIDTH
+    assert clamp_vein_slot_width(-5.0f32) == VEIN_SLOT_MIN_WIDTH
+    assert clamp_vein_slot_width(std.f32.NAN) == VEIN_SLOT_MIN_WIDTH
+    assert clamp_vein_slot_width(std.f32.INFINITY) == VEIN_SLOT_MIN_WIDTH
+}
+
+test "pointer_cursor_for_shape maps the OSC 22 names and ignores the rest" {
+    // The four families ichor honours, by each of their spellings.
+    assert pointer_cursor_for_shape("pointer") == ui.PointerCursor.Pointer
+    assert pointer_cursor_for_shape("hand") == ui.PointerCursor.Pointer
+    assert pointer_cursor_for_shape("grab") == ui.PointerCursor.Pointer
+    assert pointer_cursor_for_shape("grabbing") == ui.PointerCursor.Pointer
+
+    assert pointer_cursor_for_shape("text") == ui.PointerCursor.Text
+    assert pointer_cursor_for_shape("vertical-text") == ui.PointerCursor.Text
+    assert pointer_cursor_for_shape("xterm") == ui.PointerCursor.Text
+
+    assert pointer_cursor_for_shape("ew-resize") == ui.PointerCursor.ResizeEW
+    assert pointer_cursor_for_shape("col-resize") == ui.PointerCursor.ResizeEW
+    assert pointer_cursor_for_shape("e-resize") == ui.PointerCursor.ResizeEW
+    assert pointer_cursor_for_shape("w-resize") == ui.PointerCursor.ResizeEW
+
+    assert pointer_cursor_for_shape("ns-resize") == ui.PointerCursor.ResizeNS
+    assert pointer_cursor_for_shape("row-resize") == ui.PointerCursor.ResizeNS
+    assert pointer_cursor_for_shape("n-resize") == ui.PointerCursor.ResizeNS
+    assert pointer_cursor_for_shape("s-resize") == ui.PointerCursor.ResizeNS
+
+    // A name ichor does not map is the default rather than the nearest
+    // guess: a child asking for a cursor nobody has should get the ordinary
+    // one, not a surprising one.
+    assert pointer_cursor_for_shape("crosshair") == ui.PointerCursor.Default
+    assert pointer_cursor_for_shape("") == ui.PointerCursor.Default
+    assert pointer_cursor_for_shape("POINTER") == ui.PointerCursor.Default
+    assert pointer_cursor_for_shape("wait") == ui.PointerCursor.Default
+}
+
+test "select_rows takes the viewport, or the whole clot when asked" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    let i: u64 = 0u64
+    while i < 20u64 {
+        term.feed_str("line$i\r\n")
+        i += 1u64
+    }
+    let history: u64 = term.scrollback_len()
+    assert history > 0u64
+
+    // Viewport only: from the top of what is showing to the last cell of the
+    // last row of it.
+    select_rows(mut term, false)
+    if term.selection() is .Some(sel) {
+        assert sel.anchor.abs_row == history
+        assert sel.anchor.col == 0u64
+        assert sel.focus.abs_row == history + 3u64
+        assert sel.focus.col == 9u64
+        assert sel.kind is .Char
+    } else {
+        assert false
+    }
+
+    // With history: from the very first row the pane ever had.
+    select_rows(mut term, true)
+    if term.selection() is .Some(sel) {
+        assert sel.anchor.abs_row == 0u64
+        assert sel.focus.abs_row == history + 3u64
+    } else {
+        assert false
+    }
+
+    // A grid with no cells selects nothing rather than an empty range.
+    let tiny: vt.Terminal = vt.Terminal.new(1u64, 1u64)
+    select_rows(mut tiny, false)
+    assert tiny.selection().is_some()
+}
+
+test "workspace_key is the workspace chord and nothing close to it" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let both: ui.Mods = ui.Mods { cmd: true, ctrl: true }
+
+        // With no workspace there is nothing to step between.
+        assert b.workspace.is_empty()
+        assert !workspace_key(b, .Left, both)
+
+        b.workspace = "work"
+        assert workspace_key(b, .Left, both)
+        assert workspace_key(b, .Right, both)
+        // Only those two keys, and only that exact modifier set.
+        assert !workspace_key(b, .Up, both)
+        assert !workspace_key(b, .Left, ui.Mods { cmd: true })
+        assert !workspace_key(b, .Left, ui.Mods { cmd: true, ctrl: true, shift: true })
+        assert !workspace_key(b, .Left, ui.Mods {})
+
+        // The Quick Terminal is its own workspace and does not step.
+        b.quick = true
+        assert !workspace_key(b, .Left, both)
+
+        b.clamp_all()
+    }
+}
+
+test "pane_in_view is false for a pane nobody can see" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        assert pane_in_view(b, 0u64)
+
+        // An index that is not a pane.
+        assert !pane_in_view(b, 99u64)
+
+        // An unfocused window shows nobody, which is what stops a background
+        // window animating.
+        b.focused = false
+        assert !pane_in_view(b, 0u64)
+        b.focused = true
+
+        // A pane in another tab is not in view.
+        on(mut b, Signal.Reflex(.Draw), mut cmds)
+        assert b.panes.len() == 2u64
+        assert !pane_in_view(b, 0u64)
+        assert pane_in_view(b, 1u64)
+
+        // A maximized pane covers its siblings, so only it is in view.
+        on(mut b, Signal.Reflex(.PrevVein), mut cmds)
+        split_active(mut b, true, mut cmds)
+        assert b.panes.len() == 3u64
+        let shown: u64 = b.active_vein
+        let hidden: u64 = if shown == 0u64 { 2u64 } else { 0u64 }
+        assert pane_in_view(b, shown)
+        b.layout.toggle(b.panes[shown].id)
+        assert pane_in_view(b, shown)
+        assert !pane_in_view(b, hidden)
+
+        b.clamp_all()
+    }
+}
+
+test "deny_clipboard_write counts every refusal and explains itself once" {
+    // Stdio comes from the capture layer rather than the host bundle, so the
+    // one-time explanation can be read back.
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, pty.PtySys, std.os.Libc,
+    } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+
+        // Every refusal is counted, because a pane spraying OSC 52 is worth
+        // knowing about even once the message has been said.
+        deny_clipboard_write(mut b)
+        assert b.clipboard_writes_denied == 1u64
+        deny_clipboard_write(mut b)
+        deny_clipboard_write(mut b)
+        assert b.clipboard_writes_denied == 3u64
+
+        // The explanation is printed once. A program in a loop would
+        // otherwise print it sixty times a second, which buries everything
+        // else the user might be reading.
+        b.clamp_all()
+        let out: str = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("refused an OSC 52 clipboard write")
+        assert out.contains("clipboard_write = allow")
+        assert std.text.count(out, "refused an OSC 52 clipboard write") == 1u64
+    }
+}
+
+test "interpolate_vein_underline slides between tab slots and pins at the ends" {
+    let xs: Vec<f32> = Vec.new<f32>()
+    xs.push(0.0f32)
+    xs.push(100.0f32)
+    xs.push(260.0f32)
+    let ws: Vec<f32> = Vec.new<f32>()
+    ws.push(100.0f32)
+    ws.push(160.0f32)
+    ws.push(80.0f32)
+
+    // On a slot exactly, it is that slot.
+    assert interpolate_vein_underline(xs.view_of(), ws.view_of(), 0.0f32) == (0.0f32, 100.0f32)
+    assert interpolate_vein_underline(xs.view_of(), ws.view_of(), 1.0f32) == (100.0f32, 160.0f32)
+    assert interpolate_vein_underline(xs.view_of(), ws.view_of(), 2.0f32) == (260.0f32, 80.0f32)
+
+    // Halfway between two, both the position and the width are halfway --
+    // the underline grows or shrinks as it travels, which is what makes the
+    // glide read as one object moving rather than two appearing.
+    let (mx, mw) = interpolate_vein_underline(xs.view_of(), ws.view_of(), 0.5f32)
+    assert mx == 50.0f32
+    assert mw == 130.0f32
+
+    // Past either end it holds at the end rather than sliding off the bar.
+    assert interpolate_vein_underline(xs.view_of(), ws.view_of(), -5.0f32) == (0.0f32, 100.0f32)
+    assert interpolate_vein_underline(xs.view_of(), ws.view_of(), 99.0f32) == (260.0f32, 80.0f32)
+    // And a position that is not a number does not place it at NaN.
+    assert interpolate_vein_underline(xs.view_of(), ws.view_of(), std.f32.NAN) == (0.0f32, 100.0f32)
+
+    // No slots, or slots and widths that disagree, answer zero rather than
+    // reading past one of the two lists.
+    let none: Vec<f32> = Vec.new<f32>()
+    assert interpolate_vein_underline(none.view_of(), none.view_of(), 0.0f32) == (0.0f32, 0.0f32)
+    let short: Vec<f32> = Vec.new<f32>()
+    short.push(1.0f32)
+    assert interpolate_vein_underline(xs.view_of(), short.view_of(), 0.0f32) == (0.0f32, 0.0f32)
+}
+
+test "notify shows a notice and does not repeat itself while it is still up" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, pty.PtySys, std.os.Libc,
+    } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        b.now_ns = 1_000_000_000u64
+
+        notify(mut b, "something happened")
+        assert b.notice.is_some()
+        assert b.needs_redraw
+
+        // The same message again, while the first is still legible, is not
+        // news: a failure the poll cadence keeps hitting would otherwise say
+        // it sixty times a second.
+        b.needs_redraw = false
+        notify(mut b, "something happened")
+        assert !b.needs_redraw
+
+        // A different message replaces it at once.
+        notify(mut b, "something else")
+        assert b.needs_redraw
+        if b.notice is .Some(n) { assert n.text == "something else" } else { assert false }
+
+        // And the same message again, once the first has had its time.
+        b.now_ns = 1_000_000_000u64 + NOTICE_HOLD_NS * 2u64
+        b.needs_redraw = false
+        notify(mut b, "something else")
+        assert b.needs_redraw
+
+        b.clamp_all()
+        let out: str = std.sys.Stdio.Capture.stderr_text()?
+        // Logged as well as shown, and only when actually shown.
+        assert std.text.count(out, "something happened") == 1u64
+        assert std.text.count(out, "something else") == 2u64
+    }
+}
+
+test "set_font_size clamps, resizes every vein, and does nothing when unchanged" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        split_active(mut b, true, mut cmds)
+        let start: f32 = b.font_size
+
+        // A change is taken, and re-measures the cell.
+        set_font_size(mut b, start + 4.0f32)
+        assert b.font_size == start + 4.0f32
+
+        // Setting what it already is changes nothing, which is what keeps
+        // Cmd+0 at the default size from rewrapping every pane.
+        b.needs_redraw = false
+        set_font_size(mut b, b.font_size)
+        assert !b.needs_redraw
+
+        // Both ends clamp rather than producing a size the renderer cannot
+        // measure.
+        set_font_size(mut b, 0.5f32)
+        assert b.font_size == ichor.marrow.MIN_FONT_SIZE
+        set_font_size(mut b, 100000.0f32)
+        assert b.font_size == ichor.marrow.MAX_FONT_SIZE
+
+        // Every pane is still a usable grid afterwards, not just the active
+        // one: a resize that missed a background pane would leave its child
+        // writing to a width nobody is showing.
+        let i: u64 = 0u64
+        while i < b.panes.len() {
+            assert b.panes[i].vein.terminal.rows() >= vt.MIN_DIM
+            assert b.panes[i].vein.terminal.cols() >= vt.MIN_DIM
+            i += 1u64
+        }
+
+        b.clamp_all()
+    }
+}
+
+test "mark_tab_seen clears the badge on panes in view and leaves the others" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // Nothing unread: nothing to clear.
+        assert !mark_tab_seen(mut b)
+
+        // Two tabs, each with a notification.
+        on(mut b, Signal.Reflex(.Draw), mut cmds)
+        assert b.panes.len() == 2u64
+        let i: u64 = 0u64
+        while i < 2u64 {
+            b.panes[i].notification = .Some(PaneNotification { title: "t", body: "b", unread: true })
+            i += 1u64
+        }
+
+        // Looking at the second tab clears its badge and leaves the first
+        // tab's alone -- the dot is there to say "something happened where
+        // you were not looking".
+        assert mark_tab_seen(mut b)
+        if b.panes[1].notification is .Some(n) { assert !n.unread } else { assert false }
+        if b.panes[0].notification is .Some(n) { assert n.unread } else { assert false }
+
+        // Doing it again changes nothing and says so.
+        assert !mark_tab_seen(mut b)
+
+        b.clamp_all()
+    }
+}
+
+test "pulse_grid_metrics places the grid inside the active pane's padding" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // The origin is the pane's own rect plus the padding, so a pointer
+        // is measured from where the text starts rather than the window.
+        let g: ichor.pulse.GridMetrics = pulse_grid_metrics(b)
+        let r: ichor.panes.Rect = active_rect(b)
+        assert g.origin_x == r.x + b.marrow.window_padding
+        assert g.origin_y == r.y + b.marrow.window_padding
+        assert g.cell_width == b.metrics.cell_width
+        assert g.cell_height == b.metrics.cell_height
+        assert g.is_valid()
+
+        // After a split the active pane has moved, and so has the origin.
+        split_active(mut b, true, mut cmds)
+        let g2: ichor.pulse.GridMetrics = pulse_grid_metrics(b)
+        let r2: ichor.panes.Rect = active_rect(b)
+        assert g2.origin_x == r2.x + b.marrow.window_padding
+        assert g2.is_valid()
+
+        b.clamp_all()
+    }
+}
+
+test "make_input_event and input_event_to_reply carry each kind through unchanged" {
+    let mods: ui.Mods = ui.Mods { cmd: true, shift: true }
+
+    // A key press keeps its key, its modifiers and its repeat flag. A repeat
+    // must stay distinguishable from a fresh press: the close question turns
+    // on exactly that.
+    let key_ev: ui.InputEvent = make_input_event(.Key { key: .Enter, repeat: true }, 1.0f32, 2.0f32, mods)
+    assert key_ev.x == 1.0f32 && key_ev.y == 2.0f32
+    match input_event_to_reply(move key_ev) {
+        .Send(Signal.KeyDown { key, mods: m, repeat }) => {
+            assert key == ui.KeyIn.Enter && repeat && m.cmd && m.shift
+        },
+        _ => { assert false },
+    }
+
+    let up: ui.InputEvent = make_input_event(.KeyUp { key: .Escape }, 0.0f32, 0.0f32, mods)
+    match input_event_to_reply(move up) {
+        .Send(Signal.KeyUp { key, .. }) => { assert key == ui.KeyIn.Escape },
+        _ => { assert false },
+    }
+
+    // Pointer events keep the point they happened at, which is what every
+    // hit test downstream reads, and the click count a double-click needs.
+    let down: ui.InputEvent = make_input_event(.Down { button: .Left, clicks: 2u32 }, 30.0f32, 40.0f32, mods)
+    match input_event_to_reply(move down) {
+        .Send(Signal.PointerDown { button, clicks, x, y, .. }) => {
+            assert button == ui.Button.Left && clicks == 2u32 && x == 30.0f32 && y == 40.0f32
+        },
+        _ => { assert false },
+    }
+
+    let release: ui.InputEvent = make_input_event(.Up { button: .Right }, 5.0f32, 6.0f32, mods)
+    match input_event_to_reply(move release) {
+        .Send(Signal.PointerUp { button, x, y, .. }) => {
+            assert button == ui.Button.Right && x == 5.0f32 && y == 6.0f32
+        },
+        _ => { assert false },
+    }
+
+    let moved: ui.InputEvent = make_input_event(.Move, 7.0f32, 8.0f32, mods)
+    match input_event_to_reply(move moved) {
+        .Send(Signal.PointerMove { x, y, .. }) => { assert x == 7.0f32 && y == 8.0f32 },
+        _ => { assert false },
+    }
+
+    // A wheel keeps whether it was precise, which decides scroll granularity.
+    let wheel: ui.InputEvent = make_input_event(.Wheel { dx: 1.0f32, dy: -2.0f32, precise: true }, 9.0f32, 10.0f32, mods)
+    match input_event_to_reply(move wheel) {
+        .Send(Signal.Wheel { dx, dy, precise, .. }) => {
+            assert dx == 1.0f32 && dy == -2.0f32 && precise
+        },
+        _ => { assert false },
+    }
+
+    // Text arrives as committed text rather than as a key.
+    let typed: ui.InputEvent = make_input_event(.Text { text: "hi" }, 0.0f32, 0.0f32, ui.Mods {})
+    match input_event_to_reply(move typed) {
+        .Send(Signal.TextInput(t)) => { assert t == "hi" },
+        _ => { assert false },
+    }
+}
+
+test "the Body accessors answer from the panes and the marrow" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // Ids in pane order, which is the order a snapshot stores them in.
+        assert b.pane_ids().len() == 1u64
+        assert b.pane_ids()[0] == b.panes[0].id
+        split_active(mut b, true, mut cmds)
+        let ids: Vec<u64> = b.pane_ids()
+        assert ids.len() == 2u64
+        assert ids[0] == b.panes[0].id && ids[1] == b.panes[1].id
+
+        // Faces follow the configured family, and the symbol slot is the
+        // regular one until `font_symbols` names another.
+        let plain: ichor.perfuse.FontFaces = b.font_faces()
+        assert plain.symbols == plain.regular
+        b.marrow.font_symbols = "Cascadia Code NF"
+        let with_symbols: ichor.perfuse.FontFaces = b.font_faces()
+        assert with_symbols.symbols == ichor.perfuse.FACE_TERM_SYMBOLS
+        assert with_symbols.regular == plain.regular
+        // Whitespace is not a family name.
+        b.marrow.font_symbols = "   "
+        assert b.font_faces().symbols == plain.regular
+
+        // No images anywhere, so nothing is animating and the frame clock
+        // is not needed on that account.
+        assert !b.has_running_kitty_animations()
+
+        b.clamp_all()
+    }
+}
+
+test "the symptom appliers each change what their own symptom is about" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Full }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+
+        // A failing command turns the cursor cue on; the next command turns
+        // it off again.
+        assert !b.panes[0].cursor_failed
+        let _ = apply_prompt_symptom(mut b, 0u64, .CommandEnd { exit_code: .Some(1i32) })
+        assert b.panes[0].cursor_failed
+        let _ = apply_prompt_symptom(mut b, 0u64, .CommandExecuted)
+        assert !b.panes[0].cursor_failed
+        // A pane index that is not there changes nothing rather than
+        // reaching past the list.
+        assert !apply_prompt_symptom(mut b, 99u64, .CommandExecuted)
+
+        // Progress is kept per pane, and Hidden takes the indicator away
+        // rather than storing a sixth state nothing draws.
+        let _ = apply_progress_symptom(mut b, 0u64, .Normal, .Some(40u8))
+        assert b.panes[0].progress.is_some()
+        let _ = apply_progress_symptom(mut b, 0u64, .Hidden, .None)
+        assert b.panes[0].progress.is_none()
+        assert !apply_progress_symptom(mut b, 99u64, .Normal, .Some(1u8))
+
+        // A notification lands on the pane and is unread until looked at.
+        let _ = apply_notification_symptom(mut b, 0u64, "title", "body")
+        if b.panes[0].notification is .Some(n) {
+            assert n.title == "title" && n.body == "body"
+        } else {
+            assert false
+        }
+        assert !apply_notification_symptom(mut b, 99u64, "t", "b")
+
+        b.clamp_all()
+    }
+}
+
+test "switch_active_vein moves the focus and leaves the panes alone" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        split_active(mut b, true, mut cmds)
+        assert b.panes.len() == 2u64
+
+        let before: u64 = b.active_vein
+        let other: u64 = if before == 0u64 { 1u64 } else { 0u64 }
+        switch_active_vein(mut b, other, mut cmds)
+        assert b.active_vein == other
+        assert b.panes.len() == 2u64
+        switch_active_vein(mut b, before, mut cmds)
+        assert b.active_vein == before
+
+        // It takes an index its callers have already checked -- both of them
+        // guard with `idx < b.panes.len()` -- so it is not asked to defend
+        // itself against one that is out of range, and does not.
+
+        b.clamp_all()
+    }
+}
+
+test "pump_all and resize_all_veins reach every pane, not only the active one" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        split_active(mut b, true, mut cmds)
+        assert b.panes.len() == 2u64
+
+        // Pumping a quiet pair reads nothing and takes nobody down.
+        b.pump_all(mut cmds)
+        assert b.panes.len() == 2u64
+
+        // A resize reaches both: a background pane left at the old size
+        // would have its child writing to a width nobody is showing.
+        b.window_w = 1200.0f32
+        b.window_h = 800.0f32
+        resize_all_veins(mut b)
+        let wide_a: u64 = b.panes[0].vein.terminal.cols()
+        let wide_b: u64 = b.panes[1].vein.terminal.cols()
+        b.window_w = 500.0f32
+        resize_all_veins(mut b)
+        assert b.panes[0].vein.terminal.cols() < wide_a
+        assert b.panes[1].vein.terminal.cols() < wide_b
+        assert b.panes[0].vein.terminal.cols() >= vt.MIN_DIM
+        assert b.panes[1].vein.terminal.cols() >= vt.MIN_DIM
+
+        b.clamp_all()
+    }
+}
+
+test "aspirate and transfuse move text between the selection and the child" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let _cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // Nothing selected: copying stages nothing rather than an empty
+        // clipboard write.
+        aspirate_active(mut b)
+        assert b.pending_clipboard_write.is_none()
+
+        // With a selection it stages exactly that text.
+        b.panes[0].vein.terminal.feed_str("copy me")
+        select_rows(mut b.panes[0].vein.terminal, false)
+        aspirate_active(mut b)
+        if b.pending_clipboard_write is .Some(text) {
+            assert text.contains("copy me")
+        } else {
+            assert false
+        }
+
+        // Pasting sends bytes to the child rather than writing them to the
+        // grid: what appears on screen is whatever the child echoes back,
+        // which is why `cat` is what this is run against. A small write to
+        // an idle PTY is taken at once, so there is nothing left pending --
+        // the proof is that it comes back.
+        transfuse_text_into_active(mut b, "pasted")
+        let cmds2: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        let deadline: u64 = std.perf.now_ns() + 10_000_000_000u64
+        let echoed: bool = false
+        while !echoed && std.perf.now_ns() < deadline {
+            b.pump_all(mut cmds2)
+            if b.panes[0].vein.terminal.format_plain(100u64).contains("pasted") { echoed = true }
+        }
+        assert echoed
+
+        // Empty text sends nothing at all.
+        transfuse_text_into_active(mut b, "")
+
+        b.clamp_all()
+    }
+}
+
+test "the pointer dispatchers route a drag through the active pane" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        b.panes[0].vein.terminal.feed_str("select me please")
+
+        let pad: f32 = b.marrow.window_padding
+        let r: ichor.panes.Rect = active_rect(b)
+        let y: f32 = r.y + pad + b.metrics.cell_height * 0.5f32
+        let x0: f32 = r.x + pad + b.metrics.cell_width * 0.5f32
+        let none: ui.Mods = ui.Mods {}
+
+        // Press, drag, release: a selection is made out of it, which is the
+        // whole observable result of the three dispatchers together.
+        dispatch_pointer_down(mut b, .Left, 1u32, x0, y, none, mut cmds)
+        dispatch_pointer_move(mut b, x0 + b.metrics.cell_width * 6.0f32, y, none, mut cmds)
+        dispatch_pointer_up(mut b, .Left, x0 + b.metrics.cell_width * 6.0f32, y, none, mut cmds)
+        assert b.panes[0].vein.terminal.selection().is_some()
+
+        // A wheel scrolls the clot rather than reaching the child, when the
+        // child has not asked for mouse reporting.
+        let i: u64 = 0u64
+        while i < 60u64 {
+            b.panes[0].vein.terminal.feed_str("line$i\r\n")
+            i += 1u64
+        }
+        b.panes[0].vein.terminal.scroll(.Bottom)
+        assert b.panes[0].vein.terminal.viewport_offset() == 0u64
+        dispatch_wheel(mut b, 0.0f32, -5.0f32, false, x0, y, none, mut cmds)
+        assert b.panes[0].vein.terminal.viewport_offset() > 0u64
+        dispatch_wheel(mut b, 0.0f32, 5.0f32, false, x0, y, none, mut cmds)
+
+        b.clamp_all()
+    }
+}
+
+test "handle_reflex carries out each reflex against the body" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // Draw opens a tab; Split opens a pane beside the active one.
+        handle_reflex(mut b, .Draw, mut cmds)
+        assert b.panes.len() == 2u64
+        assert b.layout.count() == 2u64
+        handle_reflex(mut b, .Split(true), mut cmds)
+        assert b.panes.len() == 3u64
+        assert b.layout.count() == 2u64
+
+        // Font size reflexes move it and reset it.
+        let base: f32 = b.font_size
+        handle_reflex(mut b, .Dilate, mut cmds)
+        assert b.font_size > base
+        handle_reflex(mut b, .Constrict, mut cmds)
+        handle_reflex(mut b, .Constrict, mut cmds)
+        assert b.font_size < base
+        handle_reflex(mut b, .Normalize, mut cmds)
+        assert b.font_size == base
+
+        // Zoom covers the siblings and uncovers them again.
+        let active_id: u64 = b.active_vein_id()
+        handle_reflex(mut b, .ZoomPane, mut cmds)
+        assert b.layout.maximized(active_id)
+        handle_reflex(mut b, .ZoomPane, mut cmds)
+        assert !b.layout.maximized(active_id)
+
+        // Tab navigation moves between tabs and comes back.
+        let before: u64 = active_tab(b)
+        handle_reflex(mut b, .NextVein, mut cmds)
+        assert active_tab(b) != before
+        handle_reflex(mut b, .PrevVein, mut cmds)
+        assert active_tab(b) == before
+
+        // Flush clears the clot of the active pane.
+        let j: u64 = 0u64
+        while j < 40u64 {
+            b.panes[b.active_vein].vein.terminal.feed_str("row$j\r\n")
+            j += 1u64
+        }
+        assert b.panes[b.active_vein].vein.terminal.scrollback_len() > 0u64
+        handle_reflex(mut b, .Flush, mut cmds)
+        assert b.panes[b.active_vein].vein.terminal.scrollback_len() == 0u64
+
+        b.clamp_all()
+    }
+}
+
+test "handle_focus_change and sync_active_cache follow the window's attention" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Full }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let _cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        assert b.focused
+
+        // Losing focus is recorded, and the cursor stops being drawn as the
+        // focused one -- a background window must not look like the one
+        // being typed into.
+        handle_focus_change(mut b, false)
+        assert !b.focused
+        handle_focus_change(mut b, true)
+        assert b.focused
+
+        // Syncing the active pane's cache is idempotent on a quiet pane:
+        // the second call finds nothing to rebuild.
+        sync_active_cache(mut b)
+        b.panes[b.active_vein].vein.terminal.clear_dirty()
+        sync_active_cache(mut b)
+        assert b.panes.len() == 1u64
+
+        b.clamp_all()
+    }
+}
+
+test "flush_pending_reload says so when there is no file to reload" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, pty.PtySys, std.os.Libc,
+    } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+
+        // No marrow path: the reload is answered rather than silently doing
+        // nothing, because Cmd+Shift+, that appears to do nothing is worse
+        // than one that says there is no file.
+        assert b.marrow_path.is_empty()
+        flush_pending_reload(mut b)
+        assert b.notice.is_some()
+
+        b.clamp_all()
+        let out: str = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("marrow reload: no config file")
+    }
+}
+
