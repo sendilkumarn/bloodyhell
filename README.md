@@ -396,8 +396,8 @@ docs/                    Performance measurements, Quick Terminal, releasing, ic
 
 ## Known issues & disclaimer
 
-See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) for open findings. The two worth knowing
-before you install:
+See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) for every finding and its status. The
+one worth knowing before you install:
 
 - **`clot_lines` is a byte budget** converted once at the width the pane opened
   at, so a pane later made narrower keeps more rows and one made wider keeps
@@ -406,6 +406,9 @@ before you install:
 Private-use glyphs (powerline, Nerd Fonts) need `font_symbols` set to a family
 that has them; there is no general per-glyph fallback, because `ui` exposes no
 way to ask whether a family covers a code point.
+
+`ichor` is tested at 444 tests with every source file covered; the functions a
+test cannot reach, and why, are listed in [KNOWN-ISSUES.md](KNOWN-ISSUES.md#10-what-is-not-covered-by-a-test-and-why).
 
 `ichor` is an experimental project under active development. Use at your own
 risk.
