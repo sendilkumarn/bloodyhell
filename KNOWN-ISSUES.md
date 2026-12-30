@@ -1,11 +1,29 @@
 # Known issues
 
-Open findings, recorded so they are visible rather than buried. Each says what is
+Findings, recorded so they are visible rather than buried. Each says what is
 established, what is not, and how to pick it up.
+
+| # | Finding | Status |
+|---|---|---|
+| 1 | `clot_lines` is a byte budget, not a line count | addressed by `clot_bytes`; the conversion itself is `vt`'s |
+| 2 | Unreproduced fuzz rejection in key-byte structure | closed |
+| 3 | Flaky PTY spawn tests under sanitizers | addressed |
+| 4 | Mouse selection coordinates | closed, via issue 5 |
+| 5 | Wide glyphs rendered narrower than their cells | fixed, verified on screen |
+| 6 | A soft reset hid a running command from the close question | fixed |
+| 7 | Search marks and rows pinned below a scrolling region | fixed |
+| 8 | The write-order test read a grid two writers share | fixed |
+| 9 | Private-use glyphs need the family naming | addressed by `font_symbols` |
+| 10 | What is not covered by a test, and why | a recorded floor |
+
+Three of these need something `ichor` does not own to close completely: a row
+cap in `vt` (1), a glyph-coverage query in `ui` (9), and a headless window host
+in `ui` (10). Each says so where it is described.
 
 ## 1. `clot_lines` is a byte budget, not a line count
 
-**Status:** real, understood, documented. Not a leak.
+**Status:** addressed by `clot_bytes`, with the part that is `vt`'s still open.
+Never a leak.
 
 `marrow`'s `clot_lines = N` is passed to `vt` as `Scrollback.Lines(N)`, which `vt`
 converts **once** into a byte budget at the configured terminal width. Narrow rows
@@ -110,8 +128,9 @@ what turns a child that never exits into a failure, and it bounds the poll too.
 
 ## 4. Mouse selection: resolved by reading, not by dragging
 
-**Status:** the coordinate question is answered and guarded by a test. What
-remains unverified is rendering, not hit-testing.
+**Status:** closed. The coordinate question was answered and guarded by a test;
+the cell-metrics question it left open was answered by issue 5, and was the
+half that was broken.
 
 The worry was that `point_to_abs_cell` offsets by the window padding but not
 the chrome strip. It does not need to, and the reason is structural rather
