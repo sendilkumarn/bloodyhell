@@ -586,11 +586,29 @@ pub fn Body.has_active_bleed(b: Body) -> bool {
     false
 }
 
-/// True when any animation (Systole, Bleed, Flush, Clamp, or Flatline) currently needs frame ticks.
+/// True when any pane on the active tab has a placed Kitty animation that is
+/// currently playing and needs frame-advance ticks.
+priv fn Body.has_running_kitty_animations(b: Body) -> bool {
+    let tab = active_tab(b)
+    for i in 0u64..b.panes.len() {
+        if b.layout.tab(b.panes[i].id) == tab
+            && ichor.perfuse.has_running_kitty_animations(b.panes[i].vein.terminal)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// True when any animation (Systole, Bleed, Flush, Clamp, Flatline, or Kitty
+/// image playback) currently needs frame ticks.
 /// Always `false` when `marrow.motion == .Still`.
 pub fn Body.has_active_motion(b: Body) -> bool {
     if b.marrow.motion.is_still() {
         return false
+    }
+    if b.has_running_kitty_animations() {
+        return true
     }
     if b.systole_active() {
         return true
@@ -605,7 +623,8 @@ pub fn Body.has_active_motion(b: Body) -> bool {
 }
 
 /// Advance monotonic time to `now_ns`, prune expired Bleed/Flush/Clamp/Flatline animations,
-/// and mark `b.needs_redraw = true` only when visual motion state actually changed.
+/// advance running Kitty image animations, and mark `b.needs_redraw = true` only when visual
+/// motion state actually changed.
 /// Returns `true` when a redraw is needed; guaranteed zero-work `false` under `motion = still`.
 pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
     if now_ns > b.now_ns {
@@ -616,6 +635,15 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
     }
 
     let changed: bool = false
+
+    let active_t = active_tab(b)
+    for i in 0u64..b.panes.len() {
+        if b.layout.tab(b.panes[i].id) == active_t {
+            if b.image_cache.advance_animations(b.panes[i].id, mut b.panes[i].vein.terminal, b.now_ns) {
+                changed = true
+            }
+        }
+    }
 
     if b.marrow.motion.allows_effects() {
         if b.confirm.fading(b.now_ns) {

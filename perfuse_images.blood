@@ -67,12 +67,24 @@ priv struct VeinImageRev {
     last_kitty_rev: u64,
 }
 
+@derive(Copy)
+priv struct AnimClock {
+    vein_id: u64,
+    vt_image_id: u32,
+    frame_num: u32,
+    started_ns: u64,
+}
+
+/// Default per-frame gap when a Kitty animation frame leaves `z` unset (`0 ms`).
+priv const DEFAULT_KITTY_ANIM_GAP_MS: u64 = 40u64
+
 /// Retained GPU image cache owned by `heart.Body`, mapping `(vein_id, vt_image_id)`
 /// to an uploaded `ui.ImageId` and keyed by `vt.Terminal.kitty_revision()` so
 /// unchanged frames perform zero uploads or scans.
 pub struct ImageCache {
     priv entries: Vec<ImageCacheEntry>,
     priv vein_revs: Vec<VeinImageRev>,
+    priv anim_clocks: Vec<AnimClock>,
     priv pending_releases: Vec<ui.ImageId>,
     priv cache_rev: u64,
 }
@@ -82,6 +94,7 @@ pub fn ImageCache.new() -> ImageCache {
     ImageCache {
         entries: Vec.new<ImageCacheEntry>(),
         vein_revs: Vec.new<VeinImageRev>(),
+        anim_clocks: Vec.new<AnimClock>(),
         pending_releases: Vec.new<ui.ImageId>(),
         cache_rev: 0u64,
     }
@@ -178,9 +191,169 @@ pub fn ImageCache.evict_vein(mut c: ImageCache, vein_id: u64) {
     }
     c.vein_revs.truncate(write_r)
 
+    let write_a: u64 = 0u64
+    let a: u64 = 0u64
+    while a < c.anim_clocks.len() {
+        let ac: AnimClock = c.anim_clocks[a]
+        if ac.vein_id != vein_id {
+            c.anim_clocks[write_a] = ac
+            write_a += 1u64
+        }
+        a += 1u64
+    }
+    c.anim_clocks.truncate(write_a)
+
     if changed {
         c.cache_rev = c.cache_rev.wrapping_add(1u64)
     }
+}
+
+/// Return the frame duration in milliseconds for `img`'s active frame when
+/// `img` is a running/loading multi-frame Kitty animation, or `.None` otherwise.
+pub fn active_frame_gap_ms(img: vt.KittyImage) -> Option<u64> {
+    if img.frames.len() == 0u64 {
+        return .None
+    }
+    match img.anim_state {
+        .Stopped => return .None,
+        .Loading | .Running => {},
+    }
+    let gap: i32 = if img.current_frame <= 1u32 {
+        img.root_gap_ms
+    } else {
+        let found: i32 = 0i32
+        let i: u64 = 0u64
+        while i < img.frames.len() {
+            if img.frames[i].number == img.current_frame {
+                found = img.frames[i].gap_ms
+                break
+            }
+            i += 1u64
+        }
+        found
+    }
+    if gap < 0i32 {
+        return .None
+    }
+    if gap == 0i32 {
+        .Some(DEFAULT_KITTY_ANIM_GAP_MS)
+    } else {
+        .Some(gap.to_u64())
+    }
+}
+
+/// O(1) fast-path check for whether `term` has any placed Kitty image with an
+/// active animation that needs frame-advance ticks.
+pub fn has_running_kitty_animations(term: vt.Terminal) -> bool {
+    if term.kitty_revision() == 0u64 || term.sink.kitty.placements.len() == 0u64 {
+        return false
+    }
+    let pi: u64 = 0u64
+    while pi < term.sink.kitty.placements.len() {
+        let pid: u32 = term.sink.kitty.placements[pi].image_id
+        if term.sink.kitty.get_image(pid) is .Some(idx) {
+            if active_frame_gap_ms(term.sink.kitty.images[idx]).is_some() {
+                return true
+            }
+        }
+        pi += 1u64
+    }
+    false
+}
+
+/// Advance any placed Kitty animations in `term` whose active frame gap has
+/// elapsed by `now_ns`. Returns `true` when at least one image advanced its
+/// active frame (which bumps `term.kitty_revision()` so `sync_plan` replaces
+/// the GPU texture on the next draw).
+pub fn ImageCache.advance_animations(
+    mut c: ImageCache,
+    vein_id: u64,
+    mut term: vt.Terminal,
+    now_ns: u64,
+) -> bool {
+    if term.kitty_revision() == 0u64 || term.sink.kitty.placements.len() == 0u64 {
+        return false
+    }
+    let active_ids: Vec<u32> = Vec.new<u32>()
+    let advanced: bool = false
+    let pi: u64 = 0u64
+    while pi < term.sink.kitty.placements.len() {
+        let pid: u32 = term.sink.kitty.placements[pi].image_id
+        if pid != 0u32 && !vec_contains_u32(active_ids.view_of(), pid) {
+            let cur_frame: u32 = 0u32
+            let gap_opt: Option<u64> = .None
+            if term.sink.kitty.get_image(pid) is .Some(idx) {
+                cur_frame = term.sink.kitty.images[idx].current_frame
+                gap_opt = active_frame_gap_ms(term.sink.kitty.images[idx])
+            }
+            if gap_opt is .Some(gap_ms) {
+                active_ids.push(pid)
+                let gap_ns: u64 = gap_ms * 1_000_000u64
+                let found_idx: Option<u64> = .None
+                let ci: u64 = 0u64
+                while ci < c.anim_clocks.len() {
+                    if c.anim_clocks[ci].vein_id == vein_id && c.anim_clocks[ci].vt_image_id == pid {
+                        found_idx = .Some(ci)
+                        break
+                    }
+                    ci += 1u64
+                }
+                match found_idx {
+                    .None => {
+                        c.anim_clocks.push(AnimClock {
+                            vein_id,
+                            vt_image_id: pid,
+                            frame_num: cur_frame,
+                            started_ns: now_ns,
+                        })
+                    },
+                    .Some(ci) => {
+                        let clk: AnimClock = c.anim_clocks[ci]
+                        if clk.frame_num != cur_frame {
+                            c.anim_clocks[ci] = AnimClock {
+                                vein_id,
+                                vt_image_id: pid,
+                                frame_num: cur_frame,
+                                started_ns: now_ns,
+                            }
+                        } else if elapsed_ns_since(now_ns, clk.started_ns) >= gap_ns {
+                            if term.kitty_advance_frame(pid) is .Some(next_frame) {
+                                c.anim_clocks[ci] = AnimClock {
+                                    vein_id,
+                                    vt_image_id: pid,
+                                    frame_num: next_frame,
+                                    started_ns: now_ns,
+                                }
+                                advanced = true
+                            } else {
+                                c.anim_clocks[ci] = AnimClock {
+                                    vein_id,
+                                    vt_image_id: pid,
+                                    frame_num: cur_frame,
+                                    started_ns: now_ns,
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        pi += 1u64
+    }
+
+    // Prune clocks for images on this vein that are no longer running or placed.
+    let write_a: u64 = 0u64
+    let a: u64 = 0u64
+    while a < c.anim_clocks.len() {
+        let ac: AnimClock = c.anim_clocks[a]
+        if ac.vein_id != vein_id || vec_contains_u32(active_ids.view_of(), ac.vt_image_id) {
+            c.anim_clocks[write_a] = ac
+            write_a += 1u64
+        }
+        a += 1u64
+    }
+    c.anim_clocks.truncate(write_a)
+    advanced
 }
 
 /// Pure sync planner: inspect `term.kitty_revision()` and return the exact
@@ -1585,4 +1758,100 @@ test "Kitty Unicode placeholder virtual placement resolves cell runs and suppres
     assert approx_f32(vis[0].full_h, 40.0f32, eps)
     assert approx_f32(vis[0].crop_off_x, 0.0f32, eps)
     assert approx_f32(vis[0].crop_off_y, 0.0f32, eps)
+}
+
+test "Kitty animation playback advances frames, composites sub-frames, and replaces cached GPU texture" {
+    let term: vt.Terminal = vt.Terminal.new(10u64, 40u64)
+    // Root 2x2 solid red image (i=11), placed on screen with a 50 ms frame gap.
+    let red_2x2: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,   255u8, 0u8, 0u8, 255u8,
+        255u8, 0u8, 0u8, 255u8,   255u8, 0u8, 0u8, 255u8,
+    ]
+    let b64_root: str = test_base64_encode(red_2x2)
+    term.feed_str("\x1b_Ga=T,i=11,f=32,s=2,v=2,z=50;$b64_root\x1b\\")
+
+    // Add a 1x1 blue sub-frame (frame 2) at offset (1, 1) composited over base frame 1, gap 50 ms.
+    let blue_1x1: [u8; 4] = [0u8, 0u8, 255u8, 255u8]
+    let b64_f2: str = test_base64_encode(blue_1x1)
+    term.feed_str("\x1b_Ga=f,i=11,f=32,s=1,v=1,x=1,y=1,c=1,z=50;$b64_f2\x1b\\")
+
+    // Before playback starts, animation is Stopped.
+    assert !has_running_kitty_animations(term)
+
+    // Start playback (a=a, s=3 = Running, v=1 = infinite loops).
+    term.feed_str("\x1b_Ga=a,i=11,s=3,v=1;\x1b\\")
+    assert has_running_kitty_animations(term)
+
+    let icache: ImageCache = ImageCache.new()
+    let sink: FakeImageSink = FakeImageSink.new()
+    icache.sync_vein_with(1u64, term, mut sink)
+    assert sink.uploads == 1u64
+    assert sink.replaces == 0u64
+
+    // First tick seeds the animation clock without advancing immediately.
+    let t0: u64 = 1_000_000_000u64
+    assert !icache.advance_animations(1u64, mut term, t0)
+    // Before 50 ms elapses, frame stays on 1.
+    assert !icache.advance_animations(1u64, mut term, t0 + 30_000_000u64)
+    // At 50 ms, frame advances to 2 and ImageCache replaces the GPU texture.
+    assert icache.advance_animations(1u64, mut term, t0 + 50_000_000u64)
+    icache.sync_vein_with(1u64, term, mut sink)
+    assert sink.replaces == 1u64
+
+    // Verify the decoded frame 2 composited the 1x1 blue pixel at (1,1) onto the red root.
+    let .Some(img_idx) = term.sink.kitty.get_image(11u32) else { assert false; return }
+    let img: vt.KittyImage = term.sink.kitty.images[img_idx]
+    assert img.current_frame == 2u32
+    let .Some((w, h, rgba)) = decode_kitty_image_rgba(img) else { assert false; return }
+    assert w == 2u32 && h == 2u32 && rgba.len() == 16u64
+    // Pixel (0, 0) stays red from base frame 1.
+    assert rgba[0] == 255u8 && rgba[1] == 0u8 && rgba[2] == 0u8 && rgba[3] == 255u8
+    // Pixel (1, 1) (index 3 -> byte 12) is now blue from sub-frame 2.
+    assert rgba[12] == 0u8 && rgba[13] == 0u8 && rgba[14] == 255u8 && rgba[15] == 255u8
+}
+
+test "Kitty external transfer media (t=f, t=t, t=s) never read local files or leak existence in replies" {
+    // Regression guard against remote file-existence / file-size probing over SSH:
+    // direct transmission (t=d) is the only accepted media; t=f, t=t, and t=s must
+    // neither load an image nor produce different replies for existing vs missing paths.
+    let existing_b64: str = test_base64_encode(std.bytes.of_str("/etc/hosts").view_of())
+    let missing_b64: str = test_base64_encode(std.bytes.of_str("/nonexistent/ichor-probe-path").view_of())
+
+    let media: [str; 3] = ["f", "t", "s"]
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        let m: str = media[mi]
+        let t_exist: vt.Terminal = vt.Terminal.new(10u64, 40u64)
+        let t_miss: vt.Terminal = vt.Terminal.new(10u64, 40u64)
+
+        t_exist.feed_str("\x1b_Ga=T,t=$m,i=1,f=100;$existing_b64\x1b\\")
+        t_miss.feed_str("\x1b_Ga=T,t=$m,i=1,f=100;$missing_b64\x1b\\")
+
+        assert t_exist.kitty_image_count() == 0u64
+        assert t_miss.kitty_image_count() == 0u64
+
+        let ev_exist: Vec<vt.Event> = Vec.new<vt.Event>()
+        let ev_miss: Vec<vt.Event> = Vec.new<vt.Event>()
+        t_exist.drain_events(mut ev_exist)
+        t_miss.drain_events(mut ev_miss)
+        assert ev_exist.len() == ev_miss.len()
+        let ei: u64 = 0u64
+        while ei < ev_exist.len() {
+            match (ev_exist[ei], ev_miss[ei]) {
+                (.Reply(a), .Reply(b)) => {
+                    let av: [u8] = a.view_of()
+                    let bv: [u8] = b.view_of()
+                    assert av.len() == bv.len()
+                    let bi: u64 = 0u64
+                    while bi < av.len() {
+                        assert av[bi] == bv[bi]
+                        bi += 1u64
+                    }
+                },
+                _ => {},
+            }
+            ei += 1u64
+        }
+        mi += 1u64
+    }
 }
