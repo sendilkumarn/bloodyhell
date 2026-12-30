@@ -17,12 +17,17 @@ test "search edits preserve UTF-8 boundaries and move by scalar" {
     assert s.query.is_empty()
 }
 
+/// A group on a 24-row screen whose scrolling region is the whole of it, so
+/// nothing in it is pinned below a region.
 priv fn one_group(id: u64, generation: u64, evicted: u64, cols: u64, rows: [u64]) -> Results {
     let matches = Vec.new<vt.SearchMatch>()
     for row in rows {
         matches.push(vt.SearchMatch { abs_row: row, start_col: 0u64, end_col: 3u64 })
     }
-    Results { id, generation, first: 0u64, evicted, cols, alt: false, reflow: 0u64, matches: move matches }
+    Results {
+        id, generation, first: 0u64, evicted, cols, alt: false, reflow: 0u64,
+        rows: 24u64, region_bottom: 23u64, clot: 0u64, matches: move matches,
+    }
 }
 
 test "a match that has gone hands the selection to the side you were heading" {
@@ -33,7 +38,10 @@ test "a match that has gone hands the selection to the side you were heading" {
 
     let prior: Vec<u64> = s.group_ids()
     let .Some(m) = s.mark() else { assert false; return }
-    assert m == Mark { id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64, alt: false, reflow: 0u64, dup: 0u64 }
+    assert m == Mark {
+        id: 7u64, lifetime_row: 5u64, start_col: 0u64, cols: 80u64, alt: false,
+        reflow: 0u64, dup: 0u64, rows: 24u64, pinned_row: .None,
+    }
 
     // Still there: an exact restore, and the caller goes on to advance.
     assert s.restore(m, false, prior.view_of())
@@ -92,7 +100,11 @@ test "an evicted clot does not move the match the selection is on" {
     let before = Vec.new<vt.SearchMatch>()
     before.push(vt.SearchMatch { abs_row: 4u64, start_col: 0u64, end_col: 3u64 })
     before.push(vt.SearchMatch { abs_row: 9u64, start_col: 0u64, end_col: 3u64 })
-    s.groups.push(Results { id: 3u64, generation: 1u64, first: 0u64, evicted: 100u64, cols: 80u64, alt: false, reflow: 0u64, matches: move before })
+    s.groups.push(Results {
+        id: 3u64, generation: 1u64, first: 0u64, evicted: 100u64, cols: 80u64,
+        alt: false, reflow: 0u64, rows: 24u64, region_bottom: 23u64, clot: 100u64,
+        matches: move before,
+    })
     s.count = 2u64
     s.current = 1u64
 
@@ -106,7 +118,11 @@ test "an evicted clot does not move the match the selection is on" {
     let after = Vec.new<vt.SearchMatch>()
     after.push(vt.SearchMatch { abs_row: 3u64, start_col: 0u64, end_col: 3u64 })
     s.groups.clear()
-    s.groups.push(Results { id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, cols: 80u64, alt: false, reflow: 0u64, matches: move after })
+    s.groups.push(Results {
+        id: 3u64, generation: 2u64, first: 0u64, evicted: 106u64, cols: 80u64,
+        alt: false, reflow: 0u64, rows: 24u64, region_bottom: 23u64, clot: 100u64,
+        matches: move after,
+    })
     s.count = 1u64
     s.current = 0u64
     assert s.restore(m, false, prior.view_of())
@@ -242,7 +258,7 @@ test "a pane that closed is still placed after a later rescan" {
         s.groups.push(move g)
         s.count += 1u64
     }
-    s.pending_mark = .Some(m)
+    s.pending_mark = .Some(m.clone())
     s.pending_prior = prior.clone()
 
     // Resolved with the kept order, forward reaches C and back reaches A.
@@ -267,7 +283,8 @@ test "a vanished occurrence on a shared cell is placed after the survivors" {
     matches.push(vt.SearchMatch { abs_row: 8u64, start_col: 0u64, end_col: 2u64 })
     s.groups.push(Results {
         id: 4u64, generation: 1u64, first: 0u64, evicted: 0u64,
-        cols: 80u64, alt: false, reflow: 0u64, matches: move matches,
+        cols: 80u64, alt: false, reflow: 0u64, rows: 24u64, region_bottom: 23u64,
+        clot: 0u64, matches: move matches,
     })
     s.count = 3u64
     s.current = 1u64
@@ -283,13 +300,156 @@ test "a vanished occurrence on a shared cell is placed after the survivors" {
     s.groups.clear()
     s.groups.push(Results {
         id: 4u64, generation: 2u64, first: 0u64, evicted: 0u64,
-        cols: 80u64, alt: false, reflow: 0u64, matches: move after,
+        cols: 80u64, alt: false, reflow: 0u64, rows: 24u64, region_bottom: 23u64,
+        clot: 0u64, matches: move after,
     })
     s.count = 2u64
     assert !s.restore(m, false, prior.view_of())
     assert s.current == 1u64
     assert !s.restore(m, true, prior.view_of())
     assert s.current == 0u64
+}
+
+/// A group from a six-row screen whose scrolling region covers its top five
+/// rows, leaving screen row 5 — a status line — pinned below it.
+priv fn pinned_group(generation: u64, clot: u64, at: [u64]) -> Results {
+    let matches = Vec.new<vt.SearchMatch>()
+    for row in at {
+        matches.push(vt.SearchMatch { abs_row: row, start_col: 0u64, end_col: 6u64 })
+    }
+    Results {
+        id: 1u64, generation, first: 0u64, evicted: 0u64, cols: 80u64, alt: false,
+        reflow: 0u64, rows: 6u64, region_bottom: 4u64, clot, matches: move matches,
+    }
+}
+
+test "a match pinned below a scrolling region keeps its place while the region scrolls" {
+    let s = Search {}
+    // One match inside the region on screen row 0, one on the status line.
+    s.groups.push(pinned_group(1u64, 0u64, [0u64, 5u64]))
+    s.count = 2u64
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.pinned_row == .Some(5u64)
+    assert m.lifetime_row == 5u64
+
+    // Four lines are printed inside the region. Each appends a row to the clot
+    // and copies the status line one absolute row down so it stays on screen,
+    // which walks its lifetime row from 5 to 9 without moving it at all.
+    s.groups.clear()
+    s.groups.push(pinned_group(2u64, 4u64, [0u64, 9u64]))
+    s.count = 2u64
+    assert s.groups[0].has_pinned_rows()
+    assert s.groups[0].lifetime_row(1u64) == 9u64
+    assert s.groups[0].pinned_row(1u64) == .Some(5u64)
+
+    // The match is found where it is, so Enter advances off it. Comparing
+    // lifetime rows alone read it as gone and left the selection on it, and
+    // under continuous output Enter kept landing on the same match.
+    assert s.restore(m, false, prior.view_of())
+    assert s.current == 1u64
+}
+
+test "a match inside the scrolling region still follows its lifetime row" {
+    let s = Search {}
+    s.groups.push(pinned_group(1u64, 0u64, [0u64, 5u64]))
+    s.count = 2u64
+    s.current = 0u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    // Inside the region, so named by its lifetime row and nothing else.
+    assert m.pinned_row is .None
+    assert m.lifetime_row == 0u64
+
+    // Four scrolls push it off the top of the region into the clot, which is
+    // exactly what a lifetime row is stable across.
+    s.groups.clear()
+    s.groups.push(pinned_group(2u64, 4u64, [0u64, 9u64]))
+    s.count = 2u64
+    assert s.restore(m, false, prior.view_of())
+    assert s.current == 0u64
+
+    // And when it is gone for real, the selection is placed where it was
+    // rather than matched to the pinned row that outlived it.
+    s.groups.clear()
+    s.groups.push(pinned_group(3u64, 4u64, [9u64]))
+    s.count = 1u64
+    assert !s.restore(m, false, prior.view_of())
+    assert s.current == 0u64
+}
+
+test "two occurrences on one pinned cell are still told apart" {
+    let s = Search {}
+    let matches = Vec.new<vt.SearchMatch>()
+    matches.push(vt.SearchMatch { abs_row: 5u64, start_col: 3u64, end_col: 5u64 })
+    matches.push(vt.SearchMatch { abs_row: 5u64, start_col: 3u64, end_col: 5u64 })
+    let g = pinned_group(1u64, 0u64, [])
+    g.matches = move matches
+    s.groups.push(move g)
+    s.count = 2u64
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.dup == 1u64
+    assert m.pinned_row == .Some(5u64)
+
+    // The region scrolls four times and the pair move down with the row.
+    let after = Vec.new<vt.SearchMatch>()
+    after.push(vt.SearchMatch { abs_row: 9u64, start_col: 3u64, end_col: 5u64 })
+    after.push(vt.SearchMatch { abs_row: 9u64, start_col: 3u64, end_col: 5u64 })
+    let moved = pinned_group(2u64, 4u64, [])
+    moved.matches = move after
+    s.groups.clear()
+    s.groups.push(move moved)
+    s.count = 2u64
+    assert s.restore(m, false, prior.view_of())
+    assert s.current == 1u64
+}
+
+test "a scrolling region that moves stops anchoring the rows it pinned" {
+    let s = Search {}
+    s.groups.push(pinned_group(1u64, 0u64, [0u64, 5u64]))
+    s.count = 2u64
+    s.current = 1u64
+    let prior: Vec<u64> = s.group_ids()
+    let .Some(m) = s.mark() else { assert false; return }
+    assert m.rows == 6u64
+
+    // The program puts the region back to the whole screen. The status line is
+    // free to scroll again, and nothing here saw how much of the scrolling
+    // happened on which side of the change — so a screen row no longer names
+    // it, and the mark is placed rather than matched, as a width change is.
+    s.groups.clear()
+    let reset = pinned_group(2u64, 4u64, [0u64, 9u64])
+    reset.region_bottom = 5u64
+    s.groups.push(move reset)
+    s.count = 2u64
+    assert !s.groups[0].has_pinned_rows()
+    assert s.groups[0].pinned_row(1u64) is .None
+    assert !s.restore(m, false, prior.view_of())
+
+    // A screen that changed height does not anchor it either: `vt` puts the
+    // region back to the full screen on a resize, and a height change on its
+    // own moves neither the width nor the reflow generation.
+    s.groups.clear()
+    let taller = pinned_group(3u64, 4u64, [0u64, 9u64])
+    taller.rows = 8u64
+    taller.region_bottom = 7u64
+    s.groups.push(move taller)
+    s.count = 2u64
+    assert !s.restore(m, false, prior.view_of())
+
+    // A region that narrows is a different matter: `DECSTBM` moves nothing by
+    // itself, so a row pinned below the old region is pinned below the
+    // narrower one too, and the screen row still names it.
+    s.groups.clear()
+    let narrowed = pinned_group(4u64, 4u64, [0u64, 9u64])
+    narrowed.region_bottom = 3u64
+    s.groups.push(move narrowed)
+    s.count = 2u64
+    assert s.restore(m, false, prior.view_of())
+    assert s.current == 1u64
 }
 
 namespace ichor.heart
@@ -454,6 +614,143 @@ test "a selection a rescan chose is shown before it is stepped over" {
         // And the one after that moves on as usual.
         on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
         assert b.search.current != chosen
+        Body.clamp_all(move b)
+    }
+}
+
+/// A pane drawn the way a pager or `top` draws: `DECSTBM` over the top five
+/// of six rows, a status line pinned on the sixth, and a match in each.
+priv fn pinned_status_pane(m: ichor.marrow.Marrow) -> Body needs { pty.PtySys, std.os.Libc } {
+    let veins = Vec.new<ichor.vein.Vein>()
+    let a = ichor.vein.build_terminal(m, 6u64, 32u64)
+    a.feed_str("\x1b[1;5r")
+    a.feed_str("\x1b[6;1Hneedle tail")
+    a.feed_str("\x1b[1;1Hneedle head")
+    veins.push(ichor.vein.Vein.new(move a, .None))
+    Body.from_veins(move veins, m, ichor.serum.arterial())
+}
+
+test "a match on a row pinned below a scrolling region does not repeat on Enter" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m = ichor.marrow.Marrow.default()
+        let b = pinned_status_pane(m)
+        let cmds = ui.Cmds.new<Signal>()
+        let cmd = ui.Mods { cmd: true }
+
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: cmd, repeat: false }, mut cmds)
+        on(mut b, .TextInput("needle"), mut cmds)
+        assert b.search.count == 2u64
+        assert ichor.search.region_bottom(b.panes[0].vein.terminal) == 4u64
+        assert ichor.search.screen_rows(b.panes[0].vein.terminal) == 6u64
+        assert b.search.groups[0].has_pinned_rows()
+
+        // The scan starts on the active pane's last match: the status line.
+        assert b.search.current == 1u64
+        let .Some(tail) = b.search.mark() else { assert false; return }
+        assert tail.pinned_row == .Some(5u64)
+        assert tail.lifetime_row == 5u64
+
+        // Eight lines inside the region, four of which scroll it. Every scroll
+        // appends a row to the clot and copies the status line to a higher
+        // absolute row to leave it on screen, so its lifetime row moves while
+        // the row itself has not.
+        b.panes[0].vein.terminal.feed_str("\r\nf1\r\nf2\r\nf3\r\nf4\r\nf5\r\nf6\r\nf7\r\nf8")
+        assert b.panes[0].vein.terminal.scrollback_len() == 4u64
+
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.search.count == 2u64
+        assert b.search.groups[0].lifetime_row(1u64) == 9u64
+        assert b.search.groups[0].pinned_row(1u64) == .Some(5u64)
+        // Enter found the selected match and moved past it to the one inside
+        // the region, instead of reading it as gone and landing on it again.
+        assert b.search.current == 0u64
+        let .Some(head) = b.search.mark() else { assert false; return }
+        assert head.pinned_row is .None
+        assert head.lifetime_row == 0u64
+
+        // The match inside the region was carried into the clot by those same
+        // scrolls, and its lifetime row is what keeps naming it: four more
+        // scrolls later Enter finds it and moves on to the status line again.
+        b.panes[0].vein.terminal.feed_str("\r\nf9\r\nfa\r\nfb\r\nfc")
+        assert b.panes[0].vein.terminal.scrollback_len() == 8u64
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.search.count == 2u64
+        assert b.search.groups[0].lifetime_row(0u64) == 0u64
+        assert b.search.current == 1u64
+        Body.clamp_all(move b)
+    }
+}
+
+test "putting the scrolling region back leaves search navigation moving on" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m = ichor.marrow.Marrow.default()
+        let b = pinned_status_pane(m)
+        let cmds = ui.Cmds.new<Signal>()
+        let cmd = ui.Mods { cmd: true }
+
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: cmd, repeat: false }, mut cmds)
+        on(mut b, .TextInput("needle"), mut cmds)
+        assert b.search.count == 2u64
+        assert b.search.current == 1u64
+        let .Some(tail) = b.search.mark() else { assert false; return }
+        assert tail.pinned_row == .Some(5u64)
+
+        // `CSI r` puts the region back to the whole screen and `CSI 2 S`
+        // scrolls all of it: the status line is an ordinary row again, moving
+        // into the clot with everything else and keeping its lifetime row.
+        b.panes[0].vein.terminal.feed_str("\x1b[r\x1b[2S")
+        assert b.panes[0].vein.terminal.scrollback_len() == 2u64
+        assert ichor.search.region_bottom(b.panes[0].vein.terminal) == 5u64
+
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.search.count == 2u64
+        assert !b.search.groups[0].has_pinned_rows()
+        assert b.search.groups[0].pinned_row(1u64) is .None
+        assert b.search.current == 0u64
+
+        // And it keeps going round rather than sticking anywhere.
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.search.current == 1u64
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        assert b.search.current == 0u64
+        Body.clamp_all(move b)
+    }
+}
+
+test "a resize under a scrolling region leaves the results describing the new screen" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let m = ichor.marrow.Marrow.default()
+        let b = pinned_status_pane(m)
+        let cmds = ui.Cmds.new<Signal>()
+        let cmd = ui.Mods { cmd: true }
+
+        on(mut b, .KeyDown { key: .Char { ch: 102u32 }, mods: cmd, repeat: false }, mut cmds)
+        on(mut b, .TextInput("needle"), mut cmds)
+        assert b.search.count == 2u64
+        let before_reflow = ichor.search.reflow_gen(b.panes[0].vein.terminal)
+
+        // A resize rewraps every row and resets the region with it, so neither
+        // a lifetime row nor a screen row from before describes anything. The
+        // reflow generation is what says so, before any row is compared.
+        b.panes[0].vein.terminal.resize(4u64, 16u64)
+        assert ichor.search.reflow_gen(b.panes[0].vein.terminal) != before_reflow
+        assert ichor.search.region_bottom(b.panes[0].vein.terminal) == 3u64
+
+        on(mut b, .KeyDown { key: .Enter, mods: ui.Mods {}, repeat: false }, mut cmds)
+        // The results were scanned again at the shape the pane has now, region
+        // included, and the selection is somewhere real in them.
+        assert ichor.search.group_matches_shape(b.search, b.panes[0].id, b.panes[0].vein.terminal)
+        assert b.search.groups[0].cols == 16u64
+        assert b.search.groups[0].rows == 4u64
+        assert b.search.groups[0].region_bottom == 3u64
+        assert b.search.count > 0u64 && b.search.current < b.search.count
+
+        // Nothing is pinned under a region that covers the whole screen, so a
+        // mark taken now is named by its lifetime row alone.
+        let .Some(after) = b.search.mark() else { assert false; return }
+        assert after.pinned_row is .None
+        assert after.cols == 16u64
+        assert after.rows == 4u64
         Body.clamp_all(move b)
     }
 }
