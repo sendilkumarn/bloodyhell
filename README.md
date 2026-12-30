@@ -394,10 +394,19 @@ docs/                    Performance measurements, Quick Terminal, releasing, ic
 
 ## Known issues & disclaimer
 
-See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) for open findings — notably that
-`clot_lines` is a byte budget converted once at the configured width (a line
-floor, not a cap), and that on-screen wide CJK, emoji, and ligature rendering
-still awaits visual verification.
+See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) for open findings. The two worth knowing
+before you install:
+
+- **Wide glyphs render narrower than the cells reserved for them.** A CJK
+  ideograph draws at about 85% of its two columns, a Hangul syllable at about
+  74%, an emoji at about 93%, and everything after it on the row slides left by
+  the difference. Rows of plain text and ligatures are exact; rows containing
+  CJK, Hangul or emoji are not. Measured, root cause found, not yet fixed.
+- **`clot_lines` is a byte budget** converted once at the configured width — a
+  line floor, not a cap.
+
+There is also no font fallback list, so private-use glyphs (powerline, Nerd
+Fonts) render as boxes unless the single configured family covers them.
 
 `ichor` is an experimental project under active development. Use at your own
 risk.
