@@ -239,3 +239,49 @@ following their lifetime rows, duplicate occurrences on one pinned cell, and
 each way a region can move), and three through a real `vt` — a `DECSTBM` status
 line that Enter no longer repeats, `CSI r` plus `CSI S` putting the region back,
 and a resize under one.
+
+## 8. The write-order test reads a grid two writers share
+
+**Status:** open, and deliberately left alone. The test passes; what follows is
+why its one observed failure was not fixed.
+
+`ichor.vein.writes queued behind a backlog reach the child in the order they
+were made` spawns `/bin/cat`, writes 300 numbered lines and then one more, and
+asserts that `mark-0`, `mark-299` and `mark-last` appear in that order in
+`format_plain`. It failed once on CI with `5181 >= 3902` — `mark-last` found
+before `mark-299` — and has not been reproduced since.
+
+What was measured while looking into it:
+
+- **Every marker reaches the grid twice.** `std.text.count` reports exactly 2
+  for each of the three. The line discipline echoes a line as it accepts it, and
+  `cat` writes the same line back after reading it. The assertion compares
+  *first* occurrences, which are the echo copies, so what it mostly checks is
+  that the host echoed in order — not, as its name says, that the child received
+  in order.
+- **The two writers concatenate on a row.** 300 lines plus one arrive as about
+  600 logical lines but leave 484 scrollback rows, because neither writer agrees
+  with the other about where a line ends. At 80 columns a row can therefore
+  overflow, and a marker that straddles the wrap is no longer in the text at
+  all: one run showed `mark-299` with a single copy while `mark-0` and
+  `mark-last` both had two. A substring search then silently compares a position
+  from one stream against a position from the other, which is what a result like
+  `5181 >= 3902` looks like.
+
+So the failure is a property of reading a shared grid for substrings, not
+evidence that the outbox reordered anything. `pty` exposes `echo_state` but no
+way to turn echo off, so the second writer cannot be removed from the test.
+
+**Why it is still the original test.** Three tightenings were tried and each was
+worse. Waiting for both copies of every marker, rather than the first sight of
+one, times out under load. Widening the grid so no row can wrap makes the dump
+large enough that scanning it once per poll starves the ten-second budget.
+Asserting the count of each marker turns a rare ordering failure into a frequent
+count failure. Measured over eight full-suite runs, the original passes eight
+times; the variants failed in most runs. The original is the most reliable
+version of this test that has been written for it.
+
+Closing it properly means not reading the grid: either a child whose output is
+distinguishable from the echo, so one stream can be searched on its own, or an
+assertion against the outbox directly, which is the part of this that ichor
+actually owns. Neither is a patch to the existing test.
