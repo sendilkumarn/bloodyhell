@@ -664,3 +664,199 @@ priv fn scalar_to_str(cp: u32) -> str {
     let _ = b.push_scalar(cp)
     b.into_str_lossy()
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+//
+// The paint pass itself needs a `ui.View`, but the decisions it makes before
+// touching one are pure: what a run's text is trimmed to, what a cell decodes
+// to, and what a colour blends to. Those are what these cover.
+// ---------------------------------------------------------------------------
+
+priv fn test_style(bg_is_default: bool, underline: vt.Underline, strikethrough: bool) -> ResolvedStyle {
+    ResolvedStyle {
+        fg: rgb_to_ui(vt.Rgb.new(227u8, 217u8, 176u8)),
+        bg: rgb_to_ui(vt.Rgb.new(42u8, 10u8, 18u8)),
+        bg_is_default,
+        bold: false,
+        dim: false,
+        italic: false,
+        underline,
+        underline_color: rgb_to_ui(vt.Rgb.new(227u8, 217u8, 176u8)),
+        strikethrough,
+        inverse: false,
+        invisible: false,
+    }
+}
+
+priv fn run_of(text: str) -> std.text.Builder {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str(text)
+    move b
+}
+
+test "a run that paints nothing is trimmed back to its last non-blank cell" {
+    // A row is 80 cells wide whatever is typed on it, so the trailing blanks of
+    // every line reach here. Painting them is a draw call per line for nothing;
+    // dropping too many eats the last character.
+    let plain: ResolvedStyle = test_style(true, .None, false)
+    assert plain.is_noop_blank()
+
+    let out: Vec<StyledRun> = Vec.new<StyledRun>()
+    // "hi" at columns 0..1, blanks out to column 10.
+    flush_run(mut out, 3u64, 0u64, 10u64, plain, run_of("hi        "), true, 2u64, 2u64)
+    assert out.len() == 1u64
+    assert out[0].row == 3u64
+    assert out[0].start_col == 0u64
+    // Trimmed to the last non-blank column, not the end of the run.
+    assert out[0].end_col == 2u64
+    assert out[0].text == "hi"
+    assert out[0].has_text
+
+    // A run of nothing but blanks is dropped whole.
+    let empty: Vec<StyledRun> = Vec.new<StyledRun>()
+    flush_run(mut empty, 0u64, 0u64, 80u64, plain, run_of("                "), false, 0u64, 0u64)
+    assert empty.len() == 0u64
+
+    // So is one whose text all sits before the run starts: nothing of it is
+    // inside [start_col, end_col).
+    let behind: Vec<StyledRun> = Vec.new<StyledRun>()
+    flush_run(mut behind, 0u64, 20u64, 40u64, plain, run_of("    "), true, 15u64, 4u64)
+    assert behind.len() == 0u64
+}
+
+test "a run that paints something keeps every blank it was given" {
+    // The moment a style puts ink in an empty cell -- a background that is not
+    // the default, an underline, a strikethrough -- the trailing blanks are the
+    // only thing drawing it, and trimming them would cut the decoration short.
+    let out: Vec<StyledRun> = Vec.new<StyledRun>()
+
+    let selected: ResolvedStyle = test_style(false, .None, false)
+    assert !selected.is_noop_blank()
+    flush_run(mut out, 0u64, 0u64, 10u64, selected, run_of("hi        "), true, 2u64, 2u64)
+    assert out[0].end_col == 10u64
+    assert out[0].text == "hi        "
+
+    let underlined: ResolvedStyle = test_style(true, .Single, false)
+    assert !underlined.is_noop_blank()
+    flush_run(mut out, 1u64, 0u64, 10u64, underlined, run_of("hi        "), true, 2u64, 2u64)
+    assert out[1].end_col == 10u64
+
+    let struck: ResolvedStyle = test_style(true, .None, true)
+    assert !struck.is_noop_blank()
+    flush_run(mut out, 2u64, 0u64, 10u64, struck, run_of("hi        "), true, 2u64, 2u64)
+    assert out[2].end_col == 10u64
+
+    // An empty run with an inked style is kept too: it is a block of colour.
+    flush_run(mut out, 4u64, 0u64, 80u64, selected, run_of("                "), false, 0u64, 0u64)
+    assert out.len() == 4u64
+    assert out[3].end_col == 80u64
+    assert !out[3].has_text
+}
+
+test "trimming a run counts bytes, not characters, so multi-byte text survives it" {
+    // `last_nonblank_bytes` slices the text and `last_nonblank_end` sets the
+    // column. They are different numbers for anything outside ASCII, and
+    // confusing them would cut a character in half or strand part of one.
+    let plain: ResolvedStyle = test_style(true, .None, false)
+    let out: Vec<StyledRun> = Vec.new<StyledRun>()
+
+    // Three 2-byte characters: 6 bytes across 3 columns, then blanks.
+    flush_run(mut out, 0u64, 0u64, 10u64, plain, run_of("héllo     "), true, 5u64, 6u64)
+    assert out[0].end_col == 5u64
+    assert out[0].text == "héllo"
+
+    // A 3-byte character on its own.
+    let euro: Vec<StyledRun> = Vec.new<StyledRun>()
+    flush_run(mut euro, 0u64, 0u64, 8u64, plain, run_of("\u{20AC}       "), true, 1u64, 3u64)
+    assert euro[0].end_col == 1u64
+    assert euro[0].text == "\u{20AC}"
+
+    // A 4-byte character: one scalar, two columns wide on screen, four bytes.
+    let emoji: Vec<StyledRun> = Vec.new<StyledRun>()
+    flush_run(mut emoji, 0u64, 0u64, 8u64, plain, run_of("\u{1F600}      "), true, 2u64, 4u64)
+    assert emoji[0].end_col == 2u64
+    assert emoji[0].text == "\u{1F600}"
+}
+
+test "every kind of cell that must paint as a blank decodes as one" {
+    // The second half of the pair is "this is blank", and it is what lets a run
+    // be trimmed or skipped. A cell that is really blank but reports otherwise
+    // keeps a whole run alive for nothing.
+    let term: vt.Terminal = vt.Terminal.new(4u64, 12u64)
+    term.feed_str("a b")
+
+    let a: vt.Cell = term.cell(0u64, 0u64)
+    let (a_text, a_blank) = decode_cell_text(term, 0u64, 0u64, a, .Narrow)
+    assert a_text == "a" && !a_blank
+
+    // A space the child actually wrote.
+    let sp: vt.Cell = term.cell(0u64, 1u64)
+    let (sp_text, sp_blank) = decode_cell_text(term, 0u64, 1u64, sp, .Narrow)
+    assert sp_text == " " && sp_blank
+
+    // A cell never written to at all.
+    let untouched: vt.Cell = term.cell(2u64, 5u64)
+    let (u_text, u_blank) = decode_cell_text(term, 2u64, 5u64, untouched, .Narrow)
+    assert u_text == " " && u_blank
+
+    // The trailing half of a wide character: the head already drew both
+    // columns, so this one must not draw the glyph again.
+    let wide: vt.Terminal = vt.Terminal.new(4u64, 12u64)
+    wide.feed_str("\u{4E16}")
+    let head: vt.Cell = wide.cell(0u64, 0u64)
+    let (head_text, head_blank) = decode_cell_text(wide, 0u64, 0u64, head, .Narrow)
+    assert head_text == "\u{4E16}" && !head_blank
+    let (tail_text, tail_blank) = decode_cell_text(wide, 0u64, 0u64, head, .WideHead)
+    assert tail_text == " " && tail_blank
+}
+
+test "blending a colour clamps its alpha and survives a non-finite one" {
+    let packed: vt.Rgb = vt.Rgb.new(42u8, 10u8, 18u8)
+    let fresh: vt.Rgb = vt.Rgb.new(240u8, 67u8, 79u8)
+
+    // The ends are exact: no drift creeping in through the float round trip.
+    assert blend_rgb_srgb(packed, fresh, 0.0f32) == packed
+    assert blend_rgb_srgb(packed, fresh, 1.0f32) == fresh
+
+    // Out of range in either direction is pinned to an end rather than
+    // wrapping a channel round.
+    assert blend_rgb_srgb(packed, fresh, -1.0f32) == packed
+    assert blend_rgb_srgb(packed, fresh, 2.0f32) == fresh
+
+    // A non-finite alpha reads as zero, so a NaN out of a motion curve leaves
+    // the ground colour standing rather than painting an undefined one.
+    assert blend_rgb_srgb(packed, fresh, std.f32.NAN) == packed
+
+    // Halfway rounds rather than truncates: (42 + 240) / 2 is 141 exactly, and
+    // (10 + 67) / 2 is 38.5, which must land on 39 and not 38.
+    let mid: vt.Rgb = blend_rgb_srgb(packed, fresh, 0.5f32)
+    assert mid.r == 141u8
+    assert mid.g == 39u8
+    assert mid.b == 49u8
+
+    // Blending a colour with itself is that colour at every alpha.
+    assert blend_rgb_srgb(fresh, fresh, 0.37f32) == fresh
+}
+
+test "a scalar that is not a character at all renders as the replacement glyph" {
+    // ASCII and each UTF-8 length.
+    assert scalar_to_str(65u32) == "A"
+    assert scalar_to_str(0xE9u32) == "\u{00E9}"
+    assert scalar_to_str(0x20ACu32) == "\u{20AC}"
+    assert scalar_to_str(0x1F600u32) == "\u{1F600}"
+    assert scalar_to_str(0x10FFFFu32) == "\u{10FFFF}"
+
+    // A surrogate or an out-of-range code point is not a character and cannot
+    // be encoded. `push_scalar` refuses it and its result is discarded, but
+    // `into_str_lossy` then yields U+FFFD rather than an empty string, so the
+    // cell shows the replacement glyph: visible, one column wide, and never an
+    // invalid byte sequence handed to the shaper. A cell cannot reach here
+    // holding one -- `vt` decodes the stream -- so this pins the floor under
+    // the renderer rather than a path the terminal takes.
+    assert scalar_to_str(0xD800u32) == "\u{FFFD}"
+    assert scalar_to_str(0xDFFFu32) == "\u{FFFD}"
+    assert scalar_to_str(0x110000u32) == "\u{FFFD}"
+    assert scalar_to_str(0xFFFFFFFFu32) == "\u{FFFD}"
+}
+
