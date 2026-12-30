@@ -237,6 +237,9 @@ priv fn launch(mut m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, nam
     // pinned to where ichor was started before any of them do — and a command
     // that is not a plain interactive shell keeps ichor's directory entirely.
     ichor.circulation.anchor_command(mut m, mut origin, ichor.circulation.read_path_env())
+    m.shell_integration_dir = ichor.shell_integration.stage_if_enabled(m)
+    m.shell_orig_zdotdir = std.sys.Env.var_non_empty("ZDOTDIR") ?? ""
+    m.shell_orig_xdg_data_dirs = std.sys.Env.var_non_empty("XDG_DATA_DIRS") ?? ""
     let live: Vec<u64> = ichor.circulation.live_ids(m)
     let saved: Option<ichor.circulation.Snapshot> = if !dir.is_empty() {
         ichor.circulation.load(dir)

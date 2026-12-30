@@ -1,0 +1,303 @@
+namespace ichor.shell_integration
+
+// Automatic OSC 133 (semantic prompt/command marks) and OSC 7 (working
+// directory) shell integration injection for zsh, bash, and fish.
+//
+// Scripts are staged once at startup under a private state directory and
+// injected via shell-native hooks (ZDOTDIR shim for zsh, --rcfile for bash,
+// XDG_DATA_DIRS vendor_conf.d for fish) without modifying any user dotfile.
+
+/// Supported interactive shells for automatic OSC 133 / OSC 7 injection.
+@derive(Copy, Eq, Hash, Show)
+pub enum ShellKind {
+    Zsh,
+    Bash,
+    Fish,
+}
+
+/// Extract the lowercase-ish basename of `shell` after the last `/`, stripping
+/// a leading `-` used by login-shell argv[0] conventions.
+priv fn shell_basename(shell: str) -> str {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < shell.len() {
+        if shell.byte(i) == '/' {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < shell.len() && shell.byte(start) == '-' {
+        start += 1u64
+    }
+    if start >= shell.len() { "" } else { shell[start..shell.len()].clone() }
+}
+
+/// True when `args` asks the shell to run a one-off command or skip startup
+/// files, in which case shell integration must not be injected.
+priv fn has_non_interactive_arg(args: [str]) -> bool {
+    for arg in args {
+        if arg == "-c"
+            || arg == "-lc"
+            || arg == "--command"
+            || arg == "--norc"
+            || arg == "--noprofile"
+            || arg == "--no-rcs"
+            || arg == "-f"
+            || arg == "-e"
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Detect whether `(shell, args)` is an interactive zsh, bash, or fish session
+/// eligible for automatic shell integration.
+pub fn detect_shell(shell: str, args: [str]) -> Option<ShellKind> {
+    if has_non_interactive_arg(args) {
+        return .None
+    }
+    match shell_basename(shell) {
+        "zsh" => .Some(.Zsh),
+        "bash" => .Some(.Bash),
+        "fish" => .Some(.Fish),
+        _ => .None,
+    }
+}
+
+/// Zsh `.zshenv` shim: restore the user's original ZDOTDIR and source their
+/// real `.zshenv` before zsh proceeds to our `.zshrc`.
+pub fn zsh_zshenv_script() -> str {
+    "# ichor shell integration shim (zshenv)\nif [[ -n \"$${ICHOR_ORIG_ZDOTDIR:-}\" ]]; then\n  [[ -f \"$$ICHOR_ORIG_ZDOTDIR/.zshenv\" ]] && builtin source \"$$ICHOR_ORIG_ZDOTDIR/.zshenv\"\nelif [[ -f \"$${HOME}/.zshenv\" ]]; then\n  builtin source \"$${HOME}/.zshenv\"\nfi\n"
+}
+
+/// Zsh `.zshrc` shim: restore ZDOTDIR, source user's `.zshrc`, and register
+/// OSC 133 (A/C/D) + OSC 7 precmd/preexec hooks.
+pub fn zsh_zshrc_script() -> str {
+    "# ichor shell integration shim (zshrc)\nif [[ -n \"$${ICHOR_ORIG_ZDOTDIR:-}\" ]]; then\n  export ZDOTDIR=\"$$ICHOR_ORIG_ZDOTDIR\"\n  unset ICHOR_ORIG_ZDOTDIR\nelse\n  unset ZDOTDIR\nfi\n_ichor_user_zdot=\"$${ZDOTDIR:-$$HOME}\"\n[[ -f \"$$_ichor_user_zdot/.zshrc\" ]] && builtin source \"$$_ichor_user_zdot/.zshrc\"\nunset _ichor_user_zdot\nif [[ -z \"$${_ICHOR_SHELL_INTEGRATION:-}\" ]]; then\n  _ICHOR_SHELL_INTEGRATION=1\n  _ichor_precmd() {\n    local ec=$$?\n    if [[ -n \"$${_ichor_cmd_running:-}\" ]]; then\n      builtin printf '\\e]133;D;%d\\a' \"$$ec\"\n      _ichor_cmd_running=\n    fi\n    builtin printf '\\e]7;file://%s%s\\a' \"$${HOST:-localhost}\" \"$$PWD\"\n    builtin printf '\\e]133;A\\a'\n  }\n  _ichor_preexec() {\n    _ichor_cmd_running=1\n    builtin printf '\\e]133;C\\a'\n  }\n  autoload -Uz add-zsh-hook\n  add-zsh-hook precmd _ichor_precmd\n  add-zsh-hook preexec _ichor_preexec\nfi\n"
+}
+
+/// Bash `--rcfile` shim: source user's `.bashrc` and register OSC 133 + OSC 7.
+pub fn bash_rc_script() -> str {
+    "# ichor shell integration shim (bash)\n[[ -f /etc/bash.bashrc ]] && source /etc/bash.bashrc\n[[ -f \"$${HOME}/.bashrc\" ]] && source \"$${HOME}/.bashrc\"\nif [[ -z \"$${_ICHOR_SHELL_INTEGRATION:-}\" ]]; then\n  _ICHOR_SHELL_INTEGRATION=1\n  _ichor_cmd_running=\n  _ichor_preexec() {\n    [[ -n \"$${COMP_LINE:-}\" ]] && return\n    [[ \"$$BASH_COMMAND\" == \"$$PROMPT_COMMAND\"* ]] && return\n    if [[ -z \"$$_ichor_cmd_running\" ]]; then\n      _ichor_cmd_running=1\n      printf '\\e]133;C\\a'\n    fi\n  }\n  _ichor_precmd() {\n    local ec=$$?\n    if [[ -n \"$$_ichor_cmd_running\" ]]; then\n      printf '\\e]133;D;%d\\a' \"$$ec\"\n      _ichor_cmd_running=\n    fi\n    printf '\\e]7;file://%s%s\\a' \"$${HOSTNAME:-localhost}\" \"$$PWD\"\n    printf '\\e]133;A\\a'\n  }\n  trap '_ichor_preexec' DEBUG\n  PROMPT_COMMAND=\"_ichor_precmd$${PROMPT_COMMAND:+; $$PROMPT_COMMAND}\"\nfi\n"
+}
+
+/// Fish `vendor_conf.d` shim: emit OSC 133 (A/C/D) + OSC 7 via fish events.
+pub fn fish_conf_script() -> str {
+    "# ichor shell integration shim (fish)\nstatus is-interactive; or exit\nfunction _ichor_prompt --on-event fish_prompt\n  printf '\\e]7;file://%s%s\\a' (hostname) \"$$PWD\"\n  printf '\\e]133;A\\a'\nend\nfunction _ichor_preexec --on-event fish_preexec\n  printf '\\e]133;C\\a'\nend\nfunction _ichor_postexec --on-event fish_postexec\n  printf '\\e]133;D;%d\\a' $$status\nend\n"
+}
+
+/// Stage the embedded shell integration shims into `base_dir` for `kind`.
+/// Returns `true` when the files for `kind` are present on disk.
+pub fn stage_for_kind(base_dir: str, kind: ShellKind) -> bool needs { std.sys.Fs } {
+    if base_dir.is_empty() { return false }
+    let ok: Option<bool> = try {
+        match kind {
+            .Zsh => {
+                let dir: str = "$base_dir/zsh"
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write("$dir/.zshenv", std.bytes.of_str(zsh_zshenv_script()))?
+                std.sys.Fs.write("$dir/.zshrc", std.bytes.of_str(zsh_zshrc_script()))?
+                .Some(true)
+            },
+            .Bash => {
+                let dir: str = "$base_dir/bash"
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write("$dir/ichor.bashrc", std.bytes.of_str(bash_rc_script()))?
+                .Some(true)
+            },
+            .Fish => {
+                let dir: str = "$base_dir/fish/vendor_conf.d"
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write("$dir/ichor.fish", std.bytes.of_str(fish_conf_script()))?
+                .Some(true)
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    ok ?? false
+}
+
+/// Resolve the default staging directory for shell integration shims and stage
+/// the files for `m.shell` when `m.shell_integration` is enabled. Returns the
+/// staged base directory (or `""` if disabled, unsupported, or staging failed).
+pub fn stage_if_enabled(m: ichor.marrow.Marrow) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !m.shell_integration { return "" }
+    let .Some(kind) = detect_shell(m.shell, m.shell_args.view_of()) else { return "" }
+    let base: str = if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(xdg) {
+        "$xdg/ichor/shell"
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        "$home/.local/state/ichor/shell"
+    } else {
+        return ""
+    }
+    if stage_for_kind(base, kind) { base } else { "" }
+}
+
+/// Append `(key, value)` to an `EnvPolicy.Overlay` (converting `.Inherit` if needed).
+priv fn push_env(mut opts: pty.SpawnOptions, key: str, value: str) {
+    let prev: pty.EnvPolicy = move opts.env
+    match move prev {
+        .Overlay { set, unset } => {
+            let next_set: Vec<(str, str)> = move set
+            next_set.push((key.clone(), value.clone()))
+            opts.env = .Overlay { set: move next_set, unset: move unset }
+        },
+        .Inherit => {
+            let set: Vec<(str, str)> = Vec.new<(str, str)>()
+            set.push((key.clone(), value.clone()))
+            opts.env = .Overlay { set: move set, unset: Vec.new<str>() }
+        },
+        .Clear(entries) => {
+            let next_entries: Vec<(str, str)> = move entries
+            next_entries.push((key.clone(), value.clone()))
+            opts.env = .Clear(move next_entries)
+        },
+    }
+}
+
+/// Apply staged shell integration for `m` to `(opts, shell_args)` without
+/// mutating any user dotfile. Returns the effective child argument vector.
+pub fn apply_to_spawn(
+    m: ichor.marrow.Marrow,
+    mut opts: pty.SpawnOptions,
+    orig_zdotdir: str,
+    orig_xdg_data_dirs: str,
+) -> Vec<str> {
+    let args: Vec<str> = m.shell_args.clone()
+    if !m.shell_integration || m.shell_integration_dir.is_empty() {
+        return args
+    }
+    let .Some(kind) = detect_shell(m.shell, args.view_of()) else {
+        return args
+    }
+    let base: str = m.shell_integration_dir
+    match kind {
+        .Zsh => {
+            if !orig_zdotdir.is_empty() {
+                push_env(mut opts, "ICHOR_ORIG_ZDOTDIR", orig_zdotdir)
+            }
+            push_env(mut opts, "ZDOTDIR", "$base/zsh")
+            args
+        },
+        .Bash => {
+            // Respect an explicit user --rcfile; otherwise inject ours.
+            for a in args {
+                if a == "--rcfile" || a == "--init-file" {
+                    return args
+                }
+            }
+            let out: Vec<str> = Vec.with_capacity<str>(args.len() + 2u64)
+            out.push("--rcfile")
+            out.push("$base/bash/ichor.bashrc")
+            for a in args { out.push(a.clone()) }
+            out
+        },
+        .Fish => {
+            let joined: str = if orig_xdg_data_dirs.is_empty() {
+                "$base/fish:/usr/local/share:/usr/share"
+            } else {
+                "$base/fish:$orig_xdg_data_dirs"
+            }
+            push_env(mut opts, "XDG_DATA_DIRS", joined)
+            args
+        },
+    }
+}
+
+test "detect_shell recognises interactive zsh/bash/fish and skips non-interactive or unknown commands" {
+    let empty: Vec<str> = Vec.new<str>()
+    assert detect_shell("/bin/zsh", empty.view_of()) == .Some(.Zsh)
+    assert detect_shell("-zsh", empty.view_of()) == .Some(.Zsh)
+    assert detect_shell("/opt/homebrew/bin/bash", empty.view_of()) == .Some(.Bash)
+    assert detect_shell("/usr/local/bin/fish", empty.view_of()) == .Some(.Fish)
+    assert detect_shell("/bin/sh", empty.view_of()) == .None
+    assert detect_shell("/bin/cat", empty.view_of()) == .None
+
+    let cmd_args: Vec<str> = Vec.new<str>()
+    cmd_args.push("-c")
+    cmd_args.push("echo hi")
+    assert detect_shell("/bin/zsh", cmd_args.view_of()) == .None
+    assert detect_shell("/bin/bash", cmd_args.view_of()) == .None
+}
+
+test "apply_to_spawn injects ZDOTDIR, --rcfile, and XDG_DATA_DIRS and honours shell_integration = false" {
+    let base: str = "/tmp/ichor-test-si"
+
+    // zsh: sets ZDOTDIR and preserves ICHOR_ORIG_ZDOTDIR.
+    let mz: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        shell: "/bin/zsh",
+        shell_integration: true,
+        shell_integration_dir: base.clone(),
+        ..ichor.marrow.Marrow.default()
+    }
+    let optz: pty.SpawnOptions = ichor.vein.default_spawn_options(vt.GridSize { rows: 24u64, cols: 80u64 }, "")
+    let argz: Vec<str> = apply_to_spawn(mz, mut optz, "/Users/me/.zsh", "")
+    assert argz.is_empty()
+    let saw_zdot: bool = false
+    let saw_orig: bool = false
+    if optz.env is .Overlay { set, .. } {
+        for kv in set {
+            let (k, v) = kv
+            if k == "ZDOTDIR" && v == "$base/zsh" { saw_zdot = true }
+            if k == "ICHOR_ORIG_ZDOTDIR" && v == "/Users/me/.zsh" { saw_orig = true }
+        }
+    }
+    assert saw_zdot && saw_orig
+
+    // bash: prepends --rcfile <shim>.
+    let mb: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        shell: "/bin/bash",
+        shell_integration: true,
+        shell_integration_dir: base.clone(),
+        ..ichor.marrow.Marrow.default()
+    }
+    let optb: pty.SpawnOptions = ichor.vein.default_spawn_options(vt.GridSize { rows: 24u64, cols: 80u64 }, "")
+    let argb: Vec<str> = apply_to_spawn(mb, mut optb, "", "")
+    assert argb.len() == 2u64
+    assert argb[0] == "--rcfile"
+    assert argb[1] == "$base/bash/ichor.bashrc"
+
+    // fish: prepends shim dir to XDG_DATA_DIRS.
+    let mf: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        shell: "/usr/bin/fish",
+        shell_integration: true,
+        shell_integration_dir: base.clone(),
+        ..ichor.marrow.Marrow.default()
+    }
+    let optf: pty.SpawnOptions = ichor.vein.default_spawn_options(vt.GridSize { rows: 24u64, cols: 80u64 }, "")
+    let _ = apply_to_spawn(mf, mut optf, "", "/usr/share")
+    let saw_xdg: bool = false
+    if optf.env is .Overlay { set, .. } {
+        for kv in set {
+            let (k, v) = kv
+            if k == "XDG_DATA_DIRS" && v == "$base/fish:/usr/share" { saw_xdg = true }
+        }
+    }
+    assert saw_xdg
+
+    // Disabled: untouched.
+    let moff: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        shell: "/bin/bash",
+        shell_integration: false,
+        shell_integration_dir: base.clone(),
+        ..ichor.marrow.Marrow.default()
+    }
+    let optoff: pty.SpawnOptions = ichor.vein.default_spawn_options(vt.GridSize { rows: 24u64, cols: 80u64 }, "")
+    assert apply_to_spawn(moff, mut optoff, "", "").is_empty()
+}
+
+test "stage_for_kind writes OSC 133 and OSC 7 shims for zsh, bash, and fish" {
+    provide { std.sys.MemFs } {
+        assert stage_for_kind("/state/shell", .Zsh)
+        assert stage_for_kind("/state/shell", .Bash)
+        assert stage_for_kind("/state/shell", .Fish)
+        let zshrc: str = std.sys.Fs.read_text("/state/shell/zsh/.zshrc")?
+        let bashrc: str = std.sys.Fs.read_text("/state/shell/bash/ichor.bashrc")?
+        let fishc: str = std.sys.Fs.read_text("/state/shell/fish/vendor_conf.d/ichor.fish")?
+        assert zshrc.contains("133;A") && zshrc.contains("133;C") && zshrc.contains("133;D")
+        assert bashrc.contains("133;A") && bashrc.contains("133;C") && bashrc.contains("133;D")
+        assert fishc.contains("133;A") && fishc.contains("133;C") && fishc.contains("133;D")
+    }
+}

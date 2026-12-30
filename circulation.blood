@@ -389,7 +389,14 @@ pub fn spawn_tab(m: ichor.marrow.Marrow, grid: vt.GridSize, cwd: str, id: u64, a
     -> ichor.vein.Vein needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let opts: pty.SpawnOptions = ichor.vein.default_spawn_options(grid, cwd)
     if m.tmux_path.is_empty() {
-        return ichor.vein.Vein.spawn_with(m, grid.rows, grid.cols, opts)?
+        let next_args: Vec<str> = ichor.shell_integration.apply_to_spawn(
+            m,
+            mut opts,
+            m.shell_orig_zdotdir,
+            m.shell_orig_xdg_data_dirs,
+        )
+        let eff: ichor.marrow.Marrow = ichor.marrow.Marrow { shell_args: move next_args, ..m.clone() }
+        return ichor.vein.Vein.spawn_with(eff, grid.rows, grid.cols, opts)?
     }
     let client: ichor.marrow.Marrow = ichor.marrow.Marrow {
         shell: m.tmux_path.clone(), shell_args: tmux_client_args(m, id, attach), ..m.clone()
