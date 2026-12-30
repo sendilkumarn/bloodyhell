@@ -2223,6 +2223,36 @@ priv fn handle_reflex(
             )
             focus_id(mut b, id, mut cmds)
         },
+        .ResizePane { dx, dy } => {
+            if b.layout.resize_pane(b.active_vein_id(), dx, dy, 50u64) {
+                resize_all_veins(mut b)
+                b.needs_redraw = true
+            }
+        },
+        .EqualizePanes => {
+            if b.layout.equalize(b.active_vein_id()) {
+                resize_all_veins(mut b)
+                b.needs_redraw = true
+            }
+        },
+        .MoveVeinLeft => {
+            let cur_tab: u64 = active_tab(b)
+            if b.layout.move_tab(cur_tab, -1i64) is .Some(next_tab) {
+                b.clamp_from_pos = cur_tab.to_f32()
+                b.clamp_to_pos = next_tab.to_f32()
+                b.clamp_start_ns = if b.marrow.motion.allows_effects() { .Some(b.now_ns) } else { .None }
+                b.needs_redraw = true
+            }
+        },
+        .MoveVeinRight => {
+            let cur_tab: u64 = active_tab(b)
+            if b.layout.move_tab(cur_tab, 1i64) is .Some(next_tab) {
+                b.clamp_from_pos = cur_tab.to_f32()
+                b.clamp_to_pos = next_tab.to_f32()
+                b.clamp_start_ns = if b.marrow.motion.allows_effects() { .Some(b.now_ns) } else { .None }
+                b.needs_redraw = true
+            }
+        },
         .VeinAt(idx) => {
             let id = b.layout.selected(idx)
             focus_id(mut b, id, mut cmds)

@@ -230,6 +230,67 @@ pub fn Layout.drag(mut l: Layout, d: Divider, x: f32, y: f32) {
     l.tabs[i].nodes[d.node].ratio = std.f32.max(100.0f32, std.f32.min(900.0f32, ratio + 0.5f32)).to_u64()
 }
 
+/// Adjust the nearest enclosing split of `id` matching the requested axis by `step`
+/// thousandths (clamped to `[100, 900]`). Returns `true` if a ratio changed.
+pub fn Layout.resize_pane(mut l: Layout, id: u64, dx: i64, dy: i64, step: u64) -> bool {
+    if (dx == 0i64) == (dy == 0i64) || step == 0u64 { return false }
+    let i = l.tab(id)
+    if i == l.count() || l.tabs[i].nodes.len() <= 1u64 { return false }
+    let want_side_by_side: bool = dx != 0i64
+    let delta: i64 = if dx != 0i64 { dx } else { dy }
+    let cur = 0u64
+    while cur < l.tabs[i].nodes.len() && l.tabs[i].nodes[cur].id != id { cur += 1u64 }
+    if cur >= l.tabs[i].nodes.len() { return false }
+
+    while cur > 0u64 {
+        let p = parent(l.tabs[i].nodes, cur)
+        let n = l.tabs[i].nodes[p]
+        if n.id == 0u64 && n.side_by_side == want_side_by_side {
+            let signed_step: i64 = if delta > 0i64 { step.to_i64() } else { -(step.to_i64()) }
+            let next_i: i64 = n.ratio.to_i64() + signed_step
+            let clamped: u64 = if next_i < 100i64 { 100u64 } else if next_i > 900i64 { 900u64 } else { next_i.to_u64() }
+            if clamped == n.ratio { return false }
+            l.tabs[i].nodes[p].ratio = clamped
+            return true
+        }
+        cur = p
+    }
+    false
+}
+
+/// Reset every split ratio in `id`'s tab to 500 (50/50). Returns `true` if any changed.
+pub fn Layout.equalize(mut l: Layout, id: u64) -> bool {
+    let i = l.tab(id)
+    if i == l.count() { return false }
+    let changed: bool = false
+    for j in 0u64..l.tabs[i].nodes.len() {
+        if l.tabs[i].nodes[j].id == 0u64 && l.tabs[i].nodes[j].ratio != 500u64 {
+            l.tabs[i].nodes[j].ratio = 500u64
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Move tab `tab_idx` one slot left (`delta < 0`) or right (`delta > 0`).
+/// Returns the new tab index when moved, or `.None` at the boundary.
+pub fn Layout.move_tab(mut l: Layout, tab_idx: u64, delta: i64) -> Option<u64> {
+    let count: u64 = l.tabs.len()
+    if tab_idx >= count || delta == 0i64 { return .None }
+    let target: u64 = if delta < 0i64 {
+        if tab_idx == 0u64 { return .None }
+        tab_idx - 1u64
+    } else {
+        if tab_idx + 1u64 >= count { return .None }
+        tab_idx + 1u64
+    }
+    let a: Tab = l.tabs[tab_idx].clone()
+    let b: Tab = l.tabs[target].clone()
+    l.tabs[tab_idx] = move b
+    l.tabs[target] = move a
+    .Some(target)
+}
+
 /// Choose the nearest facing edge with perpendicular overlap. Break ties
 /// by distance between centers, then by tree order.
 ///
