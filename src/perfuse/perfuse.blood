@@ -1952,3 +1952,400 @@ test "the symbol face is the configured family until font_symbols names another"
     assert FACE_TERM_SYMBOLS != ui.FACE_MONO
 }
 
+test "the hash primitives distinguish the things the cache keys on" {
+    // `mix_u64` is the FNV step the cache key is built from. It has to change
+    // for a changed input, and order has to matter, or two different frames
+    // would share a key and the second would not be drawn.
+    assert mix_u64(0u64, 1u64) != mix_u64(0u64, 2u64)
+    assert mix_u64(0u64, 0u64) == mix_u64(0u64, 0u64)
+    // One step cannot tell its two arguments apart -- it is an XOR before the
+    // multiply, and XOR is commutative. Order sensitivity comes from the
+    // chain, which is how the key is actually built, so that is what matters
+    // and what is asserted here.
+    assert mix_u64(1u64, 2u64) == mix_u64(2u64, 1u64)
+    assert mix_u64(mix_u64(0u64, 1u64), 2u64) != mix_u64(mix_u64(0u64, 2u64), 1u64)
+
+    assert bool_u64(true) == 1u64
+    assert bool_u64(false) == 0u64
+
+    // Bit-exact float hashing, so 0.0 and -0.0 are distinguishable and NaN
+    // hashes as itself rather than comparing unequal to everything.
+    assert f32_bits_u64(0.0f32) != f32_bits_u64(-0.0f32)
+    assert f32_bits_u64(14.0f32) == f32_bits_u64(14.0f32)
+    assert f32_bits_u64(14.0f32) != f32_bits_u64(14.5f32)
+    assert f32_bits_u64(std.f32.NAN) == f32_bits_u64(std.f32.NAN)
+
+    // Each channel is distinguished, so swapping two of them is a different
+    // colour and not the same hash.
+    let a: vt.Rgb = vt.Rgb.new(1u8, 2u8, 3u8)
+    let b: vt.Rgb = vt.Rgb.new(3u8, 2u8, 1u8)
+    assert hash_rgb(0u64, a) != hash_rgb(0u64, b)
+    assert hash_rgb(0u64, a) == hash_rgb(0u64, vt.Rgb.new(1u8, 2u8, 3u8))
+    // And the accumulator carries, so position in a sequence matters.
+    assert hash_rgb(0u64, a) != hash_rgb(1u64, a)
+
+    // Alpha is part of a ui.Color, not just the three channels.
+    let opaque: ui.Color = ui.Color.srgb(10u8, 20u8, 30u8, 1.0f32)
+    let clear: ui.Color = ui.Color.srgb(10u8, 20u8, 30u8, 0.5f32)
+    assert hash_ui_color(opaque) != hash_ui_color(clear)
+    assert hash_ui_color(opaque) == hash_ui_color(ui.Color.srgb(10u8, 20u8, 30u8, 1.0f32))
+
+    // A palette hash changes when any slot does, including one of the
+    // sixteen, which is what makes an OSC 4 override redraw the screen.
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let base: vt.Palette = ser.to_palette()
+    assert hash_palette(base) == hash_palette(ser.to_palette())
+    let other: vt.Palette = ichor.serum.venous().to_palette()
+    assert hash_palette(base) != hash_palette(other)
+    let tweaked: vt.Palette = ser.to_palette()
+    tweaked.set(.Palette(7u8), vt.Rgb.new(1u8, 1u8, 1u8))
+    assert hash_palette(base) != hash_palette(tweaked)
+}
+
+test "the tag helpers give every variant its own number" {
+    // These go into the cache key, so two variants sharing a number would
+    // mean a change that never redraws.
+    assert cursor_shape_tag(.Block) == 1u64
+    assert cursor_shape_tag(.Underline) == 2u64
+    assert cursor_shape_tag(.Bar) == 3u64
+
+    assert selection_kind_tag(.Char) == 1u64
+    assert selection_kind_tag(.Word) == 2u64
+    assert selection_kind_tag(.Line) == 3u64
+    assert selection_kind_tag(.Block) == 4u64
+
+    assert motion_tag(.Full) == 1u64
+    assert motion_tag(.Calm) == 2u64
+    assert motion_tag(.Still) == 3u64
+
+    // None of them is zero, so "tagged" is distinguishable from "absent" in
+    // a key built by mixing these in.
+    assert cursor_shape_tag(.Block) != 0u64
+    assert selection_kind_tag(.Char) != 0u64
+    assert motion_tag(.Full) != 0u64
+}
+
+test "clamp_font_size keeps a size inside what the renderer can measure" {
+    assert clamp_font_size(14.0f32) == 14.0f32
+    assert clamp_font_size(ichor.marrow.MIN_FONT_SIZE) == ichor.marrow.MIN_FONT_SIZE
+    assert clamp_font_size(ichor.marrow.MAX_FONT_SIZE) == ichor.marrow.MAX_FONT_SIZE
+    assert clamp_font_size(1.0f32) == ichor.marrow.MIN_FONT_SIZE
+    assert clamp_font_size(0.0f32) == ichor.marrow.MIN_FONT_SIZE
+    assert clamp_font_size(-10.0f32) == ichor.marrow.MIN_FONT_SIZE
+    assert clamp_font_size(10000.0f32) == ichor.marrow.MAX_FONT_SIZE
+    // Non-finite falls back to the default rather than to a bound: a NaN
+    // size is not "very small", it is a size nobody asked for.
+    assert clamp_font_size(std.f32.NAN) == ichor.marrow.DEFAULT_FONT_SIZE
+    assert clamp_font_size(std.f32.INFINITY) == ichor.marrow.DEFAULT_FONT_SIZE
+    assert clamp_font_size(-std.f32.INFINITY) == ichor.marrow.DEFAULT_FONT_SIZE
+}
+
+test "is_kitty_placeholder_grapheme matches the placeholder and nothing near it" {
+    // U+10EEEE, the code point Kitty reserves for a unicode placeholder cell.
+    assert is_kitty_placeholder_grapheme("\u{10EEEE}")
+    // With combining diacritics after it, which is how row and column are
+    // encoded in the placeholder protocol.
+    assert is_kitty_placeholder_grapheme("\u{10EEEE}\u{0305}\u{0305}")
+
+    // Ordinary text, including other four-byte characters.
+    assert !is_kitty_placeholder_grapheme("\u{1F600}")
+    assert !is_kitty_placeholder_grapheme("a")
+    assert !is_kitty_placeholder_grapheme("")
+    assert !is_kitty_placeholder_grapheme("\u{10EEED}")
+    // Too short to be it, which is the bounds check doing its job.
+    assert !is_kitty_placeholder_grapheme("\u{00E9}")
+}
+
+test "select_font_face picks the cut for the style and symbols ignore both" {
+    let f: FontFaces = FontFaces {
+        regular: 10u8, bold: 11u8, italic: 12u8, bold_italic: 13u8, symbols: 14u8,
+    }
+    let plain: ResolvedStyle = test_style(true, .None, false)
+    assert select_font_face(f, plain) == 10u8
+
+    let bold: ResolvedStyle = ResolvedStyle { bold: true, ..plain }
+    assert select_font_face(f, bold) == 11u8
+    let italic: ResolvedStyle = ResolvedStyle { italic: true, ..plain }
+    assert select_font_face(f, italic) == 12u8
+    let both: ResolvedStyle = ResolvedStyle { bold: true, italic: true, ..plain }
+    assert select_font_face(f, both) == 13u8
+
+    // A private-use run goes to the symbol face whatever the style says: the
+    // family that has an icon rarely has a bold cut of it.
+    assert select_symbol_face(f) == 14u8
+}
+
+test "resolve_vt_color answers from the palette or the colour given outright" {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+
+    // Default takes whichever target the caller names, which is how the same
+    // `vt.Color.Default` becomes a foreground in one place and a background
+    // in another.
+    assert resolve_vt_color(.Default, pal, .Foreground) == rgb_to_ui(pal.get(.Foreground))
+    assert resolve_vt_color(.Default, pal, .Background) == rgb_to_ui(pal.get(.Background))
+    assert resolve_vt_color(.Default, pal, .Foreground) != resolve_vt_color(.Default, pal, .Background)
+
+    // An indexed colour comes from the palette, including the extended slots
+    // above the sixteen ANSI ones.
+    assert resolve_vt_color(.Indexed(1u8), pal, .Foreground) == rgb_to_ui(pal.get(.Palette(1u8)))
+    assert resolve_vt_color(.Indexed(255u8), pal, .Foreground) == rgb_to_ui(pal.get(.Palette(255u8)))
+
+    // A direct colour ignores the palette entirely and arrives opaque.
+    let direct: ui.Color = resolve_vt_color(.Rgb { r: 10u8, g: 20u8, b: 30u8 }, pal, .Foreground)
+    assert direct == ui.Color.srgb(10u8, 20u8, 30u8, 1.0f32)
+}
+
+test "selection_row_span gives the columns a selection covers on one row" {
+    // A character selection from (2,3) to (4,5): the first row runs from the
+    // start column to the end of the line, the middle rows are whole, and the
+    // last row stops at the end column.
+    let sel: vt.Selection = vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 2u64, col: 3u64 },
+        focus: vt.AbsPoint { abs_row: 4u64, col: 5u64 },
+        kind: .Char,
+    }
+    assert selection_row_span(sel, 2u64, 80u64) == .Some((3u64, 80u64))
+    assert selection_row_span(sel, 3u64, 80u64) == .Some((0u64, 80u64))
+    assert selection_row_span(sel, 4u64, 80u64) == .Some((0u64, 6u64))
+
+    // Rows outside it are not in it.
+    assert selection_row_span(sel, 1u64, 80u64).is_none()
+    assert selection_row_span(sel, 5u64, 80u64).is_none()
+
+    // A line selection takes whole rows whatever the columns say.
+    let line: vt.Selection = vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 2u64, col: 3u64 },
+        focus: vt.AbsPoint { abs_row: 2u64, col: 5u64 },
+        kind: .Line,
+    }
+    assert line_span_is_full(selection_row_span(line, 2u64, 80u64), 80u64)
+
+    // A block selection takes the same columns on every row, which is what
+    // makes it a rectangle.
+    let block: vt.Selection = vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 2u64, col: 3u64 },
+        focus: vt.AbsPoint { abs_row: 4u64, col: 5u64 },
+        kind: .Block,
+    }
+    assert selection_row_span(block, 2u64, 80u64) == selection_row_span(block, 3u64, 80u64)
+    assert selection_row_span(block, 3u64, 80u64) == selection_row_span(block, 4u64, 80u64)
+
+    // A grid with no columns has nothing to select.
+    assert selection_row_span(sel, 3u64, 0u64).is_none()
+
+    // Dragging backwards selects the same thing as dragging forwards.
+    let reversed: vt.Selection = vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 4u64, col: 5u64 },
+        focus: vt.AbsPoint { abs_row: 2u64, col: 3u64 },
+        kind: .Char,
+    }
+    assert selection_row_span(reversed, 2u64, 80u64) == selection_row_span(sel, 2u64, 80u64)
+    assert selection_row_span(reversed, 4u64, 80u64) == selection_row_span(sel, 4u64, 80u64)
+}
+
+priv fn line_span_is_full(span: Option<(u64, u64)>, cols: u64) -> bool {
+    match span {
+        .Some((lo, hi)) => lo == 0u64 && hi == cols,
+        .None => false,
+    }
+}
+
+test "to_pulse_metrics carries the cell size and refuses an impossible scale" {
+    let m: CellMetrics = CellMetrics {
+        cell_width: 8.0f32, cell_height: 16.0f32, baseline: 12.0f32, font_size: 14.0f32,
+    }
+    let g: ichor.pulse.GridMetrics = m.to_pulse_metrics(5.0f32, 7.0f32, 2.0f32)
+    assert g.origin_x == 5.0f32 && g.origin_y == 7.0f32
+    assert g.cell_width == 8.0f32 && g.cell_height == 16.0f32
+    assert g.scale == 2.0f32
+    assert g.is_valid()
+
+    // A scale of zero or less, or a non-finite one, becomes 1.0 rather than
+    // producing metrics the hit test would refuse outright -- a bad backing
+    // scale should not stop the pointer working.
+    assert m.to_pulse_metrics(0.0f32, 0.0f32, 0.0f32).scale == 1.0f32
+    assert m.to_pulse_metrics(0.0f32, 0.0f32, -2.0f32).scale == 1.0f32
+    assert m.to_pulse_metrics(0.0f32, 0.0f32, std.f32.NAN).scale == 1.0f32
+    assert m.to_pulse_metrics(0.0f32, 0.0f32, std.f32.INFINITY).scale == 1.0f32
+    assert m.to_pulse_metrics(0.0f32, 0.0f32, std.f32.NAN).is_valid()
+}
+
+test "FontFaces.default_mono puts every slot on the built-in face" {
+    let f: FontFaces = FontFaces.default_mono()
+    assert f.regular == ui.FACE_MONO
+    assert f.bold == ui.FACE_MONO
+    assert f.italic == ui.FACE_MONO
+    assert f.bold_italic == ui.FACE_MONO
+    assert f.symbols == ui.FACE_MONO
+}
+
+test "snapshot_row_cells and collect_dirty_rows read the grid as the cache does" {
+    let term: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    term.feed_str("abc")
+
+    // A snapshot is exactly `cols` cells, padded with blanks past the text,
+    // so two snapshots of the same row are comparable element by element.
+    let row: Vec<vt.Cell> = snapshot_row_cells(term, 0u64, 10u64)
+    assert row.len() == 10u64
+    assert row[0].content() == vt.CellContent.Scalar(97u32)
+    assert row[2].content() == vt.CellContent.Scalar(99u32)
+    assert row[3] == term.cell(0u64, 3u64)
+    // Asking for more columns than the row has still answers that many.
+    assert snapshot_row_cells(term, 0u64, 3u64).len() == 3u64
+    assert snapshot_row_cells(term, 0u64, 0u64).len() == 0u64
+
+    // Dirty rows: after a feed the touched row is listed, and after a clear
+    // nothing is.
+    let dirty: Vec<u64> = collect_dirty_rows(term, 4u64)
+    assert dirty.len() >= 1u64
+    assert dirty[0] == 0u64
+    term.clear_dirty()
+    assert collect_dirty_rows(term, 4u64).len() == 0u64
+
+    // A row past the cap is not reported, so the caller cannot be handed an
+    // index it would read out of bounds with.
+    term.feed_str("\x1b[4;1Hlast")
+    let capped: Vec<u64> = collect_dirty_rows(term, 2u64)
+    let i: u64 = 0u64
+    while i < capped.len() {
+        assert capped[i] < 2u64
+        i += 1u64
+    }
+}
+
+test "coalesce_viewport walks every visible row and only the visible rows" {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    term.set_palette(ser.to_palette())
+    term.feed_str("one\r\ntwo\r\nthree")
+
+    let rows: Vec<RowRuns> = coalesce_viewport(term, pal)
+    // One entry per screen row, numbered in order, however many are blank.
+    assert rows.len() == 4u64
+    let i: u64 = 0u64
+    while i < rows.len() {
+        assert rows[i].row == i
+        i += 1u64
+    }
+    // The blank fourth row costs no draw work at all.
+    assert rows[3].runs.len() == 0u64
+    assert rows[0].runs.len() > 0u64
+
+    // Reverse video is read once per viewport rather than per row, and it
+    // changes what comes out.
+    let rev: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    rev.set_palette(ser.to_palette())
+    rev.feed_str("\x1b[?5hone")
+    let rev_rows: Vec<RowRuns> = coalesce_viewport(rev, pal)
+    assert rev_rows[0].runs[0].style.fg != rows[0].runs[0].style.fg
+}
+
+test "is_bleedable_cell marks the cells whose arrival is worth showing" {
+    let term: vt.Terminal = vt.Terminal.new(3u64, 12u64)
+    term.feed_str("a \u{4E16}")
+
+    // A character that was just written is worth a bleed.
+    assert is_bleedable_cell(term, 0u64, 0u64, term.cell(0u64, 0u64))
+    // A space is not: a line of trailing blanks arriving would flash the
+    // whole row for nothing.
+    assert !is_bleedable_cell(term, 0u64, 1u64, term.cell(0u64, 1u64))
+    // Nor is a cell nothing has been written to.
+    assert !is_bleedable_cell(term, 2u64, 5u64, term.cell(2u64, 5u64))
+
+    // The head of a wide glyph bleeds; its tail is the same glyph and must
+    // not bleed twice.
+    assert is_bleedable_cell(term, 0u64, 2u64, term.cell(0u64, 2u64))
+    assert !is_bleedable_cell(term, 0u64, 3u64, term.cell(0u64, 3u64))
+
+    // A Kitty placeholder is an image, not text, and must not flash red as
+    // it arrives.
+    let img: vt.Terminal = vt.Terminal.new(3u64, 12u64)
+    img.feed_str("\u{10EEEE}")
+    assert !is_bleedable_cell(img, 0u64, 0u64, img.cell(0u64, 0u64))
+}
+
+test "the bleed baseline is taken once and cleared when motion is off" {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    term.set_palette(ser.to_palette())
+    let c: PerfusionCache = PerfusionCache.new()
+
+    // The first sync with bleed on takes a baseline and marks nothing: cells
+    // that were already on screen did not just arrive.
+    assert c.sync_and_clear(mut term, pal, 1000u64, true)
+    assert !c.has_active_bleed()
+    assert c.bleed_started_at(0u64, 0u64).is_none()
+
+    // New output against that baseline does bleed.
+    term.feed_str("hello")
+    assert c.sync_and_clear(mut term, pal, 2000u64, true)
+    assert c.bleed_started_at(0u64, 0u64) == .Some(2000u64)
+    assert c.has_active_bleed()
+
+    // Turning motion off drops the whole baseline, so nothing is left
+    // half-faded and the next frame starts clean. It does not by itself ask
+    // for a rebuild: the glyphs are unchanged, only the fade over them is
+    // gone, so an unchanged grid still reports no work.
+    let rebuilt: bool = c.sync_and_clear(mut term, pal, 3000u64, false)
+    let _ = rebuilt
+    assert !c.has_active_bleed()
+    assert c.bleed_started_at(0u64, 0u64).is_none()
+
+    // And `clear_bleed` on its own does the same, which is what a serum or
+    // font change calls.
+    term.feed_str(" more")
+    let _ = c.sync_and_clear(mut term, pal, 4000u64, true)
+    c.clear_bleed()
+    assert !c.has_active_bleed()
+    assert c.bleed_started_at(0u64, 0u64).is_none()
+}
+
+test "sync rebuilds on a change and reports no work on a quiet frame" {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    term.set_palette(ser.to_palette())
+    let c: PerfusionCache = PerfusionCache.new()
+
+    // First sync always builds.
+    assert c.sync(term, pal, 0u64, false)
+    term.clear_dirty()
+    // A frame in which nothing changed rebuilds nothing, which is the claim
+    // the idle-frame benchmark rests on.
+    assert !c.sync(term, pal, 0u64, false)
+
+    // New output rebuilds.
+    term.feed_str("x")
+    assert c.sync(term, pal, 0u64, false)
+    term.clear_dirty()
+    assert !c.sync(term, pal, 0u64, false)
+
+    // A different palette rebuilds even with an untouched grid: the glyphs
+    // are the same but their colours are not.
+    assert c.sync(term, ichor.serum.venous().to_palette(), 0u64, false)
+
+    // So does a resize.
+    term.resize(6u64, 20u64)
+    assert c.sync(term, pal, 0u64, false)
+    term.clear_dirty()
+    assert !c.sync(term, pal, 0u64, false)
+
+    // And so does scrolling, because the viewport offset is part of the key.
+    let tall: vt.Terminal = vt.Terminal.new(3u64, 20u64)
+    tall.set_palette(ser.to_palette())
+    let i: u64 = 0u64
+    while i < 20u64 {
+        tall.feed_str("row$i\r\n")
+        i += 1u64
+    }
+    let c2: PerfusionCache = PerfusionCache.new()
+    assert c2.sync(tall, pal, 0u64, false)
+    tall.clear_dirty()
+    assert !c2.sync(tall, pal, 0u64, false)
+    tall.scroll(.Top)
+    assert c2.sync(tall, pal, 0u64, false)
+}
+
