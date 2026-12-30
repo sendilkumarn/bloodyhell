@@ -707,3 +707,553 @@ test "decode_kitty_image_rgba decodes RGBA32, RGB24, and PNG f=100 into RGBA8888
     let bad: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
     assert decode_png_rgba(bad).is_none()
 }
+
+// ---------------------------------------------------------------------------
+// Pure helper tests
+//
+// These are the arithmetic the decoder runs on every row of every image, and
+// each has a right answer fixed by the PNG specification rather than by this
+// implementation. They are asserted against the spec, literally, so a test
+// cannot agree with a wrong decoder.
+// ---------------------------------------------------------------------------
+
+test "png_valid_format admits exactly the colour type and bit depth pairs PNG defines" {
+    // Table 11.1 of the specification, written out rather than computed: a
+    // greyscale image takes any depth, truecolour and alpha take 8 or 16, and
+    // a palette index is never 16 bits because the palette has 256 entries.
+    assert png_valid_format(0u8, 1u8) && png_valid_format(0u8, 2u8)
+    assert png_valid_format(0u8, 4u8) && png_valid_format(0u8, 8u8) && png_valid_format(0u8, 16u8)
+
+    assert !png_valid_format(2u8, 1u8) && !png_valid_format(2u8, 2u8) && !png_valid_format(2u8, 4u8)
+    assert png_valid_format(2u8, 8u8) && png_valid_format(2u8, 16u8)
+
+    assert png_valid_format(3u8, 1u8) && png_valid_format(3u8, 2u8)
+    assert png_valid_format(3u8, 4u8) && png_valid_format(3u8, 8u8)
+    assert !png_valid_format(3u8, 16u8)
+
+    assert !png_valid_format(4u8, 4u8)
+    assert png_valid_format(4u8, 8u8) && png_valid_format(4u8, 16u8)
+
+    assert !png_valid_format(6u8, 4u8)
+    assert png_valid_format(6u8, 8u8) && png_valid_format(6u8, 16u8)
+
+    // 1, 5 and 7 are not colour types at all, and no depth rescues them.
+    let bogus: [u8; 3] = [1u8, 5u8, 7u8]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        assert !png_valid_format(bogus[i], 1u8)
+        assert !png_valid_format(bogus[i], 8u8)
+        assert !png_valid_format(bogus[i], 16u8)
+        i += 1u64
+    }
+
+    // A depth that is not a power of two up to 16 is never valid, for any type.
+    let ct: u8 = 0u8
+    while ct <= 7u8 {
+        assert !png_valid_format(ct, 0u8)
+        assert !png_valid_format(ct, 3u8)
+        assert !png_valid_format(ct, 32u8)
+        assert !png_valid_format(ct, 255u8)
+        ct += 1u8
+    }
+}
+
+test "png_channels counts the samples each colour type stores per pixel" {
+    assert png_channels(0u8) == 1u64   // greyscale
+    assert png_channels(2u8) == 3u64   // truecolour
+    assert png_channels(3u8) == 1u64   // one palette index
+    assert png_channels(4u8) == 2u64   // grey + alpha
+    assert png_channels(6u8) == 4u64   // RGBA
+    // Anything else reports zero rather than guessing, which is what keeps a
+    // bogus IHDR from sizing a buffer.
+    assert png_channels(1u8) == 0u64
+    assert png_channels(5u8) == 0u64
+    assert png_channels(7u8) == 0u64
+    assert png_channels(255u8) == 0u64
+}
+
+test "png_paeth_predictor picks the neighbour the specification picks, ties included" {
+    // The specification's own worked definition: the predictor is whichever of
+    // left, above and upper-left is nearest to a + b - c, and ties break in
+    // that order.
+    assert png_paeth_predictor(0u8, 0u8, 0u8) == 0u8
+
+    // a + b - c == a exactly, so pa is 0 and `a` wins.
+    assert png_paeth_predictor(10u8, 20u8, 20u8) == 10u8
+    // ... and symmetrically for b.
+    assert png_paeth_predictor(20u8, 10u8, 20u8) == 10u8
+
+    // An exact three-way tie goes to `a`, because pa <= pb && pa <= pc is
+    // tested first.
+    assert png_paeth_predictor(7u8, 7u8, 7u8) == 7u8
+
+    // pa == pb, both below pc: `a` still wins on the first comparison.
+    assert png_paeth_predictor(10u8, 10u8, 10u8) == 10u8
+
+    // c far away in the middle: p = 1 + 1 - 200 is negative, so the distances
+    // are 199, 199 and 398 -- a wins the tie against b.
+    assert png_paeth_predictor(1u8, 1u8, 200u8) == 1u8
+
+    // b nearest: p = 0 + 255 - 0 is 255, so pb is 0.
+    assert png_paeth_predictor(0u8, 255u8, 0u8) == 255u8
+
+    // c nearest: p = 255 + 255 - 0 is 510; pa and pb are 255 each, pc is 510 --
+    // so a wins here, not c. Reaching c needs p closer to c than to either.
+    assert png_paeth_predictor(255u8, 255u8, 0u8) == 255u8
+    // p = 2 + 2 - 3 = 1: pa = 1, pb = 1, pc = 2 -> a.
+    assert png_paeth_predictor(2u8, 2u8, 3u8) == 2u8
+    // p = 0 + 8 - 4 = 4: pa = 4, pb = 4, pc = 0 -> c, the only winner left.
+    assert png_paeth_predictor(0u8, 8u8, 4u8) == 4u8
+
+    // The arithmetic is done in i32, so no intermediate wraps at the extremes.
+    assert png_paeth_predictor(255u8, 255u8, 255u8) == 255u8
+    assert png_paeth_predictor(255u8, 0u8, 0u8) == 255u8
+    assert png_paeth_predictor(0u8, 0u8, 255u8) == 0u8
+}
+
+test "png_scale_sub8 stretches a narrow sample across the full 0-255 range" {
+    // The specification requires the maximum value of a depth to become 255,
+    // not to be left small: a 1-bit white pixel is white, not almost black.
+    assert png_scale_sub8(0u8, 1u8) == 0u8
+    assert png_scale_sub8(1u8, 1u8) == 255u8
+
+    assert png_scale_sub8(0u8, 2u8) == 0u8
+    assert png_scale_sub8(1u8, 2u8) == 85u8
+    assert png_scale_sub8(2u8, 2u8) == 170u8
+    assert png_scale_sub8(3u8, 2u8) == 255u8
+
+    assert png_scale_sub8(0u8, 4u8) == 0u8
+    assert png_scale_sub8(1u8, 4u8) == 17u8
+    assert png_scale_sub8(8u8, 4u8) == 136u8
+    assert png_scale_sub8(15u8, 4u8) == 255u8
+
+    // At 8 bits the sample is already the full range and passes through.
+    assert png_scale_sub8(0u8, 8u8) == 0u8
+    assert png_scale_sub8(137u8, 8u8) == 137u8
+    assert png_scale_sub8(255u8, 8u8) == 255u8
+}
+
+test "png_read_sub8_sample reads packed samples most significant first" {
+    // One byte holding eight 1-bit samples: 0b1010_0001.
+    let bits: [u8; 1] = [0xA1u8]
+    assert png_read_sub8_sample(bits, 0u64, 1u8) == 1u8
+    assert png_read_sub8_sample(bits, 1u64, 1u8) == 0u8
+    assert png_read_sub8_sample(bits, 2u64, 1u8) == 1u8
+    assert png_read_sub8_sample(bits, 3u64, 1u8) == 0u8
+    assert png_read_sub8_sample(bits, 4u64, 1u8) == 0u8
+    assert png_read_sub8_sample(bits, 5u64, 1u8) == 0u8
+    assert png_read_sub8_sample(bits, 6u64, 1u8) == 0u8
+    assert png_read_sub8_sample(bits, 7u64, 1u8) == 1u8
+
+    // Four 2-bit samples: 0b11_10_01_00 is 3, 2, 1, 0 in order.
+    let two: [u8; 1] = [0xE4u8]
+    assert png_read_sub8_sample(two, 0u64, 2u8) == 3u8
+    assert png_read_sub8_sample(two, 1u64, 2u8) == 2u8
+    assert png_read_sub8_sample(two, 2u64, 2u8) == 1u8
+    assert png_read_sub8_sample(two, 3u64, 2u8) == 0u8
+
+    // Two 4-bit samples per byte, across a two-byte row.
+    let four: [u8; 2] = [0x0Fu8, 0xA5u8]
+    assert png_read_sub8_sample(four, 0u64, 4u8) == 0u8
+    assert png_read_sub8_sample(four, 1u64, 4u8) == 15u8
+    assert png_read_sub8_sample(four, 2u64, 4u8) == 10u8
+    assert png_read_sub8_sample(four, 3u64, 4u8) == 5u8
+
+    // The index crossing into the second byte is the boundary worth pinning:
+    // sample 8 at one bit deep is the first bit of byte 1.
+    let wide: [u8; 2] = [0x00u8, 0x80u8]
+    assert png_read_sub8_sample(wide, 7u64, 1u8) == 0u8
+    assert png_read_sub8_sample(wide, 8u64, 1u8) == 1u8
+    assert png_read_sub8_sample(wide, 9u64, 1u8) == 0u8
+}
+
+test "png_adam7_dim counts the pixels each interlace pass carries" {
+    // An 8x8 image is one full Adam7 cycle, and the seven passes of the
+    // specification's figure carry 1, 1, 2, 4, 8, 16 and 32 pixels.
+    let x0s: [u64; 7] = [0u64, 4u64, 0u64, 2u64, 0u64, 1u64, 0u64]
+    let y0s: [u64; 7] = [0u64, 0u64, 4u64, 0u64, 2u64, 0u64, 1u64]
+    let dxs: [u64; 7] = [8u64, 8u64, 4u64, 4u64, 2u64, 2u64, 1u64]
+    let dys: [u64; 7] = [8u64, 8u64, 8u64, 4u64, 4u64, 2u64, 2u64]
+    let expect_w: [u64; 7] = [1u64, 1u64, 2u64, 2u64, 4u64, 4u64, 8u64]
+    let expect_h: [u64; 7] = [1u64, 1u64, 1u64, 2u64, 2u64, 4u64, 4u64]
+    let total: u64 = 0u64
+    let pass: u64 = 0u64
+    while pass < 7u64 {
+        let pw: u64 = png_adam7_dim(8u64, x0s[pass], dxs[pass])
+        let ph: u64 = png_adam7_dim(8u64, y0s[pass], dys[pass])
+        assert pw == expect_w[pass]
+        assert ph == expect_h[pass]
+        total += pw * ph
+        pass += 1u64
+    }
+    // Every pixel is carried exactly once across the seven passes.
+    assert total == 64u64
+
+    // An image too small to reach a pass carries nothing in it rather than
+    // wrapping to an enormous count.
+    assert png_adam7_dim(1u64, 4u64, 8u64) == 0u64
+    assert png_adam7_dim(4u64, 4u64, 8u64) == 0u64
+    assert png_adam7_dim(5u64, 4u64, 8u64) == 1u64
+    assert png_adam7_dim(0u64, 0u64, 8u64) == 0u64
+}
+
+test "png_expected_inflated_bytes sizes the decompressed stream exactly" {
+    // Non-interlaced: one filter byte per row, then the row rounded up to whole
+    // bytes. 2x2 RGBA8 is 32 bits a pixel: 2 * (1 + 8).
+    assert png_expected_inflated_bytes(2u64, 2u64, 32u64, 0u8) == 18u64
+    // 1-bit greyscale, 1 pixel: a whole byte for the row, plus the filter.
+    assert png_expected_inflated_bytes(1u64, 1u64, 1u64, 0u8) == 2u64
+    // 9 one-bit pixels spill into a second byte.
+    assert png_expected_inflated_bytes(9u64, 1u64, 1u64, 0u8) == 3u64
+    // 8 of them do not.
+    assert png_expected_inflated_bytes(8u64, 1u64, 1u64, 0u8) == 2u64
+
+    // Interlaced is the sum over the seven passes, each with its own filter
+    // bytes -- which is why it is larger than the same image laid out plainly.
+    let plain: u64 = png_expected_inflated_bytes(8u64, 8u64, 8u64, 0u8)
+    let woven: u64 = png_expected_inflated_bytes(8u64, 8u64, 8u64, 1u8)
+    assert plain == 72u64
+    assert woven > plain
+    // 8x8 at 8bpp: passes carry 1,1,2,4,8,16,32 pixels over 1,1,1,2,2,4,4 rows,
+    // so the filter bytes alone are 15 and the samples are 64.
+    assert woven == 79u64
+
+    // An image smaller than the interlace grid still adds up: a single pixel
+    // lives in pass 1 alone.
+    assert png_expected_inflated_bytes(1u64, 1u64, 8u64, 1u8) == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// Decoder tests
+//
+// `decode_png_rgba` is handed bytes that arrived over a pseudo-terminal, which
+// is to say from anywhere at all: a build log, an `ssh` session, a `cat` of a
+// file nobody chose. Every malformed shape below must come back `.None` rather
+// than read past a buffer or size one from a number in the file.
+// ---------------------------------------------------------------------------
+
+/// Assemble a PNG from parts, so a test can vary one field and keep the rest
+/// valid. An empty `plte` or `trns` omits that chunk.
+priv fn test_png_with(
+    w: u32,
+    h: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+    plte: [u8],
+    trns: [u8],
+    raw: [u8],
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let sig: [u8; 8] = [0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let s: u64 = 0u64
+    while s < 8u64 {
+        out.push(sig[s])
+        s += 1u64
+    }
+
+    let ihdr: Vec<u8> = Vec.new<u8>()
+    test_push_u32_be(mut ihdr, w)
+    test_push_u32_be(mut ihdr, h)
+    ihdr.push(bit_depth)
+    ihdr.push(color_type)
+    ihdr.push(0u8) // compression method
+    ihdr.push(0u8) // filter method
+    ihdr.push(interlace)
+    test_push_png_chunk(mut out, 'I', 'H', 'D', 'R', ihdr.view_of())
+
+    if plte.len() > 0u64 {
+        test_push_png_chunk(mut out, 'P', 'L', 'T', 'E', plte)
+    }
+    if trns.len() > 0u64 {
+        test_push_png_chunk(mut out, 't', 'R', 'N', 'S', trns)
+    }
+
+    let idat: Vec<u8> = std.compress.deflate.deflate_zlib(raw)
+    test_push_png_chunk(mut out, 'I', 'D', 'A', 'T', idat.view_of())
+    let empty: Vec<u8> = Vec.new<u8>()
+    test_push_png_chunk(mut out, 'I', 'E', 'N', 'D', empty.view_of())
+    out
+}
+
+priv fn test_no_bytes() -> Vec<u8> {
+    Vec.new<u8>()
+}
+
+test "a PNG that is not one is refused before anything is sized from it" {
+    let none: Vec<u8> = test_no_bytes()
+
+    // Shorter than the smallest possible PNG: signature, IHDR and IEND.
+    let tiny: [u8; 4] = [0x89u8, 'P', 'N', 'G']
+    assert decode_png_rgba(tiny).is_none()
+    let empty: [u8; 0] = []
+    assert decode_png_rgba(empty).is_none()
+
+    // Long enough, but the signature is wrong in one byte. Each of the eight
+    // matters: the 0x89 high bit catches a 7-bit channel, `PNG` names it, and
+    // the CR/LF/EOF/LF tail catches a transfer that mangled line endings.
+    // Two scanlines, each a filter byte then two RGBA8 pixels.
+    let raw: [u8; 18] = [
+        0u8, 255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 0u8, 255u8, 255u8, 10u8, 20u8, 30u8, 40u8,
+    ]
+    let good: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 6u8, 0u8, none.view_of(), none.view_of(), raw)
+    assert decode_png_rgba(good.view_of()).is_some()
+
+    let byte: u64 = 0u64
+    while byte < 8u64 {
+        let broken: Vec<u8> = good.clone()
+        broken[byte] = broken[byte] ^ 0xFFu8
+        assert decode_png_rgba(broken.view_of()).is_none()
+        byte += 1u64
+    }
+}
+
+test "a PNG header that lies about the image is refused" {
+    let none: Vec<u8> = test_no_bytes()
+    // Two scanlines, each a filter byte then two RGBA8 pixels.
+    let raw: [u8; 18] = [
+        0u8, 255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 0u8, 255u8, 255u8, 10u8, 20u8, 30u8, 40u8,
+    ]
+
+    // No image at all in one dimension or the other. A zero here would make
+    // every row length and buffer size zero, and the decode loop would have
+    // nothing to bound it.
+    let w0: Vec<u8> = test_png_with(0u32, 2u32, 8u8, 6u8, 0u8, none.view_of(), none.view_of(), raw)
+    assert decode_png_rgba(w0.view_of()).is_none()
+    let h0: Vec<u8> = test_png_with(2u32, 0u32, 8u8, 6u8, 0u8, none.view_of(), none.view_of(), raw)
+    assert decode_png_rgba(h0.view_of()).is_none()
+
+    // A size whose product is past what a terminal will ever place. The check
+    // is on the product, so neither dimension alone has to be absurd.
+    let huge: Vec<u8> = test_png_with(65535u32, 65535u32, 8u8, 6u8, 0u8, none.view_of(), none.view_of(), raw)
+    assert decode_png_rgba(huge.view_of()).is_none()
+
+    // Colour type and bit depth pairs PNG does not define.
+    let bad_depth: Vec<u8> = test_png_with(2u32, 2u32, 4u8, 6u8, 0u8, none.view_of(), none.view_of(), raw)
+    assert decode_png_rgba(bad_depth.view_of()).is_none()
+    let bad_type: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 5u8, 0u8, none.view_of(), none.view_of(), raw)
+    assert decode_png_rgba(bad_type.view_of()).is_none()
+    let palette16: Vec<u8> = test_png_with(2u32, 2u32, 16u8, 3u8, 0u8, none.view_of(), none.view_of(), raw)
+    assert decode_png_rgba(palette16.view_of()).is_none()
+
+    // An interlace method that is neither "none" nor "Adam7".
+    let weave: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 6u8, 2u8, none.view_of(), none.view_of(), raw)
+    assert decode_png_rgba(weave.view_of()).is_none()
+    let weave9: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 6u8, 9u8, none.view_of(), none.view_of(), raw)
+    assert decode_png_rgba(weave9.view_of()).is_none()
+}
+
+test "a PNG whose chunk structure is wrong is refused" {
+    let none: Vec<u8> = test_no_bytes()
+    // Two scanlines, each a filter byte then two RGBA8 pixels.
+    let raw: [u8; 18] = [
+        0u8, 255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 0u8, 255u8, 255u8, 10u8, 20u8, 30u8, 40u8,
+    ]
+    let good: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 6u8, 0u8, none.view_of(), none.view_of(), raw)
+
+    // A chunk claiming more bytes than the file holds. This is the length the
+    // decoder would otherwise trust to walk forward with.
+    let liar: Vec<u8> = good.clone()
+    liar[8u64] = 0x7Fu8
+    liar[9u64] = 0xFFu8
+    liar[10u64] = 0xFFu8
+    liar[11u64] = 0xFFu8
+    assert decode_png_rgba(liar.view_of()).is_none()
+
+    // An IHDR of the wrong length, even by one byte, is not an IHDR.
+    let short_ihdr: Vec<u8> = good.clone()
+    short_ihdr[11u64] = 12u8
+    assert decode_png_rgba(short_ihdr.view_of()).is_none()
+
+    // Truncation at every point: the file is cut one byte at a time and must
+    // be refused at each, never decoded from a prefix.
+    let cut: u64 = 33u64
+    while cut < good.len() {
+        let part: Vec<u8> = Vec.new<u8>()
+        let i: u64 = 0u64
+        while i < cut {
+            part.push(good[i])
+            i += 1u64
+        }
+        assert decode_png_rgba(part.view_of()).is_none()
+        cut += 1u64
+    }
+}
+
+test "a PNG palette that is not a palette is refused" {
+    // A palette is whole RGB triples, at most 256 of them, and an indexed image
+    // without one has nothing to look its pixels up in.
+    let none: Vec<u8> = test_no_bytes()
+    let indices: [u8; 6] = [0u8, 0u8, 1u8, 0u8, 1u8, 0u8]
+
+    // Two entries, used properly: this is the shape the rest varies from.
+    let plte: [u8; 6] = [255u8, 0u8, 0u8, 0u8, 0u8, 255u8]
+    let ok: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 3u8, 0u8, plte, none.view_of(), indices)
+    assert decode_png_rgba(ok.view_of()).is_some()
+
+    // A length that is not a multiple of three cannot be triples.
+    let ragged: [u8; 5] = [255u8, 0u8, 0u8, 0u8, 0u8]
+    let bad: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 3u8, 0u8, ragged, none.view_of(), indices)
+    assert decode_png_rgba(bad.view_of()).is_none()
+
+    // More than 256 entries cannot be indexed by any supported depth.
+    let over: Vec<u8> = Vec.new<u8>()
+    let k: u64 = 0u64
+    while k < 771u64 {
+        over.push(7u8)
+        k += 1u64
+    }
+    let too_many: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 3u8, 0u8, over.view_of(), none.view_of(), indices)
+    assert decode_png_rgba(too_many.view_of()).is_none()
+
+    // An indexed image with no palette chunk at all.
+    let naked: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 3u8, 0u8, none.view_of(), none.view_of(), indices)
+    assert decode_png_rgba(naked.view_of()).is_none()
+}
+
+test "a greyscale, truecolour, palette or grey-alpha PNG all arrive as RGBA8888" {
+    // Every colour type the decoder admits, each checked pixel by pixel, so a
+    // channel ordering or an alpha default cannot drift unnoticed.
+    let none: Vec<u8> = test_no_bytes()
+
+    // Greyscale 8-bit: one sample becomes three, alpha opaque.
+    let grey_raw: [u8; 6] = [0u8, 0u8, 128u8, 0u8, 255u8, 64u8]
+    let grey: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 0u8, 0u8, none.view_of(), none.view_of(), grey_raw)
+    if decode_png_rgba(grey.view_of()) is .Some((gw, gh, g)) {
+        assert gw == 2u32 && gh == 2u32 && g.len() == 16u64
+        assert g[0] == 0u8 && g[1] == 0u8 && g[2] == 0u8 && g[3] == 255u8
+        assert g[4] == 128u8 && g[5] == 128u8 && g[6] == 128u8 && g[7] == 255u8
+        assert g[8] == 255u8 && g[9] == 255u8 && g[10] == 255u8 && g[11] == 255u8
+        assert g[12] == 64u8 && g[13] == 64u8 && g[14] == 64u8 && g[15] == 255u8
+    } else {
+        assert false
+    }
+
+    // Truecolour 8-bit: RGB in, RGBA out, opaque.
+    let rgb_raw: [u8; 14] = [
+        0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8,
+        0u8, 0u8, 0u8, 255u8, 10u8, 20u8, 30u8,
+    ]
+    let rgb: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 2u8, 0u8, none.view_of(), none.view_of(), rgb_raw)
+    if decode_png_rgba(rgb.view_of()) is .Some((rw, rh, r)) {
+        assert rw == 2u32 && rh == 2u32 && r.len() == 16u64
+        assert r[0] == 255u8 && r[1] == 0u8 && r[2] == 0u8 && r[3] == 255u8
+        assert r[4] == 0u8 && r[5] == 255u8 && r[6] == 0u8 && r[7] == 255u8
+        assert r[12] == 10u8 && r[13] == 20u8 && r[14] == 30u8 && r[15] == 255u8
+    } else {
+        assert false
+    }
+
+    // Grey + alpha: the alpha travels, it is not replaced with opaque.
+    let ga_raw: [u8; 10] = [0u8, 10u8, 0u8, 20u8, 255u8, 0u8, 30u8, 128u8, 40u8, 1u8]
+    let ga: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 4u8, 0u8, none.view_of(), none.view_of(), ga_raw)
+    if decode_png_rgba(ga.view_of()) is .Some((aw, ah, a)) {
+        assert aw == 2u32 && ah == 2u32 && a.len() == 16u64
+        assert a[0] == 10u8 && a[1] == 10u8 && a[2] == 10u8 && a[3] == 0u8
+        assert a[4] == 20u8 && a[5] == 20u8 && a[6] == 20u8 && a[7] == 255u8
+        assert a[8] == 30u8 && a[11] == 128u8
+        assert a[12] == 40u8 && a[15] == 1u8
+    } else {
+        assert false
+    }
+
+    // Palette, with a tRNS making the first entry transparent. An entry past
+    // the end of tRNS stays opaque, which is the specification's default.
+    let plte: [u8; 6] = [255u8, 0u8, 0u8, 0u8, 0u8, 255u8]
+    let trns: [u8; 1] = [0u8]
+    let idx_raw: [u8; 6] = [0u8, 0u8, 1u8, 0u8, 1u8, 0u8]
+    let pal: Vec<u8> = test_png_with(2u32, 2u32, 8u8, 3u8, 0u8, plte, trns, idx_raw)
+    if decode_png_rgba(pal.view_of()) is .Some((pw, ph, px)) {
+        assert pw == 2u32 && ph == 2u32 && px.len() == 16u64
+        // index 0 -> red, transparent by tRNS
+        assert px[0] == 255u8 && px[1] == 0u8 && px[2] == 0u8 && px[3] == 0u8
+        // index 1 -> blue, opaque because tRNS says nothing about it
+        assert px[4] == 0u8 && px[5] == 0u8 && px[6] == 255u8 && px[7] == 255u8
+        assert px[8] == 0u8 && px[9] == 0u8 && px[10] == 255u8 && px[11] == 255u8
+        assert px[12] == 255u8 && px[15] == 0u8
+    } else {
+        assert false
+    }
+}
+
+test "every PNG row filter reconstructs the same image" {
+    // None, Sub, Up, Average and Paeth are five ways of writing one picture.
+    // Each row below is filtered differently and must reconstruct to the same
+    // flat grey, which is what catches a predictor applied to the wrong
+    // neighbour or an off-by-one in the byte-per-pixel stride.
+    let none: Vec<u8> = test_no_bytes()
+
+    // 2x5 truecolour, every pixel (60, 60, 60).
+    let raw: Vec<u8> = Vec.new<u8>()
+    // Row 0, filter None: the literal bytes.
+    raw.push(0u8)
+    let i: u64 = 0u64
+    while i < 6u64 {
+        raw.push(60u8)
+        i += 1u64
+    }
+    // Row 1, filter Sub: first pixel literal, second as a difference of zero.
+    raw.push(1u8)
+    raw.push(60u8)
+    raw.push(60u8)
+    raw.push(60u8)
+    raw.push(0u8)
+    raw.push(0u8)
+    raw.push(0u8)
+    // Row 2, filter Up: identical to the row above, so all zeroes.
+    raw.push(2u8)
+    let j: u64 = 0u64
+    while j < 6u64 {
+        raw.push(0u8)
+        j += 1u64
+    }
+    // Row 3, filter Average: predictor is (left + above) / 2, which for a flat
+    // field of 60 with a zero left neighbour is 30 on the first pixel.
+    raw.push(3u8)
+    raw.push(30u8)
+    raw.push(30u8)
+    raw.push(30u8)
+    raw.push(0u8)
+    raw.push(0u8)
+    raw.push(0u8)
+    // Row 4, filter Paeth: all neighbours are 60, so the prediction is exact.
+    raw.push(4u8)
+    let k: u64 = 0u64
+    while k < 6u64 {
+        raw.push(0u8)
+        k += 1u64
+    }
+
+    let png: Vec<u8> = test_png_with(2u32, 5u32, 8u8, 2u8, 0u8, none.view_of(), none.view_of(), raw.view_of())
+    if decode_png_rgba(png.view_of()) is .Some((w, h, px)) {
+        assert w == 2u32 && h == 5u32
+        assert px.len() == 40u64
+        let p: u64 = 0u64
+        while p < 40u64 {
+            if (p % 4u64) == 3u64 {
+                assert px[p] == 255u8
+            } else {
+                assert px[p] == 60u8
+            }
+            p += 1u64
+        }
+    } else {
+        assert false
+    }
+
+    // A filter byte that is not one of the five is refused rather than
+    // treated as "none".
+    let bogus: Vec<u8> = Vec.new<u8>()
+    bogus.push(5u8)
+    let b: u64 = 0u64
+    while b < 6u64 {
+        bogus.push(60u8)
+        b += 1u64
+    }
+    let bad: Vec<u8> = test_png_with(2u32, 1u32, 8u8, 2u8, 0u8, none.view_of(), none.view_of(), bogus.view_of())
+    assert decode_png_rgba(bad.view_of()).is_none()
+}
+
