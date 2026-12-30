@@ -28,6 +28,36 @@ priv const VEIN_BAR_FONT_PT: f32 = 12.0f32
 priv const NOTICE_TEXT_HEIGHT: f32 = 16.0f32
 priv const NOTICE_BASELINE_Y: f32 = (VEIN_BAR_HEIGHT - NOTICE_TEXT_HEIGHT) / 2.0f32
 
+/// A child's `OSC 9;4` progress is a thin rule along the bottom of its tab
+/// slot, clear of both the bar's venous border and the Clamp underline so three
+/// things sharing one edge stay three things.
+priv const PROGRESS_BAR_HEIGHT: f32 = 2.0f32
+priv const PROGRESS_BAR_INSET_Y: f32 = 6.0f32
+
+/// Fraction of the slot the indeterminate segment covers as it travels, and how
+/// long one sweep out and back takes.
+priv const PROGRESS_SWEEP_FRACTION: f32 = 0.34f32
+priv const PROGRESS_SWEEP_PERIOD_NS: u64 = 1_400_000_000u64
+
+/// Alpha of an indeterminate bar that is not allowed to move. Under
+/// `motion = calm` or `still` the sweep is the thing that would animate, so the
+/// state is carried by a dimmed full-width rule instead: there is work running
+/// and nobody is claiming to know how much of it is left.
+priv const PROGRESS_STILL_ALPHA: f32 = 0.5f32
+
+/// The unread-notification dot on a tab: a small square above the pill, clear
+/// of the label and of the `×`.
+priv const NOTIFY_DOT_SIZE: f32 = 5.0f32
+priv const NOTIFY_DOT_INSET_X: f32 = 3.0f32
+priv const NOTIFY_DOT_Y: f32 = 5.0f32
+
+/// Widest notification text ichor will put on the vein bar, in columns.
+///
+/// `vt` caps each half of a notification at 2048 bytes, which is a great deal
+/// more than a 44pt strip can show, and a child picks that text — so the bar
+/// gets a budget rather than whatever arrived.
+priv const NOTIFY_MAX_WIDTH: u64 = 64u64
+
 /// Font size increment/decrement step in points for `Dilate` / `Constrict`.
 pub const FONT_SIZE_STEP: f32 = 1.0f32
 
@@ -656,6 +686,9 @@ pub fn Body.has_active_motion(b: Body) -> bool {
     if b.confirm.fading(b.now_ns) {
         return true
     }
+    if b.has_sweeping_progress() {
+        return true
+    }
     b.flush_start_ns.is_some() || b.clamp_start_ns.is_some() || b.has_active_bleed() || b.flatline_active()
 }
 
@@ -684,6 +717,11 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
 
     if b.marrow.motion.allows_effects() {
         if b.confirm.fading(b.now_ns) {
+            changed = true
+        }
+        // The sweep has no end to prune: it runs for as long as the child keeps
+        // the indicator up, so every tick it is on is a tick the bar moved.
+        if b.has_sweeping_progress() {
             changed = true
         }
         if b.flush_start_ns is .Some(t0) {
@@ -887,6 +925,16 @@ pub fn Body.pump_all(
                 },
                 .PointerShape(shape) => {
                     b.panes[i].pointer_shape = move shape
+                },
+                .Progress { state, progress } => {
+                    if apply_progress_symptom(mut b, i, state, progress) {
+                        any_visual = true
+                    }
+                },
+                .Notification { title, body } => {
+                    if apply_notification_symptom(mut b, i, title, body) {
+                        any_visual = true
+                    }
                 },
                 .Flatline(_) => {
                     flatlined = true
@@ -1837,6 +1885,13 @@ priv fn draw_vein_bar(
             }
         }
 
+        // Progress rules and unread-notification dots, painted over the pills
+        // for the same reason the notice is: laying them out in the row would
+        // let a child's `OSC 9;4` move the user's tabs around. Their own group,
+        // because `View.paint_rect` reaches the open group only before that
+        // group's first child and the pills are already in this stack.
+        draw_tab_badges(b, mut v, slot_xs.view_of(), slot_ws.view_of())
+
         // Vein bar bottom border (venous chrome) and sliding active vein underline (Clamp).
         v.col("ichor_veinbar_underline", ui.Box.fill()) { mut v =>
             let _ = v.paint_rect(ui.PaintRect {
@@ -1854,6 +1909,67 @@ priv fn draw_vein_bar(
                     fill: fg_ui,
                 })
             }
+        }
+    }
+}
+
+/// Paint each tab slot's `OSC 9;4` progress rule and unread-notification dot.
+///
+/// Nothing is drawn for a tab whose child has said nothing, so a terminal that
+/// has never seen an `OSC 9` costs this exactly one pass over the slots and no
+/// paint marks at all.
+priv fn draw_tab_badges(
+    b: Body,
+    mut v: ui.View<Signal>,
+    slot_xs: [f32],
+    slot_ws: [f32],
+) {
+    let count: u64 = slot_xs.len()
+    if count == 0u64 || slot_ws.len() != count {
+        return
+    }
+    let animate: bool = b.marrow.motion.allows_effects()
+    let buffy_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.buffy)
+    v.col("ichor_veinbar_badges", ui.Box.fill()) { mut v =>
+        let i: u64 = 0u64
+        while i < count {
+            if b.tab_progress(i) is .Some(ind) {
+                let (bar_x, bar_w): (f32, f32) = progress_bar_span(
+                    slot_xs[i],
+                    slot_ws[i],
+                    ind,
+                    b.now_ns,
+                    animate,
+                )
+                if bar_w > 0.0f32 {
+                    let tint: ui.Color = ichor.perfuse.rgb_to_ui(
+                        progress_bar_color(b.serum, ind.state),
+                    )
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect {
+                            x: bar_x,
+                            y: VEIN_BAR_HEIGHT - PROGRESS_BAR_INSET_Y,
+                            w: bar_w,
+                            h: PROGRESS_BAR_HEIGHT,
+                        },
+                        fill: tint.with_alpha(progress_bar_alpha(ind, animate)),
+                        radius: PROGRESS_BAR_HEIGHT / 2.0f32,
+                    })
+                }
+            }
+            if b.tab_unread(i) {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect {
+                        x: slot_xs[i] + NOTIFY_DOT_INSET_X,
+                        y: NOTIFY_DOT_Y,
+                        w: NOTIFY_DOT_SIZE,
+                        h: NOTIFY_DOT_SIZE,
+                    },
+                    fill: buffy_ui,
+                    radius: NOTIFY_DOT_SIZE / 2.0f32,
+                })
+            }
+            i += 1u64
         }
     }
 }
@@ -2374,6 +2490,7 @@ priv fn switch_active_vein(
     }
     b.selecting = false
     b.pointer.reset()
+    let _ = mark_tab_seen(mut b)
     sync_active_cache(mut b)
     b.needs_redraw = true
     cmds.focus(terminal_view_id())
@@ -2409,6 +2526,9 @@ priv fn handle_focus_change(mut b: Body, focused: bool) needs { pty.PtySys, std.
         b.dragging = .None
         b.pointer.reset()
         b.selecting = false
+    }
+    if focused {
+        let _ = mark_tab_seen(mut b)
     }
     if b.active_vein < b.panes.len() {
         let report: std.bytes.Bytes = b.panes[b.active_vein].vein.terminal.encode_focus(focused)
@@ -2497,6 +2617,278 @@ priv fn apply_prompt_symptom(mut b: Body, idx: u64, pe: vt.PromptEvent) -> bool 
             was_failed || was_flat
         },
         .PromptStart | .CommandStart => false,
+    }
+}
+
+/// Record one `OSC 9;4` report against pane `idx`, returning `true` when the
+/// vein bar has to be redrawn for it.
+///
+/// `Hidden` is the child taking its indicator back, so it clears the whole
+/// `Option` rather than storing a sixth state nothing draws. A report that says
+/// exactly what the last one said changes nothing on screen and is dropped
+/// here: a build that prints its percentage on every line of output would
+/// otherwise ask for a frame per line for a bar that has not moved.
+priv fn apply_progress_symptom(
+    mut b: Body,
+    idx: u64,
+    state: vt.ProgressState,
+    progress: Option<u8>,
+) -> bool {
+    if idx >= b.panes.len() {
+        return false
+    }
+    if state is .Hidden {
+        let had: bool = b.panes[idx].progress.is_some()
+        b.panes[idx].progress = .None
+        return had
+    }
+    // The sweep epoch survives a percentage change and only a state change
+    // restarts it, so a bar that drops from `50%` to an unquantified `Normal`
+    // carries on sweeping from where it was instead of snapping back.
+    let start_ns: u64 = match b.panes[idx].progress {
+        .Some(cur) if cur.state == state => cur.at_ns,
+        _ => b.now_ns,
+    }
+    let next: ProgressIndicator = ProgressIndicator { state, progress, at_ns: start_ns }
+    if b.panes[idx].progress is .Some(cur) {
+        if cur == next {
+            return false
+        }
+    }
+    b.panes[idx].progress = .Some(next)
+    true
+}
+
+/// Record one notification against pane `idx` and, when the user is not already
+/// looking at that pane, say it out loud in the vein bar.
+///
+/// Returns `true` when the vein bar has to be redrawn for it. A pane the user
+/// is watching gets no notice and no badge: the program that asked for the
+/// notification has just printed whatever it is about on the screen in front of
+/// them, and repeating it in the chrome is the spam the badge exists to avoid.
+priv fn apply_notification_symptom(
+    mut b: Body,
+    idx: u64,
+    title: str,
+    body: str,
+) -> bool needs { std.sys.Stdio } {
+    if idx >= b.panes.len() {
+        return false
+    }
+    let seen: bool = pane_in_view(b, idx)
+
+    // Kitty streams one notification as a `p=title` chunk and then a `p=body`
+    // chunk, which reach this as two symptoms with one half each. Filling the
+    // half an unread notification is still missing joins them back into the one
+    // notification the child sent, instead of a dot that counts to two.
+    let next_title: str = title.clone()
+    let next_body: str = body.clone()
+    if b.panes[idx].notification is .Some(cur) {
+        if cur.unread {
+            if next_title.is_empty() { next_title = cur.title.clone() }
+            if next_body.is_empty() { next_body = cur.body.clone() }
+        }
+    }
+
+    let label: str = notification_label(next_title, next_body)
+    b.panes[idx].notification = .Some(PaneNotification {
+        title: move next_title,
+        body: move next_body,
+        unread: !seen,
+    })
+    if seen || label.is_empty() {
+        return !seen
+    }
+    notify(mut b, move label)
+    true
+}
+
+/// True when the user can currently see pane `idx`: ichor has the keyboard and
+/// the pane sits in the tab that is on screen.
+///
+/// Split siblings count. They are drawn at the same time as the focused pane,
+/// so a notification from one of them is already in front of the user even
+/// though the keystrokes are going somewhere else.
+priv fn pane_in_view(b: Body, idx: u64) -> bool {
+    if !b.focused || idx >= b.panes.len() {
+        return false
+    }
+    let tab: u64 = b.layout.tab(b.panes[idx].id)
+    if tab != active_tab(b) {
+        return false
+    }
+    // A maximized pane covers its siblings, so only it is actually in view.
+    let selected: u64 = b.layout.selected(tab)
+    !b.layout.maximized(selected) || b.panes[idx].id == selected
+}
+
+/// The one line a notification gets on the vein bar.
+///
+/// `OSC 9` sends a body with no title and a bare `OSC 99` chunk a title with no
+/// body, so the separator only appears when there are two halves to separate.
+/// The result is elided to a fixed column budget: the text belongs to the
+/// child, and a 2048-byte "title" must not push the vein pills off the bar.
+pub fn notification_label(title: str, body: str) -> str {
+    let joined: str = if title.is_empty() {
+        body.clone()
+    } else if body.is_empty() {
+        title.clone()
+    } else {
+        "$title — $body"
+    }
+    ichor.confirm.elide_width(joined, NOTIFY_MAX_WIDTH)
+}
+
+/// Clear the unread badge on every pane of the tab the user is now looking at.
+///
+/// Returns `true` when a badge actually came off, so the caller can ask for the
+/// frame that takes it off the bar. Called when the active tab changes and when
+/// the window takes the keyboard back: a tab that is on screen behind another
+/// application has not been looked at either.
+priv fn mark_tab_seen(mut b: Body) -> bool {
+    if b.panes.len() == 0u64 || b.active_vein >= b.panes.len() {
+        return false
+    }
+    let cleared: bool = false
+    let i: u64 = 0u64
+    while i < b.panes.len() {
+        if pane_in_view(b, i) {
+            if b.panes[i].notification is .Some(cur) {
+                if cur.unread {
+                    b.panes[i].notification = .Some(PaneNotification {
+                        title: cur.title.clone(),
+                        body: cur.body.clone(),
+                        unread: false,
+                    })
+                    cleared = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    cleared
+}
+
+/// The progress indicator tab `tab` should show, if any.
+///
+/// A tab is one slot however many panes are split inside it, so the pane the
+/// user has selected speaks for it; a background split that is the only one
+/// with work running still gets the bar, because a build in a pane nobody has
+/// selected is exactly the one worth a glance at the chrome.
+pub fn Body.tab_progress(b: Body, tab: u64) -> Option<ProgressIndicator> {
+    let selected: u64 = b.layout.selected(tab)
+    let fallback: Option<ProgressIndicator> = .None
+    let i: u64 = 0u64
+    while i < b.panes.len() {
+        if b.layout.tab(b.panes[i].id) == tab {
+            if b.panes[i].progress is .Some(ind) {
+                if b.panes[i].id == selected {
+                    return .Some(ind)
+                }
+                if fallback.is_none() {
+                    fallback = .Some(ind)
+                }
+            }
+        }
+        i += 1u64
+    }
+    fallback
+}
+
+/// True when some pane of tab `tab` is holding a notification the user has not
+/// looked at yet.
+pub fn Body.tab_unread(b: Body, tab: u64) -> bool {
+    let i: u64 = 0u64
+    while i < b.panes.len() {
+        if b.layout.tab(b.panes[i].id) == tab {
+            if b.panes[i].notification is .Some(n) {
+                if n.unread {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True while some tab is showing a progress bar that has to keep moving.
+///
+/// Only an unquantified report sweeps, and only `motion = full` lets it: a
+/// determinate bar moves when the child says it moved, and under `calm` or
+/// `still` an unquantified one is a steady rule that costs no frames at all.
+pub fn Body.has_sweeping_progress(b: Body) -> bool {
+    if !b.marrow.motion.allows_effects() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.panes.len() {
+        if b.panes[i].progress is .Some(ind) {
+            if ind.progress.is_none() {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Where the progress rule for one tab slot sits, in bar-local points.
+///
+/// `(x, 0.0)` means nothing is drawn. A quantified report fills the slot from
+/// its left edge; an unquantified one is either a segment travelling out and
+/// back across the slot (`animate`) or the whole slot (not), which is what
+/// keeps `motion = still` genuinely still while still carrying the state.
+pub fn progress_bar_span(
+    slot_x: f32,
+    slot_w: f32,
+    ind: ProgressIndicator,
+    now_ns: u64,
+    animate: bool,
+) -> (f32, f32) {
+    if slot_w <= 0.0f32 || !std.f32.is_finite(slot_w) || ind.state is .Hidden {
+        return (slot_x, 0.0f32)
+    }
+    let .Some(pct) = ind.progress else {
+        if !animate {
+            return (slot_x, slot_w)
+        }
+        let seg_w: f32 = slot_w * PROGRESS_SWEEP_FRACTION
+        let travel: f32 = slot_w - seg_w
+        let elapsed: u64 = ichor.perfuse.elapsed_ns_since(now_ns, ind.at_ns)
+        let phase: f32 = (elapsed % PROGRESS_SWEEP_PERIOD_NS).to_f32()
+            / PROGRESS_SWEEP_PERIOD_NS.to_f32()
+        // Out and back rather than wrapping: a segment that jumps from the
+        // right edge to the left every cycle reads as a glitch, not a sweep.
+        let ramp: f32 = phase * 2.0f32
+        let offset: f32 = if ramp <= 1.0f32 { ramp } else { 2.0f32 - ramp }
+        return (slot_x + (travel * offset), seg_w)
+    }
+    let capped: u8 = if pct > 100u8 { 100u8 } else { pct }
+    (slot_x, slot_w * (capped.to_f32() / 100.0f32))
+}
+
+/// How solidly a progress rule is painted: full for anything the child put a
+/// number on, dimmer for a state nobody can quantify and motion cannot show.
+pub fn progress_bar_alpha(ind: ProgressIndicator, animate: bool) -> f32 {
+    if ind.progress.is_some() || animate {
+        1.0f32
+    } else {
+        PROGRESS_STILL_ALPHA
+    }
+}
+
+/// The serum colour that carries a progress state.
+///
+/// Plasma for work in hand, bilirubin for work that has stopped, arterial for
+/// work that failed. All three come out of the sixteen ANSI slots rather than
+/// `Serum.arterial`, which stays rationed to the cursor: an error bar is news,
+/// but it is not the one thing on screen worth the accent.
+pub fn progress_bar_color(ser: ichor.serum.Serum, state: vt.ProgressState) -> vt.Rgb {
+    match state {
+        .Error => ser.ansi[1],
+        .Paused => ser.ansi[3],
+        .Hidden | .Normal | .Indeterminate => ser.fg,
     }
 }
 

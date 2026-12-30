@@ -101,16 +101,27 @@ pub const MAX_TITLE_WIDTH: u64 = 28u64
 priv const MAX_TITLE_BYTES: u64 = 512u64
 
 /// Shorten `label` to `MAX_TITLE_WIDTH` columns, marking what was dropped.
+pub fn elide(label: str) -> str {
+    elide_width(label, MAX_TITLE_WIDTH)
+}
+
+/// Shorten `label` to `max_width` columns, marking what was dropped.
 ///
 /// Linear in the bytes it reads, and it reads at most `MAX_TITLE_BYTES`: the
 /// width of each scalar is added as it goes rather than re-measuring the prefix.
-pub fn elide(label: str) -> str {
+/// Shared with the vein bar, which shows a child's notifications and has far
+/// more room than this panel's headline — the policy for a label too long to
+/// show is one policy, only the budget differs.
+pub fn elide_width(label: str, max_width: u64) -> str {
+    if max_width == 0u64 {
+        return ""
+    }
     let cut: u64 = if label.len() <= MAX_TITLE_BYTES {
         label.len()
     } else {
         label.floor_char_boundary(MAX_TITLE_BYTES)
     }
-    if cut == label.len() && std.text.str_width(label) <= MAX_TITLE_WIDTH {
+    if cut == label.len() && std.text.str_width(label) <= max_width {
         return label.clone()
     }
     let end: u64 = 0u64
@@ -119,7 +130,7 @@ pub fn elide(label: str) -> str {
         let next: u64 = end + 1u64
         while next < cut && !label.is_char_boundary(next) { next += 1u64 }
         width += std.text.str_width_range(label, end, next)
-        if width > MAX_TITLE_WIDTH - 1u64 { break }
+        if width > max_width - 1u64 { break }
         end = next
     }
     let kept: str = label[0u64..end].clone()

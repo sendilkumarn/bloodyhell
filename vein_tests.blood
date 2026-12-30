@@ -239,3 +239,130 @@ test "property: VT feed path preserves grid, cursor, scrollback, and coalesce in
         check_vt_feed_invariants(mut t)
     }
 }
+
+// ============================================================================
+// OSC 9;4 progress and OSC 9 / 777 / 99 notifications
+// ============================================================================
+
+/// Drain `term` and return only its symptoms, for the tests below that are
+/// about translation rather than about replies.
+priv fn drained_symptoms(mut term: vt.Terminal) -> Vec<Symptom> {
+    let symptoms: Vec<Symptom> = Vec.new<Symptom>()
+    let replies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    drain_terminal_events(mut term, mut symptoms, mut replies)
+    move symptoms
+}
+
+test "OSC 9;4 reports every progress state, both ends of the percentage range, and back to hidden" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+
+    // Normal across the whole range, including both ends.
+    term.feed_str("\x1b]9;4;1;0\x07")
+    term.feed_str("\x1b]9;4;1;37\x1b\\")
+    term.feed_str("\x1b]9;4;1;100\x07")
+    // Error, paused, and indeterminate.
+    term.feed_str("\x1b]9;4;2;64\x07")
+    term.feed_str("\x1b]9;4;4;12\x07")
+    term.feed_str("\x1b]9;4;3;50\x07")
+    // A state with the percentage left off entirely.
+    term.feed_str("\x1b]9;4;1\x07")
+    // Hidden takes the indicator away.
+    term.feed_str("\x1b]9;4;0\x07")
+
+    let symptoms: Vec<Symptom> = drained_symptoms(mut term)
+    assert symptoms.len() == 8u64
+    assert symptoms[0] == .Progress { state: .Normal, progress: .Some(0u8) }
+    assert symptoms[1] == .Progress { state: .Normal, progress: .Some(37u8) }
+    assert symptoms[2] == .Progress { state: .Normal, progress: .Some(100u8) }
+    assert symptoms[3] == .Progress { state: .Error, progress: .Some(64u8) }
+    assert symptoms[4] == .Progress { state: .Paused, progress: .Some(12u8) }
+    // `vt` normalizes the percentage away on Indeterminate and Hidden, because
+    // neither state has one to report.
+    assert symptoms[5] == .Progress { state: .Indeterminate, progress: .None }
+    assert symptoms[6] == .Progress { state: .Normal, progress: .None }
+    assert symptoms[7] == .Progress { state: .Hidden, progress: .None }
+}
+
+test "OSC 9;4 clamps an out-of-range percentage rather than dropping the report" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    term.feed_str("\x1b]9;4;1;250\x07")
+    let symptoms: Vec<Symptom> = drained_symptoms(mut term)
+    assert symptoms.len() == 1u64
+    assert symptoms[0] == .Progress { state: .Normal, progress: .Some(100u8) }
+}
+
+test "OSC 9, OSC 777 and OSC 99 all become notifications" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+
+    // OSC 9;<body>: a body and no title.
+    term.feed_str("\x1b]9;build finished\x07")
+    // OSC 777;notify;<title>;<body>: both halves.
+    term.feed_str("\x1b]777;notify;ichor;tests are green\x1b\\")
+    // OSC 777 with an empty body.
+    term.feed_str("\x1b]777;notify;bare title;\x07")
+    // OSC 99 with the default payload type, which is `title`.
+    term.feed_str("\x1b]99;;kitty title\x1b\\")
+    // OSC 99 asking for a body explicitly.
+    term.feed_str("\x1b]99;p=body;kitty body\x1b\\")
+    // OSC 99 base64 ("aGVsbG8=" is "hello").
+    term.feed_str("\x1b]99;e=1:p=title;aGVsbG8=\x1b\\")
+
+    let symptoms: Vec<Symptom> = drained_symptoms(mut term)
+    assert symptoms.len() == 6u64
+    assert symptoms[0] == .Notification { title: "", body: "build finished" }
+    assert symptoms[1] == .Notification { title: "ichor", body: "tests are green" }
+    assert symptoms[2] == .Notification { title: "bare title", body: "" }
+    assert symptoms[3] == .Notification { title: "kitty title", body: "" }
+    assert symptoms[4] == .Notification { title: "", body: "kitty body" }
+    assert symptoms[5] == .Notification { title: "hello", body: "" }
+}
+
+test "an OSC 99 chunk with nothing to show reports nothing" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+
+    // Payload types that carry no text: a capability query, the keep-alive,
+    // a close request, an icon, and buttons.
+    term.feed_str("\x1b]99;p=?;\x1b\\")
+    term.feed_str("\x1b]99;i=1:p=alive;1\x1b\\")
+    term.feed_str("\x1b]99;i=1:p=close;\x1b\\")
+    term.feed_str("\x1b]99;p=icon;info\x1b\\")
+    term.feed_str("\x1b]99;p=buttons;Open\x1b\\")
+    // An empty title payload.
+    term.feed_str("\x1b]99;;\x1b\\")
+    // Base64 that is not base64 at all.
+    term.feed_str("\x1b]99;e=1:p=title;!!!!\x1b\\")
+    // Base64 of a C0 control byte (`"\x07"` is "Bw=="), which `vt` never let
+    // through literally and must not let through encoded either.
+    term.feed_str("\x1b]99;e=1:p=title;Bw==\x1b\\")
+    // Base64 of valid padding but invalid UTF-8 (0xFF).
+    term.feed_str("\x1b]99;e=1:p=title;/w==\x1b\\")
+
+    assert drained_symptoms(mut term).len() == 0u64
+}
+
+test "a chunked OSC 99 notification arrives as one symptom per half" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    term.feed_str("\x1b]99;i=7:d=0:p=title;Deploy\x1b\\")
+    term.feed_str("\x1b]99;i=7:d=1:p=body;staging is up\x1b\\")
+
+    // `drain_terminal_events` holds no state across events on purpose, so both
+    // halves are reported; `ichor.heart` is what joins them back together.
+    let symptoms: Vec<Symptom> = drained_symptoms(mut term)
+    assert symptoms.len() == 2u64
+    assert symptoms[0] == .Notification { title: "Deploy", body: "" }
+    assert symptoms[1] == .Notification { title: "", body: "staging is up" }
+}
+
+test "OSC 9;9 stays a cwd report and is not read as a notification" {
+    let term: vt.Terminal = vt.Terminal.new(24u64, 80u64)
+    // ConEmu's numeric subcommands are not notification bodies: 9;9 is the
+    // working directory and 9;4 is progress, and neither may reach the bar as
+    // text a child chose.
+    term.feed_str("\x1b]9;9;/tmp/work\x07")
+    term.feed_str("\x1b]9;4;1;5\x07")
+
+    let symptoms: Vec<Symptom> = drained_symptoms(mut term)
+    assert symptoms.len() == 2u64
+    assert symptoms[0] == .Cwd("/tmp/work")
+    assert symptoms[1] == .Progress { state: .Normal, progress: .Some(5u8) }
+}
