@@ -194,6 +194,46 @@ pub fn Confirm.hint(c: Confirm) -> str {
     "↵  $verb        Esc  Cancel"
 }
 
+
+test "elide_width shortens to columns, not bytes, and marks what it dropped" {
+    // Short enough is left exactly alone, ellipsis included.
+    assert elide_width("short", 28u64) == "short"
+    assert elide_width("", 28u64) == ""
+
+    // Too long is cut and marked, and what is kept fits the budget with the
+    // marker counted -- a label that overflowed the panel by one column
+    // would push the buttons off it.
+    let long: str = "a very long window title that will not fit in the panel"
+    let cut: str = elide_width(long, 20u64)
+    assert cut != long
+    assert cut.ends_with("\u{2026}")
+    assert std.text.str_width(cut) <= 20u64
+
+    // Budget zero keeps nothing at all rather than a bare ellipsis.
+    assert elide_width("anything", 0u64) == ""
+
+    // Width is columns, so a wide glyph costs two of them. Ten CJK
+    // ideographs are twenty columns and must be cut for a budget of ten.
+    let cjk: str = "\u{4E16}\u{4E16}\u{4E16}\u{4E16}\u{4E16}\u{4E16}\u{4E16}\u{4E16}\u{4E16}\u{4E16}"
+    assert std.text.str_width(cjk) == 20u64
+    let cut_cjk: str = elide_width(cjk, 10u64)
+    assert std.text.str_width(cut_cjk) <= 10u64
+    assert cut_cjk.ends_with("\u{2026}")
+
+    // And the cut never lands inside a character, however the budget falls.
+    let w: u64 = 1u64
+    while w <= 20u64 {
+        let piece: str = elide_width(cjk, w)
+        assert std.text.str_width(piece) <= w
+        w += 1u64
+    }
+
+    // The default budget is the panel's.
+    assert elide(long) == elide_width(long, MAX_TITLE_WIDTH)
+    assert elide("short") == "short"
+}
+
+
 namespace ichor.heart
 
 /// Stable ids of every vein a close of `intent` would take with it.
@@ -682,3 +722,344 @@ priv fn draw_confirm(b: Body, mut v: ui.View<Signal>) {
         }
     }
 }
+
+test "any_modifier and single_key decide what counts as a bare answer" {
+    // Only a bare press answers the question, so any modifier disqualifies
+    // one -- Cmd+Enter is somebody reaching for a shortcut, not saying yes.
+    assert !any_modifier(ui.Mods {})
+    assert any_modifier(ui.Mods { cmd: true })
+    assert any_modifier(ui.Mods { ctrl: true })
+    assert any_modifier(ui.Mods { opt: true })
+    assert any_modifier(ui.Mods { shift: true })
+    assert any_modifier(ui.Mods { cmd: true, shift: true })
+
+    // A printable press arrives as committed text, and only text that is
+    // exactly one scalar stands for a key that can be held.
+    assert single_key("a") == .Some(ui.KeyIn.Char { ch: 97u32 })
+    assert single_key("\u{00E9}") == .Some(ui.KeyIn.Char { ch: 0xE9u32 })
+    assert single_key("\u{4E16}") == .Some(ui.KeyIn.Char { ch: 0x4E16u32 })
+    assert single_key("\u{1F600}") == .Some(ui.KeyIn.Char { ch: 0x1F600u32 })
+    // Nothing, several scalars, or a sequence an input method committed as
+    // one piece: none of them is a single key to hold.
+    assert single_key("").is_none()
+    assert single_key("ab").is_none()
+    assert single_key("e\u{0301}").is_none()
+}
+
+test "takes_work_with_it spares a tmux window and nothing else" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let id: u64 = b.panes[0].id
+
+        // Closing a pane or a tab really does end those shells.
+        assert takes_work_with_it(b, .Pane(id))
+        assert takes_work_with_it(b, .Tab(id))
+        // And so does closing the window, normally.
+        assert takes_work_with_it(b, .Window)
+        b.clamp_all()
+    }
+
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        // Under tmux the window closing is a detach: the shells keep
+        // running and there is nothing to lose, so the question is not
+        // worth asking. The path is set after construction rather than
+        // through it, because building a Body with one would go looking for
+        // a real tmux.
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        b.marrow.tmux_path = "/usr/bin/tmux"
+        assert !takes_work_with_it(b, .Window)
+        // A single pane or tab is still closed for real, though.
+        assert takes_work_with_it(b, .Pane(b.panes[0].id))
+        b.clamp_all()
+    }
+}
+
+test "close_scope_ids and resolve_intent name panes that still exist" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        let first: u64 = b.panes[0].id
+
+        // One pane: a pane close covers it, a window close covers everything.
+        assert close_scope_ids(b, .Pane(first)).len() == 1u64
+        assert close_scope_ids(b, .Window).len() == 1u64
+
+        // Split, and a tab close covers both panes while a pane close
+        // still covers one.
+        split_active(mut b, true, mut cmds)
+        assert b.panes.len() == 2u64
+        assert close_scope_ids(b, .Tab(first)).len() == 2u64
+        assert close_scope_ids(b, .Pane(first)).len() == 1u64
+        assert close_scope_ids(b, .Window).len() == 2u64
+
+        // An id that is not here covers nothing rather than guessing.
+        assert close_scope_ids(b, .Pane(99999u64)).len() == 0u64
+
+        // A tab intent whose named pane has gone is pointed at another pane
+        // of the same tab, using the ids it covered beforehand. Without
+        // that, the `×` of a tab would stop working the moment one of its
+        // panes exited while the question was up.
+        let was: Vec<u64> = close_scope_ids(b, .Tab(first))
+        let other: u64 = b.panes[1].id
+        clamp_vein_at(mut b, 0u64, false, mut cmds)
+        assert b.panes.len() == 1u64
+        assert resolve_intent(b, .Tab(first), was) == ichor.confirm.Intent.Tab(other)
+
+        // An intent that still names a live pane is left exactly as it is,
+        // and so is one that names nothing we can rescue.
+        assert resolve_intent(b, .Tab(other), Vec.new<u64>()) == ichor.confirm.Intent.Tab(other)
+        assert resolve_intent(b, .Pane(first), Vec.new<u64>()) == ichor.confirm.Intent.Pane(first)
+        assert resolve_intent(b, .Window, Vec.new<u64>()) == ichor.confirm.Intent.Window
+
+        b.clamp_all()
+    }
+}
+
+test "hold_key remembers a key until its release and forgets the oldest past its limit" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+
+        // A key the panel swallowed is held so its release does not reach
+        // the child either: a release with no press is a keyboard state no
+        // program can make sense of.
+        assert b.held_keys.len() == 0u64
+        hold_key(mut b, .Enter)
+        assert b.held_keys.len() == 1u64
+        // Holding the same key twice is still one key.
+        hold_key(mut b, .Enter)
+        assert b.held_keys.len() == 1u64
+        hold_key(mut b, .Escape)
+        assert b.held_keys.len() == 2u64
+
+        // Past the limit the oldest is dropped rather than the list growing
+        // without bound -- nobody holds nine keys, and a lost release is
+        // better than an unbounded list.
+        let i: u64 = 0u64
+        while i < 20u64 {
+            hold_key(mut b, .Char { ch: 97u32 + i.to_u32() })
+            i += 1u64
+        }
+        assert b.held_keys.len() == MAX_HELD_KEYS
+
+        b.clamp_all()
+
+        // Committed text holds the key it stands for, and holds nothing when
+        // it stands for more than one.
+        let b2: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        hold_text_key(mut b2, "a")
+        assert b2.held_keys.len() == 1u64
+        hold_text_key(mut b2, "")
+        hold_text_key(mut b2, "ab")
+        hold_text_key(mut b2, "e\u{0301}")
+        assert b2.held_keys.len() == 1u64
+        b2.clamp_all()
+    }
+}
+
+test "busy_pane_count and refresh_confirm_busy follow the panes under the question" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        split_active(mut b, true, mut cmds)
+        assert b.panes.len() == 2u64
+
+        // Nothing running anywhere.
+        assert b.busy_pane_count(.Window) == 0u64
+
+        // One pane busy: counted for the window and for its own tab, and
+        // not for a pane intent naming the other one.
+        b.panes[0].vein.terminal.feed_str("\x1b]133;A\x07\x1b]133;C\x07")
+        on(mut b, Signal.Pump, mut cmds)
+        assert b.busy_pane_count(.Window) == 1u64
+        assert b.busy_pane_count(.Pane(b.panes[0].id)) == 1u64
+        assert b.busy_pane_count(.Pane(b.panes[1].id)) == 0u64
+
+        // Both busy.
+        b.panes[1].vein.terminal.feed_str("\x1b]133;A\x07\x1b]133;C\x07")
+        on(mut b, Signal.Pump, mut cmds)
+        assert b.busy_pane_count(.Window) == 2u64
+
+        // The count under an open question is kept up to date, because panes
+        // keep pumping underneath it and a frozen count would go on claiming
+        // work that has since finished.
+        b.confirm = ichor.confirm.Confirm {
+            open: true, intent: .Window, busy: 2u64, opened_ns: 0u64, seq: 1u64,
+        }
+        b.panes[0].vein.terminal.feed_str("\x1b]133;D;0\x07")
+        on(mut b, Signal.Pump, mut cmds)
+        refresh_confirm_busy(mut b)
+        assert b.confirm.busy == 1u64
+
+        // With the question closed it is left alone.
+        b.confirm.open = false
+        b.confirm.busy = 99u64
+        refresh_confirm_busy(mut b)
+        assert b.confirm.busy == 99u64
+
+        b.clamp_all()
+    }
+}
+
+test "the close path works through its own functions, not only through signals" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        split_active(mut b, true, mut cmds)
+        assert b.panes.len() == 2u64
+        let first: u64 = b.panes[0].id
+
+        // close_scope answers in indices, and covers what its intent names.
+        assert close_scope(b, .Pane(first)).len() == 1u64
+        assert close_scope(b, .Tab(first)).len() == 2u64
+        assert close_scope(b, .Window).len() == 2u64
+        assert close_scope(b, .Pane(99999u64)).len() == 0u64
+
+        // Nothing is running, so a request closes at once rather than asking.
+        request_close(mut b, .Pane(first), mut cmds)
+        assert !b.confirm.open
+        assert b.panes.len() == 1u64
+
+        b.clamp_all()
+    }
+}
+
+test "a request replaces a pending question, and only the right answer answers it" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        split_active(mut b, true, mut cmds)
+        let first: u64 = b.panes[0].id
+        b.panes[0].vein.terminal.feed_str("\x1b]133;A\x07\x1b]133;C\x07")
+        on(mut b, Signal.Pump, mut cmds)
+
+        // Busy, so the question goes up and names the pane.
+        request_close(mut b, .Pane(first), mut cmds)
+        assert b.confirm.open
+        assert b.confirm.intent == ichor.confirm.Intent.Pane(first)
+        let pane_seq: u64 = b.confirm.seq
+
+        // A fresh request replaces it and takes a new serial, which is how
+        // the window's close button escalates over a pane's question.
+        request_close(mut b, .Window, mut cmds)
+        assert b.confirm.open
+        assert b.confirm.intent == ichor.confirm.Intent.Window
+        assert b.confirm.seq != pane_seq
+
+        // An answer aimed at the question that was replaced does nothing:
+        // pressing Close on a pane question must not approve quitting
+        // everything when a window question arrived in between.
+        cancel_close_seq(mut b, pane_seq, mut cmds)
+        assert b.confirm.open
+        confirm_close_seq(mut b, pane_seq, mut cmds)
+        assert b.confirm.open
+        assert b.panes.len() == 2u64
+
+        // While it is up, every interaction underneath is swallowed.
+        assert swallow_while_open(mut b, mut cmds)
+
+        // The right serial cancels it, and leaves everything alone.
+        cancel_close_seq(mut b, b.confirm.seq, mut cmds)
+        assert !b.confirm.open
+        assert b.panes.len() == 2u64
+        // With nothing up, nothing is swallowed.
+        assert !swallow_while_open(mut b, mut cmds)
+
+        // Seq zero answers whatever is up, which is what a keyboard answer
+        // uses -- it has no button to carry a serial.
+        request_close(mut b, .Pane(first), mut cmds)
+        assert b.confirm.open
+        cancel_close(mut b, mut cmds)
+        assert !b.confirm.open
+
+        b.clamp_all()
+    }
+}
+
+test "confirming a tab question closes every pane in that tab" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        // Two panes in one tab, and a second tab beside them.
+        split_active(mut b, true, mut cmds)
+        on(mut b, Signal.Reflex(.Draw), mut cmds)
+        assert b.panes.len() == 3u64
+        assert b.layout.count() == 2u64
+        let in_split: u64 = b.panes[0].id
+
+        // The label names the tab the question is about, and is empty when
+        // the question is not about a tab.
+        b.confirm = ichor.confirm.Confirm { open: true, intent: .Tab(in_split), busy: 1u64, seq: 1u64 }
+        assert confirm_tab_label(b) != ""
+        b.confirm.intent = .Window
+        assert confirm_tab_label(b) == ""
+        b.confirm.intent = .Tab(99999u64)
+        assert confirm_tab_label(b) == ""
+
+        // `close_tab` takes every pane of that tab and leaves the other
+        // tab's alone -- called directly, because it is the step that decides
+        // which panes belong together.
+        close_tab(mut b, in_split, mut cmds)
+        assert b.panes.len() == 1u64
+        assert b.layout.count() == 1u64
+
+        // `apply_close` is the step that carries out an intent once it has
+        // either been confirmed or never needed asking. A pane intent takes
+        // one pane; with only one left, that quits.
+        split_active(mut b, true, mut cmds)
+        assert b.panes.len() == 2u64
+        apply_close(mut b, .Pane(b.panes[0].id), mut cmds)
+        assert b.panes.len() == 1u64
+        assert !b.should_quit
+
+        // And confirming goes through the same step, with the question
+        // taken down first.
+        split_active(mut b, true, mut cmds)
+        b.confirm = ichor.confirm.Confirm { open: true, intent: .Pane(b.panes[0].id), busy: 1u64, seq: 1u64 }
+        confirm_close(mut b, mut cmds)
+        assert !b.confirm.open
+        assert b.panes.len() == 1u64
+
+        b.clamp_all()
+    }
+}
+
+test "a pane exiting under an open question moves the question rather than stranding it" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        split_active(mut b, true, mut cmds)
+        let first: u64 = b.panes[0].id
+        let second: u64 = b.panes[1].id
+
+        // A tab question, then the pane it named goes away: the question
+        // follows the tab to a pane that is still there.
+        b.confirm = ichor.confirm.Confirm { open: true, intent: .Tab(first), busy: 1u64, seq: 1u64 }
+        retarget_confirm_before_close(mut b, 0u64)
+        assert b.confirm.intent == ichor.confirm.Intent.Tab(second)
+
+        // A pane question whose pane is the one closing is taken down
+        // instead: there is nothing left for it to ask about.
+        b.confirm = ichor.confirm.Confirm { open: true, intent: .Pane(first), busy: 1u64, seq: 2u64 }
+        retarget_confirm_before_close(mut b, 0u64)
+        assert !b.confirm.open
+
+        b.clamp_all()
+    }
+}
+
+// `draw_confirm` is not reachable from a test. It needs both a `Body` and a
+// `ui.View`, and the only way to get a view is inside `ui.Scene.step_with`,
+// whose app type must be `Discard` -- which `Body` is not, because a pane
+// holds a linear PTY guard. The panel's own geometry and text are covered
+// through `ichor.confirm` above, which is where the decisions are; what is
+// left here is the call that hands them to a view.
+
