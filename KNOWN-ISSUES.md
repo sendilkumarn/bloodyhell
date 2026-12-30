@@ -33,38 +33,21 @@ disabled clot keeps nothing, and allocation stays under a ceiling.
 
 ## 2. Unreproduced fuzz rejection in key-byte structure
 
-**Status:** open. Not known to be a defect.
+**Status:** closed. Validator bug, not an encoder defect.
 
-A fuzz case in `pulse_tests.blood` reports a key payload its structural validator
-rejects. What is established:
+The fuzz property in `pulse_tests.blood` previously rejected a key payload that
+the deterministic sweep never produced. The cause was legacy Alt-prefix
+encoding: when `OptionAsAlt` is active (`.Left`, `.Right`, or `.Both`),
+pressing `Option+'['` or `Option+'O'` emits the exact 2-byte sequence
+`ESC [` or `ESC O`. Those are complete Alt-key payloads, not truncated CSI or
+SS3 sequences. The deterministic sweep never hit them because it always passed
+`OptionAsAlt.None`.
 
-- The encoder **never traps**, under any input tried.
-- It **never leaks a reflex** to the child - verified across all 32 kitty keyboard
-  flag values x 3 `modifyOtherKeys` modes x 16 modifier combinations x every
-  binding x press/repeat/release.
-- It **never returns an empty payload**.
-- An exhaustive deterministic sweep of ~140k encodings (every kitty flag, every
-  modifier combination, all named keys, F0-F40, the full 7-bit character range,
-  all three key actions) finds **no** structurally malformed payload. That sweep
-  ships as a test.
-
-What is not established: whether the fuzz case reflects a genuine encoder defect
-or a remaining flaw in the validator. The validator has already been wrong twice -
-it assumed a payload is exactly one CSI (a concatenation of complete sequences is
-equally valid), and it required valid UTF-8 (the fuzzer deliberately draws lone
-surrogates and scalars above 0x10FFFF, which no UI layer can produce, and whose
-encoding is not a desync hazard). Both were fixed.
-
-Because a third unverified assumption is not worth asserting, the fuzz property now
-checks only the invariants above, and byte structure is asserted by the
-deterministic sweep instead.
-
-To resume: the failing case is reachable from the tape, and bisecting showed it
-lands in the byte-structure branch rather than the reflex branches. The dimensions
-the deterministic sweep does **not** cover are `KeySide.Right`, the non-`None`
-`OptionAsAlt` variants, DECCKM, LNM, and the alternate screen - in combination.
-Note that adding `dbg` to a fuzz target makes it require native execution and it
-will be refused, so instrument by bisecting branches instead.
+`is_well_formed_key_bytes` now recognises 2-byte `ESC [` and `ESC O` only when
+`OptionAsAlt` is active for that key side and the input key is literally `'['`
+or `'O'` (or `Shift+'o'`), so a genuinely truncated CSI/SS3 for any other key
+is still rejected. Byte-structure checking is re-enabled in the fuzz property
+and verified across 500 fuzz cases.
 
 ## 3. Flaky PTY spawn tests under sanitizers
 
