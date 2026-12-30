@@ -355,12 +355,14 @@ pub fn live_ids(m: ichor.marrow.Marrow) -> Vec<u64> needs { std.sys.Process } {
     ids
 }
 
-pub fn spawn_tab(m: ichor.marrow.Marrow, grid: vt.GridSize, cwd: str, id: u64, attach: bool)
-    -> ichor.vein.Vein needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let opts: pty.SpawnOptions = ichor.vein.default_spawn_options(grid, cwd)
-    if m.tmux_path.is_empty() {
-        return ichor.vein.Vein.spawn_with(m, grid.rows, grid.cols, opts)?
-    }
+/// The tmux client argv for vein `id`: either a fresh `new-session` carrying the
+/// configured shell, or an `attach-session` onto the session that shell is
+/// already running in.
+///
+/// Apart from `spawn_tab` because the exact target is what decides whether a
+/// reattach lands on the same shell or starts a second one, and that is worth
+/// pinning without a tmux binary to hand.
+priv fn tmux_client_args(m: ichor.marrow.Marrow, id: u64, attach: bool) -> Vec<str> {
     let args: Vec<str> = Vec.new<str>()
     args.push("-L")
     args.push(m.tmux_socket.clone())
@@ -380,8 +382,17 @@ pub fn spawn_tab(m: ichor.marrow.Marrow, grid: vt.GridSize, cwd: str, id: u64, a
         args.push(m.shell.clone())
         for arg in m.shell_args { args.push(arg.clone()) }
     }
+    args
+}
+
+pub fn spawn_tab(m: ichor.marrow.Marrow, grid: vt.GridSize, cwd: str, id: u64, attach: bool)
+    -> ichor.vein.Vein needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let opts: pty.SpawnOptions = ichor.vein.default_spawn_options(grid, cwd)
+    if m.tmux_path.is_empty() {
+        return ichor.vein.Vein.spawn_with(m, grid.rows, grid.cols, opts)?
+    }
     let client: ichor.marrow.Marrow = ichor.marrow.Marrow {
-        shell: m.tmux_path.clone(), shell_args: move args, ..m.clone()
+        shell: m.tmux_path.clone(), shell_args: tmux_client_args(m, id, attach), ..m.clone()
     }
     ichor.vein.Vein.spawn_with(client, grid.rows, grid.cols, opts)?
 }
@@ -408,7 +419,22 @@ test "session file is private, atomic and cleared after the last tab closes" {
 
 test "tmux reattaches to the same shell after its PTY client closes" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
-        let .Some(bin) = std.sys.Env.var_non_empty("ICHOR_TEST_TMUX") else { return }
+        let configured: Option<str> = std.sys.Env.var_non_empty("ICHOR_TEST_TMUX")
+
+        // Reattaching needs a real tmux to reattach to, but what makes a
+        // reattach land on the *same* shell instead of starting a second one is
+        // the argv, and that needs no binary at all: an attach names the
+        // existing session as an exact target and carries no command, and only
+        // a fresh tab carries a shell to run. Every run checks this much.
+        let args_m: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            tmux_path: "/nonexistent/tmux", tmux_socket: "ichor-args", shell: "/bin/sh",
+        }
+        assert std.text.join(tmux_client_args(args_m, 7u64, true), " ")
+            == "-L ichor-args -f /dev/null attach-session -t =vein-7"
+        assert std.text.join(tmux_client_args(args_m, 7u64, false), " ")
+            == "-L ichor-args -f /dev/null new-session -s vein-7 /usr/bin/env -- /bin/sh"
+
+        let .Some(bin) = move configured else { return }
         let pid: u32 = std.os.current_pid()
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
             tmux_path: move bin, tmux_socket: "ichor-test-$pid", shell: "/bin/sh",

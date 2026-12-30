@@ -246,7 +246,7 @@ priv const README_REMAINING_KEYS: str = "tmux_path = /opt/homebrew/bin/tmux\n"
 
 test "the marrow example we publish parses clean and names a serum that exists" {
     let res: ParseResult = parse(README_EXAMPLE)
-    assert res.is_clean()
+    assert is_clean(res)
     assert res.warnings.len() == 0u64
     assert ichor.serum.lookup(res.marrow.serum).is_some()
 
@@ -268,7 +268,7 @@ test "the marrow example we publish parses clean and names a serum that exists" 
 
 test "every key and alias the README documents is a key the parser knows" {
     let res: ParseResult = parse(README_REMAINING_KEYS)
-    assert res.is_clean()
+    assert is_clean(res)
     // No "unknown marrow key" warning: a documented key the parser dropped
     // would show up here rather than in a bug report.
     assert res.warnings.len() == 0u64
@@ -311,7 +311,7 @@ test "a rejected shell takes its arguments down with it" {
 
 test "rejected arguments leave the shell they were written for alone" {
     let base: ParseResult = parse("shell = /bin/zsh\nshell_args = -l\n")
-    assert base.is_clean()
+    assert is_clean(base)
     assert base.marrow.shell == "/bin/zsh" && base.marrow.shell_args.len() == 1u64
 
     // The pair reverts together, to the layer underneath rather than to the
@@ -359,7 +359,7 @@ test "arguments never outlive a line the parser could not read as a shell" {
     for line in misspelled {
         let text: str = line.concat("\nshell_args = prod\n")
         let r: ParseResult = parse(text)
-        assert !r.is_clean() || r.warnings.len() > 0u64
+        assert !is_clean(r) || r.warnings.len() > 0u64
         assert r.marrow.shell == DEFAULT_SHELL
         // The whole point: `/bin/sh prod` would run a local file named prod.
         assert r.marrow.shell_args.is_empty()
@@ -370,7 +370,7 @@ test "arguments travel with the shell they were written for" {
     // Arguments alone, in a document we understood whole, apply to the shell
     // underneath them.
     let alone: ParseResult = parse("shell_args = -l\nserum = oxide\n")
-    assert alone.is_clean()
+    assert is_clean(alone)
     assert alone.marrow.shell == DEFAULT_SHELL
     assert alone.marrow.shell_args.len() == 1u64
 
@@ -424,7 +424,7 @@ test "a rejected line anywhere sends the shell pair back where it came from" {
 test "a byte order mark does not swallow the first line" {
     // An editor that writes a BOM must not cost the reader their first key.
     let clean: ParseResult = parse("\u{FEFF}serum = oxide\nfont_size = 15\n")
-    assert clean.is_clean()
+    assert is_clean(clean)
     assert clean.warnings.len() == 0u64
     assert clean.marrow.serum == "oxide"
     assert clean.marrow.font_size == 15.0f32
@@ -453,7 +453,7 @@ test "a comment cannot decide where a line splits" {
 
     // A `#` inside quotes is part of the value, not a comment.
     let quoted: ParseResult = parse("font_family = \"Me # nlo\"\nshell = /bin/zsh # login\n")
-    assert quoted.is_clean()
+    assert is_clean(quoted)
     assert quoted.marrow.font_family == "Me # nlo"
     assert quoted.marrow.shell == "/bin/zsh"
 }

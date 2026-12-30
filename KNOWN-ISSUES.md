@@ -88,10 +88,27 @@ Evidence: 13 sanitizer runs after the change (6 x `--asan -k spawn`,
 caveat is that the flake was not reproduced beforehand, so these runs show the
 tests are stable, not that the specific failure is impossible.
 
-Still open, and separate: `blood lint` reports `sleep_in_test` on the 2 ms
-yield inside these loops. The lint suggests `std.sys.Clock.Fixed`, but these
-tests wait on a real `waitpid` — a fake clock cannot make a real child exit
-sooner. Removing the sleep means waiting on the process event itself.
+Closed, and separate: `blood lint` reported `sleep_in_test` on the 2 ms yield
+inside two of those loops (`ichor.vein.spawn /bin/echo ...` and
+`ichor.heart.pumping a live vein ...`). Both yields are gone and `blood lint`
+is clean.
+
+A fake clock was never the answer — these tests wait on a real `waitpid`, which
+no clock can hurry — but the yield was not buying anything either, because
+there are two phases and only one of them ever waits:
+
+- **Up to EOF**, `Vein.pump_within` blocks on the PTY master. That already *is*
+  the event itself, and the yield sat outside it.
+- **Past EOF**, there is no descriptor left to block on: EOF *is* the child
+  having closed the slave, so the only thing still outstanding is `waitpid`
+  catching up with an exit that has already happened. `pump_within` asks on
+  every call, so asking again straight away is quicker than sleeping 2 ms first
+  and no less certain.
+
+`pty` exposes no blocking child wait — `Pty.try_wait` is `WNOHANG`, and
+`Pty.close` reaps but consumes the `Pty`, which these tests still need — so
+that last stretch is a poll either way. The ten-second deadline above is still
+what turns a child that never exits into a failure, and it bounds the poll too.
 
 ## 4. Mouse selection: resolved by reading, not by dragging
 
