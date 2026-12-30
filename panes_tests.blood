@@ -160,3 +160,59 @@ test "directional focus answers from the frame the panes are drawn at" {
         }
     }
 }
+
+test "keyboard pane resize adjusts enclosing split ratio, clamps at bounds, and equalize resets to 50/50" {
+    let l = Layout.new()
+    l.add(1u64)
+    l.split(1u64, 2u64, true)   // side-by-side: 1 | 2
+    l.split(2u64, 3u64, false)  // stacked on right: 2 / 3
+
+    let before = l.frame(3u64, 1000.0f32, 600.0f32)
+    let w1_before = rect_of(before, 1u64).w
+    let h2_before = rect_of(before, 2u64).h
+
+    // Resize vertically from pane 3 adjusts the 2/3 stacked split.
+    assert l.resize_pane(3u64, 0i64, 1i64, 100u64)
+    let after_v = l.frame(3u64, 1000.0f32, 600.0f32)
+    assert rect_of(after_v, 2u64).h > h2_before
+
+    // Resize horizontally from pane 3 walks up past the vertical split to the 1|23 horizontal split.
+    assert l.resize_pane(3u64, 1i64, 0i64, 100u64)
+    let after_h = l.frame(3u64, 1000.0f32, 600.0f32)
+    assert rect_of(after_h, 1u64).w > w1_before
+
+    // Repeated resizes clamp cleanly at 900 and then return false.
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let _ = l.resize_pane(3u64, 1i64, 0i64, 100u64)
+        i += 1u64
+    }
+    assert !l.resize_pane(3u64, 1i64, 0i64, 100u64)
+
+    // Equalize restores every split in the tab to 50/50.
+    assert l.equalize(3u64)
+    assert !l.equalize(3u64)
+    let eq = l.frame(3u64, 1000.0f32, 600.0f32)
+    assert std.f32.abs(rect_of(eq, 1u64).w - w1_before) < 0.01f32
+    assert std.f32.abs(rect_of(eq, 2u64).h - h2_before) < 0.01f32
+}
+
+test "move_tab reorders tabs left and right and stops at the ends" {
+    let l = Layout.new()
+    l.add(10u64)
+    l.add(20u64)
+    l.add(30u64)
+
+    assert l.move_tab(0u64, -1i64).is_none()
+    assert l.move_tab(2u64, 1i64).is_none()
+
+    assert l.move_tab(0u64, 1i64) == .Some(1u64)
+    assert l.selected(0u64) == 20u64
+    assert l.selected(1u64) == 10u64
+    assert l.selected(2u64) == 30u64
+
+    assert l.move_tab(2u64, -1i64) == .Some(1u64)
+    assert l.selected(0u64) == 20u64
+    assert l.selected(1u64) == 30u64
+    assert l.selected(2u64) == 10u64
+}
