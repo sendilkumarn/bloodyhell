@@ -468,10 +468,12 @@ pub fn Body.cursor_failed(b: Body) -> bool {
 }
 
 /// Effective cursor colour for the active vein (`serum.venous` while failed,
-/// otherwise `palette.get(.Cursor)`).
+/// otherwise the active terminal's live `palette.get(.Cursor)`).
 pub fn Body.cursor_color(b: Body) -> vt.Rgb {
     if b.cursor_failed() {
         b.serum.venous
+    } else if b.active_vein < b.panes.len() {
+        b.panes[b.active_vein].vein.terminal.palette.get(.Cursor)
     } else {
         b.palette.get(.Cursor)
     }
@@ -542,7 +544,12 @@ pub fn Body.flush_amount(b: Body) -> f32 {
 
 /// Current viewport/root ground color, warmed toward `serum.venous` while Flush is active.
 pub fn Body.ground_color(b: Body) -> ui.Color {
-    let bg: ui.Color = ichor.perfuse.rgb_to_ui(b.palette.get(.Background))
+    let bg_rgb: vt.Rgb = if b.active_vein < b.panes.len() {
+        b.panes[b.active_vein].vein.terminal.palette.get(.Background)
+    } else {
+        b.palette.get(.Background)
+    }
+    let bg: ui.Color = ichor.perfuse.rgb_to_ui(bg_rgb)
     if !b.marrow.motion.allows_effects() {
         return bg
     }
@@ -696,7 +703,8 @@ priv fn append_vein(
     let prev_pos: f32 = b.clamp_position()
     let had_multiple: bool = b.panes.len() > 0u64
     let cache: ichor.perfuse.PerfusionCache = ichor.perfuse.PerfusionCache.new()
-    let _ = cache.sync_and_clear(mut v.terminal, b.palette, b.now_ns, b.marrow.motion.allows_effects())
+    let pal: vt.Palette = v.terminal.palette.clone()
+    let _ = cache.sync_and_clear(mut v.terminal, pal, b.now_ns, b.marrow.motion.allows_effects())
 
     let vid: u64 = b.next_vein_id
     b.next_vein_id += 1u64
@@ -814,6 +822,11 @@ pub fn Body.pump_all(
                         any_visual = true
                     }
                 },
+                .PaletteChanged => {
+                    if i == b.active_vein || b.layout.tab(b.panes[i].id) == active_tab(b) {
+                        any_visual = true
+                    }
+                },
                 .Flatline(_) => {
                     flatlined = true
                 },
@@ -834,13 +847,14 @@ pub fn Body.pump_all(
         }
 
         if i < b.panes.len() {
+            let pal: vt.Palette = b.panes[i].vein.terminal.palette.clone()
             if b.panes[i].cache.sync_and_clear(
                 mut b.panes[i].vein.terminal,
-                b.palette,
+                pal,
                 b.now_ns,
                 b.marrow.motion.allows_effects(),
             ) {
-                if i == b.active_vein {
+                if i == b.active_vein || b.layout.tab(b.panes[i].id) == active_tab(b) {
                     any_visual = true
                 }
             }
@@ -999,11 +1013,7 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                 } else {
                     b.metrics
                 }
-                let bg_override: Option<ui.Color> = if b.flush_amount() > 0.0f32 {
-                    .Some(bg_ui)
-                } else {
-                    .None
-                }
+                let flushing: bool = b.flush_amount() > 0.0f32
                 let height = b.window_h - b.vein_bar_height()
                 let frame = pane_frame(b, b.active_vein_id())
                 let clip = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
@@ -1018,6 +1028,21 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                     }
                     v.stack_at("pane", pane.id, ui.Box { pad, w: .Fill, h: .Fill }) { mut v =>
                         v.stack("surface", ui.Box.fill().with_style(clip)) { mut v =>
+                            let pane_pal: vt.Palette = b.panes[idx].vein.terminal.palette
+                            let pane_bg_override: Option<ui.Color> = if flushing {
+                                let pbg: ui.Color = ichor.perfuse.rgb_to_ui(pane_pal.get(.Background))
+                                let fl: ui.Color = match b.flush_start_ns {
+                                    .Some(t0) => ichor.perfuse.flush_ground_color(
+                                        pbg,
+                                        ichor.perfuse.rgb_to_ui(b.serum.venous),
+                                        ichor.perfuse.elapsed_ns_since(b.now_ns, t0),
+                                    ),
+                                    .None => pbg,
+                                }
+                                .Some(fl)
+                            } else {
+                                .None
+                            }
                             let opts: ichor.perfuse.PerfusionOptions = ichor.perfuse.PerfusionOptions {
                                 origin_x: b.marrow.window_padding,
                                 origin_y: b.marrow.window_padding,
@@ -1027,7 +1052,7 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                                 blink_on: true,
                                 cursor_alpha: if idx == b.active_vein { b.cursor_alpha() } else { 0.55f32 },
                                 cursor_color_override: if idx == b.active_vein { b.cursor_color_override() } else { .None },
-                                bg_override,
+                                bg_override: pane_bg_override,
                                 bleed_now_ns: b.now_ns,
                                 bleed_fresh: ichor.perfuse.rgb_to_ui(ichor.serum.FRESH_RGB),
                                 motion: b.marrow.motion,
@@ -1040,7 +1065,7 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                                 mut v,
                                 b.panes[idx].cache,
                                 b.panes[idx].vein.terminal,
-                                b.palette,
+                                pane_pal,
                                 opts,
                                 b.image_cache,
                                 pane.id,
@@ -2217,9 +2242,10 @@ priv fn resize_all_veins(mut b: Body) needs { pty.PtySys } {
             }
             b.panes[i].vein.resize_with_pixels(grid.rows, grid.cols, px)
             if i < b.panes.len() {
+                let pal: vt.Palette = b.panes[i].vein.terminal.palette.clone()
                 let _ = b.panes[i].cache.sync_and_clear(
                     mut b.panes[i].vein.terminal,
-                    b.palette,
+                    pal,
                     b.now_ns,
                     b.marrow.motion.allows_effects(),
                 )
@@ -2261,9 +2287,10 @@ priv fn switch_active_vein(
 
 priv fn sync_active_cache(mut b: Body) {
     if b.active_vein < b.panes.len() {
+        let pal: vt.Palette = b.panes[b.active_vein].vein.terminal.palette.clone()
         let _ = b.panes[b.active_vein].cache.sync_and_clear(
             mut b.panes[b.active_vein].vein.terminal,
-            b.palette,
+            pal,
             b.now_ns,
             b.marrow.motion.allows_effects(),
         )
