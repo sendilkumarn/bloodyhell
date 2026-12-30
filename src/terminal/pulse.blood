@@ -169,24 +169,9 @@ pub fn default_bindings() -> Vec<Binding> {
     out
 }
 
-priv fn ascii_lower_str(s: str) -> str {
-    let b: std.text.Builder = std.text.Builder.new()
-    let i: u64 = 0u64
-    while i < s.len() {
-        let c: u8 = s.byte(i)
-        if c >= 0x41u8 && c <= 0x5Au8 {
-            b.push_byte(c + 32u8)
-        } else {
-            b.push_byte(c)
-        }
-        i += 1u64
-    }
-    b.finish()
-}
-
 /// Parse a reflex action name used in `marrow`'s `bind = chord = action`.
 pub fn parse_reflex_name(name: str) -> Option<Reflex> {
-    match ascii_lower_str(name.trim()) {
+    match std.text.ascii_lower_str(name.trim()) {
         "aspirate" | "copy" => .Some(.Aspirate),
         "transfuse" | "paste" => .Some(.Transfuse),
         "draw" | "new_tab" => .Some(.Draw),
@@ -219,7 +204,7 @@ pub fn parse_reflex_name(name: str) -> Option<Reflex> {
 /// Parse one `marrow.BindOverride` (`"cmd+shift+r"`, `"reload_marrow"`) into a `Binding`.
 pub fn parse_bind_override(ov: ichor.marrow.BindOverride) -> Option<Binding> {
     let .Some(reflex) = parse_reflex_name(ov.action) else { return .None }
-    let chord: str = ascii_lower_str(ov.chord.trim())
+    let chord: str = std.text.ascii_lower_str(ov.chord.trim())
     if chord.is_empty() { return .None }
 
     let mods: ui.Mods = ui.Mods {}
@@ -1212,3 +1197,226 @@ test "handle_input_event tracks pointer drag state and dispatches keys, text, an
         == .Bytes(std.bytes.of_str("\x1b[O"))
     assert ptr.held_button.is_none()
 }
+
+test "the scalar predicates admit what a key may carry and refuse what it may not" {
+    // A key event carrying 0, a surrogate half, or a value past Unicode is not
+    // a character, and encoding one would put bytes on the wire that no
+    // program can read back.
+    assert is_valid_key_scalar(0x41u32)
+    assert is_valid_key_scalar(0x20u32)
+    assert is_valid_key_scalar(0x10FFFFu32)
+    assert !is_valid_key_scalar(0u32)
+    assert !is_valid_key_scalar(0x110000u32)
+    assert !is_valid_key_scalar(0xD800u32)
+    assert !is_valid_key_scalar(0xDFFFu32)
+    assert is_valid_key_scalar(0xD7FFu32)
+    assert is_valid_key_scalar(0xE000u32)
+
+    // Printable is a narrower question: a control byte is a valid scalar but
+    // is not text the child should receive as text.
+    assert is_printable_scalar(0x20u32)
+    assert is_printable_scalar(0x41u32)
+    assert is_printable_scalar(0x1F600u32)
+    assert !is_printable_scalar(0x1Fu32)
+    assert !is_printable_scalar(0u32)
+    assert !is_printable_scalar(0x7Fu32)
+    // The byte either side of DEL is printable, which is where an off-by-one
+    // would show.
+    assert is_printable_scalar(0x7Eu32)
+    assert is_printable_scalar(0x80u32)
+}
+
+test "a chord or action with a non-ASCII character is refused, not fatal" {
+    // `pulse` used to fold case with its own loop over bytes, pushing each one
+    // into a text Builder. A byte of a multi-byte character is not a character,
+    // so `push_byte` trapped on it -- and the strings it folds come straight
+    // from a marrow file. A line as ordinary as `bind = cmd+\u{00E9} = copy`
+    // crashed ichor on launch. It now uses the stdlib fold, which is the one
+    // `marrow` was already using a few modules away.
+    let ov: ichor.marrow.BindOverride = ichor.marrow.BindOverride {
+        chord: "cmd+\u{00E9}", action: "copy",
+    }
+    assert parse_bind_override(ov).is_none()
+    let action: ichor.marrow.BindOverride = ichor.marrow.BindOverride {
+        chord: "cmd+r", action: "c\u{00F6}py",
+    }
+    assert parse_bind_override(action).is_none()
+    assert parse_reflex_name("c\u{00F6}py").is_none()
+    assert parse_reflex_name("\u{1F600}").is_none()
+
+    // And the whole table still builds from a marrow carrying one, rather
+    // than taking the process down with it.
+    let r: ichor.marrow.ParseResult = ichor.marrow.parse("bind = cmd+\u{00E9} = copy")
+    assert r.marrow.binds.len() == 1u64
+    assert bindings_for_marrow(r.marrow).len() == default_bindings().len()
+
+
+    assert scalar_to_str(0x41u32) == "A"
+    assert scalar_to_str(0x20u32) == " "
+    assert scalar_to_str(0x00E9u32) == "\u{00E9}"
+    assert scalar_to_str(0x1F600u32) == "\u{1F600}"
+}
+
+test "normalize_binding_key folds a letter so a chord matches either case" {
+    // `bind = cmd+R` and `bind = cmd+r` are the same chord; the table is
+    // keyed on the folded form so a lookup finds one entry either way.
+    assert normalize_binding_key(.Char { ch: 65u32 }) == ui.KeyIn.Char { ch: 97u32 }
+    assert normalize_binding_key(.Char { ch: 90u32 }) == ui.KeyIn.Char { ch: 122u32 }
+    assert normalize_binding_key(.Char { ch: 97u32 }) == ui.KeyIn.Char { ch: 97u32 }
+    // Digits, punctuation and the bytes either side of A-Z are untouched.
+    assert normalize_binding_key(.Char { ch: 48u32 }) == ui.KeyIn.Char { ch: 48u32 }
+    assert normalize_binding_key(.Char { ch: 64u32 }) == ui.KeyIn.Char { ch: 64u32 }
+    assert normalize_binding_key(.Char { ch: 91u32 }) == ui.KeyIn.Char { ch: 91u32 }
+    // A named key is not a character and passes straight through.
+    assert normalize_binding_key(.Enter) == ui.KeyIn.Enter
+    assert normalize_binding_key(.Escape) == ui.KeyIn.Escape
+}
+
+test "parse_reflex_name accepts both the lexicon and the plain name for it" {
+    // ichor's own words, and the ordinary terminal words beside them, because
+    // somebody writing a binding should not have to learn the lexicon first.
+    assert parse_reflex_name("aspirate") == .Some(Reflex.Aspirate)
+    assert parse_reflex_name("copy") == .Some(Reflex.Aspirate)
+    assert parse_reflex_name("transfuse") == .Some(Reflex.Transfuse)
+    assert parse_reflex_name("paste") == .Some(Reflex.Transfuse)
+    assert parse_reflex_name("draw") == .Some(Reflex.Draw)
+    assert parse_reflex_name("new_tab") == .Some(Reflex.Draw)
+    assert parse_reflex_name("clamp") == .Some(Reflex.Clamp)
+    assert parse_reflex_name("close") == .Some(Reflex.Clamp)
+    assert parse_reflex_name("split_right") == .Some(Reflex.Split(true))
+    assert parse_reflex_name("split_down") == .Some(Reflex.Split(false))
+
+    // Case and surrounding space are not part of the name.
+    assert parse_reflex_name("  COPY  ") == .Some(Reflex.Aspirate)
+    assert parse_reflex_name("Next_Tab") == .Some(Reflex.NextVein)
+
+    // A name that is not a reflex binds nothing rather than binding something
+    // close to it.
+    assert parse_reflex_name("explode").is_none()
+    assert parse_reflex_name("").is_none()
+    assert parse_reflex_name("cop").is_none()
+}
+
+test "parse_bind_override reads a chord into modifiers and a key" {
+    // The documented example.
+    let ov: ichor.marrow.BindOverride = ichor.marrow.BindOverride {
+        chord: "cmd+shift+r", action: "reload_marrow",
+    }
+    if parse_bind_override(ov) is .Some(b) {
+        assert b.mods.cmd && b.mods.shift
+        assert !b.mods.ctrl && !b.mods.opt
+        assert b.key == ui.KeyIn.Char { ch: 114u32 }
+    } else {
+        assert false
+    }
+
+    // Every modifier, in any order and any case, and a named key.
+    let all: ichor.marrow.BindOverride = ichor.marrow.BindOverride {
+        chord: "OPT+Ctrl+CMD+shift+Enter", action: "copy",
+    }
+    if parse_bind_override(all) is .Some(b) {
+        assert b.mods.cmd && b.mods.shift && b.mods.ctrl && b.mods.opt
+        assert b.key == ui.KeyIn.Enter
+        assert b.reflex == Reflex.Aspirate
+    } else {
+        assert false
+    }
+
+    // A letter is folded, so `cmd+R` and `cmd+r` are one binding.
+    let upper: ichor.marrow.BindOverride = ichor.marrow.BindOverride {
+        chord: "cmd+R", action: "copy",
+    }
+    if parse_bind_override(upper) is .Some(b) {
+        assert b.key == ui.KeyIn.Char { ch: 114u32 }
+    } else {
+        assert false
+    }
+
+    // Nothing to bind, no key, or an action that is not a reflex: each binds
+    // nothing rather than half a binding.
+    assert parse_bind_override(ichor.marrow.BindOverride { chord: "", action: "copy" }).is_none()
+    assert parse_bind_override(ichor.marrow.BindOverride { chord: "cmd+", action: "copy" }).is_none()
+    assert parse_bind_override(ichor.marrow.BindOverride { chord: "cmd+shift", action: "copy" }).is_none()
+    assert parse_bind_override(ichor.marrow.BindOverride { chord: "cmd+r", action: "explode" }).is_none()
+}
+
+test "bindings_for_marrow puts the user's overrides ahead of the defaults" {
+    // No overrides: just the defaults, in their order.
+    let plain: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+    let defaults: Vec<Binding> = default_bindings()
+    assert bindings_for_marrow(plain).len() == defaults.len()
+
+    // An override is prepended, so a lookup that scans in order finds it
+    // before the default it is meant to replace. That precedence is the whole
+    // point of the setting.
+    let m: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+    m.binds.push(ichor.marrow.BindOverride { chord: "cmd+r", action: "reload_marrow" })
+    let with_one: Vec<Binding> = bindings_for_marrow(m)
+    assert with_one.len() == defaults.len() + 1u64
+    assert with_one[0].key == ui.KeyIn.Char { ch: 114u32 }
+    assert with_one[0].mods.cmd
+
+    // An override that does not parse is dropped rather than failing the
+    // whole table: the rest of the user's bindings still work.
+    let bad: ichor.marrow.Marrow = ichor.marrow.Marrow.default()
+    bad.binds.push(ichor.marrow.BindOverride { chord: "cmd+r", action: "explode" })
+    assert bindings_for_marrow(bad).len() == defaults.len()
+}
+
+test "wheel_deltas_to_button picks one axis and refuses a non-scroll" {
+    // The dominant axis wins, and the sign picks the direction.
+    assert wheel_deltas_to_button(0.0f32, -1.0f32) == .Some(vt.MouseButton.WheelUp)
+    assert wheel_deltas_to_button(0.0f32, 1.0f32) == .Some(vt.MouseButton.WheelDown)
+    assert wheel_deltas_to_button(-1.0f32, 0.0f32) == .Some(vt.MouseButton.WheelLeft)
+    assert wheel_deltas_to_button(1.0f32, 0.0f32) == .Some(vt.MouseButton.WheelRight)
+
+    // A diagonal resolves to one button, never two events: vertical wins a
+    // tie, which is what a trackpad's noisy horizontal component needs.
+    assert wheel_deltas_to_button(0.5f32, -2.0f32) == .Some(vt.MouseButton.WheelUp)
+    assert wheel_deltas_to_button(2.0f32, -0.5f32) == .Some(vt.MouseButton.WheelRight)
+    assert wheel_deltas_to_button(1.0f32, -1.0f32) == .Some(vt.MouseButton.WheelUp)
+
+    // No movement is not a scroll, and neither is a non-finite delta, which a
+    // trackpad can produce at the end of a fling.
+    assert wheel_deltas_to_button(0.0f32, 0.0f32).is_none()
+    assert wheel_deltas_to_button(std.f32.NAN, 1.0f32).is_none()
+    assert wheel_deltas_to_button(1.0f32, std.f32.NAN).is_none()
+    assert wheel_deltas_to_button(std.f32.INFINITY, 0.0f32).is_none()
+}
+
+test "button_to_vt maps each pointer button and PointerState.reset forgets the held one" {
+    assert button_to_vt(.Left) == vt.MouseButton.Left
+    assert button_to_vt(.Middle) == vt.MouseButton.Middle
+    assert button_to_vt(.Right) == vt.MouseButton.Right
+
+    // A held button is forgotten on blur or cancel, so a drag that ended
+    // outside the window does not keep reporting motion as a drag.
+    let s: PointerState = PointerState.new()
+    assert s.held_button.is_none()
+    s.held_button = .Some(.Left)
+    assert s.held_button.is_some()
+    s.reset()
+    assert s.held_button.is_none()
+    s.reset()
+    assert s.held_button.is_none()
+}
+
+test "GridMetrics.is_valid refuses metrics that would divide by zero or by NaN" {
+    let ok: GridMetrics = GridMetrics { cell_width: 8.0f32, cell_height: 16.0f32 }
+    assert ok.is_valid()
+
+    // A zero or negative cell turns a pointer position into a division by
+    // zero or a negative column, so it is refused before any arithmetic.
+    assert !GridMetrics { cell_width: 0.0f32, cell_height: 16.0f32 }.is_valid()
+    assert !GridMetrics { cell_width: 8.0f32, cell_height: 0.0f32 }.is_valid()
+    assert !GridMetrics { cell_width: -8.0f32, cell_height: 16.0f32 }.is_valid()
+
+    // Non-finite anywhere, including the origin and the backing scale.
+    assert !GridMetrics { cell_width: std.f32.NAN, cell_height: 16.0f32 }.is_valid()
+    assert !GridMetrics { cell_width: 8.0f32, cell_height: std.f32.INFINITY }.is_valid()
+    assert !GridMetrics { origin_x: std.f32.NAN, cell_width: 8.0f32, cell_height: 16.0f32 }.is_valid()
+    assert !GridMetrics { origin_y: std.f32.NAN, cell_width: 8.0f32, cell_height: 16.0f32 }.is_valid()
+    assert !GridMetrics { cell_width: 8.0f32, cell_height: 16.0f32, scale: 0.0f32 }.is_valid()
+    assert !GridMetrics { cell_width: 8.0f32, cell_height: 16.0f32, scale: std.f32.NAN }.is_valid()
+}
+
