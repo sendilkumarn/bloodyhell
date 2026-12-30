@@ -1896,3 +1896,32 @@ test "ToggleHud reflex toggles runtime telemetry HUD and records pump timing" {
         b.clamp_all()
     }
 }
+
+test "live marrow reload applies serum, hex color overrides, font size, and custom keybindings" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let initial_m: ichor.marrow.Marrow = ichor.marrow.Marrow { motion: .Still, ..ichor.marrow.Marrow.default() }
+        let t: vt.Terminal = ichor.vein.build_terminal(initial_m, 12u64, 40u64)
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t, .None))
+        let b: Body = Body.from_veins(move veins, initial_m, ichor.serum.arterial())
+
+        let cfg: str = "serum = plasma\nfont_size = 18\ncolor_bg = #102030\ncolor_cursor = #ff00aa\nbind = cmd+shift+r = reload_marrow\n"
+        let parsed: ichor.marrow.ParseResult = ichor.marrow.parse(cfg)
+        assert parsed.errors.is_empty()
+        assert parsed.marrow.binds.len() == 1u64
+        assert parsed.marrow.color_bg == .Some(vt.Rgb { r: 0x10u8, g: 0x20u8, b: 0x30u8 })
+        assert parsed.marrow.color_cursor == .Some(vt.Rgb { r: 0xFFu8, g: 0x00u8, b: 0xAAu8 })
+
+        b.reload_marrow(move parsed.marrow)
+        assert b.font_size == 18.0f32
+        assert b.serum.name == "plasma"
+        assert b.serum.bg == vt.Rgb { r: 0x10u8, g: 0x20u8, b: 0x30u8 }
+        assert b.cursor_color() == vt.Rgb { r: 0xFFu8, g: 0x00u8, b: 0xAAu8 }
+        assert ichor.pulse.match_binding(
+            b.bindings.view_of(),
+            .Char { ch: 114u32 },
+            ui.Mods { cmd: true, shift: true },
+        ) == .Some(.ReloadMarrow)
+        b.clamp_all()
+    }
+}

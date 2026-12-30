@@ -42,6 +42,18 @@ pub fn Serum.to_palette(s: Serum) -> vt.Palette {
     }
 }
 
+/// Apply optional per-token color overrides from `m` onto a base `Serum`.
+pub fn apply_overrides(s: Serum, m: ichor.marrow.Marrow) -> Serum {
+    Serum {
+        bg: m.color_bg ?? s.bg,
+        fg: m.color_fg ?? s.fg,
+        cursor: m.color_cursor ?? s.cursor,
+        selection_bg: m.color_selection_bg ?? s.selection_bg,
+        selection_fg: m.color_selection_fg ?? s.selection_fg,
+        ..s.clone()
+    }
+}
+
 /// Convert one 8-bit sRGB channel to linear light per WCAG 2.1.
 priv fn srgb_channel_to_linear(c: u8) -> f64 {
     let s: f64 = c.to_f64() / 255.0f64
