@@ -185,30 +185,45 @@ the alternate screen regardless of its marks.
 
 ## 7. Search marks and rows pinned below a scrolling region
 
-**Status:** open, narrow, understood. Not a correctness risk outside the case
-described.
+**Status:** fixed. One honest limit remains, below.
 
 The selected search match is remembered as a *lifetime row* — rows the clot has
 already evicted, plus the row the match sits on — which is stable across
 eviction, and compared only within one reflow generation, which makes it stable
 across resets and rewraps.
 
-It is not stable for a row pinned below a partial scrolling region. A program
+That was not stable for a row pinned below a partial scrolling region. A program
 that sets a region from the top of the screen to just above a status line makes
 `vt.screen_scroll_up_ext` append to the clot and copy the pinned rows to higher
-absolute rows, so a match on that status line gets a new lifetime row without
-moving on screen. A rescan then reads it as "the selected match is gone", places
-the selection after it, and under continuous output Enter can keep landing on it
+absolute rows, so a match on that status line got a new lifetime row without
+moving on screen. A rescan read that as "the selected match is gone", placed the
+selection after it, and under continuous output Enter could keep landing on it
 instead of moving on.
 
-Two ways to close it, neither done:
+`search` now records the region with each group — the screen's height, the last
+row of its scrolling region, and the clot length that turns an absolute row into
+a screen row. A `Mark` taken on a row below a region that ends above the last
+row keeps the *screen* row it sits on, and `Results.anchor_row` resolves that
+screen row against the clot as it is at restore time, so the pinned row is found
+where it actually is. Every other match is still named by its lifetime row.
 
-- `vt.Screen` exposes `scroll_top` and `scroll_bottom`, so a mark below an
-  unchanged scrolling region could keep its live-screen row alongside its
-  lifetime row and be matched on that instead. This needs the region to be
-  read at scan time and compared at restore time, and it only holds while the
-  region itself does not move.
-- Better, but not available today: a row identity that survives being copied.
-  `vt` has `RowId`, but `Terminal.row_id` addresses the viewport, not an
-  absolute row, so there is no way to ask for the identity of a match sitting
-  in the clot.
+`vt.RowId` is no help here, and not only because `Terminal.row_id` addresses the
+viewport: `PageList.copy_row_within` keeps the *destination* row's id, so a
+pinned row's identity does not travel with its contents.
+
+The limit: a screen row only names the match while the row is still pinned on a
+screen of the same height. Narrowing the region is fine — `DECSTBM` moves
+nothing by itself, so a row pinned below the old region is pinned below the
+narrower one too — but widening it, putting it back over the whole screen, or
+resizing hands the row back to ordinary scrolling at a moment nothing in
+`search` can see. The mark then falls back to its lifetime row, which places the
+selection rather than matching it: the same answer a width change gets, and for
+the same reason. Closing that too would need either a row identity in `vt` that
+survives being copied, or a signal when the region changes.
+
+Covered by `search_tests.blood`: four unit tests over the placement itself
+(pinned rows anchored across region scrolls, region-internal matches still
+following their lifetime rows, duplicate occurrences on one pinned cell, and
+each way a region can move), and three through a real `vt` — a `DECSTBM` status
+line that Enter no longer repeats, `CSI r` plus `CSI S` putting the region back,
+and a resize under one.

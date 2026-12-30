@@ -20,6 +20,17 @@ pub struct Results {
     /// The screen's reflow generation when it was scanned. A reset or a
     /// rewrap moves every row, and neither changes the width.
     pub reflow: u64,
+    /// Rows on the screen this was scanned from.
+    pub rows: u64,
+    /// The last row of the scrolling region, as a live screen row. A region
+    /// that ends above `rows - 1` pins the rows underneath it: scrolling
+    /// inside the region appends to the clot and copies those rows to higher
+    /// absolute rows, leaving them exactly where they were on screen.
+    pub region_bottom: u64,
+    /// Rows in the clot when this was scanned, which is the absolute row the
+    /// live screen starts at — what turns a match's absolute row into the
+    /// screen row it is displayed on.
+    pub clot: u64,
     pub matches: Vec<vt.SearchMatch>,
 }
 
@@ -27,6 +38,28 @@ pub struct Results {
 /// eviction changes.
 pub fn Results.lifetime_row(g: Results, i: u64) -> u64 {
     g.evicted.wrapping_add(g.matches[i].abs_row)
+}
+
+/// True when the scrolling region ends above the last row, so the rows below
+/// it are pinned there while the region scrolls.
+pub fn Results.has_pinned_rows(g: Results) -> bool {
+    g.region_bottom + 1u64 < g.rows
+}
+
+/// The live screen row match `i` is displayed on, when it sits below a
+/// partial scrolling region, and `.None` otherwise.
+///
+/// A lifetime row is the stable name for every other match: the clot only
+/// ever grows at the top, so evicting rows renumbers a match without moving
+/// it. A row pinned below a scrolling region is the one exception — each
+/// scroll inside the region appends a row to the clot and copies the pinned
+/// row down to keep it on screen, so its lifetime row counts the scrolls
+/// while the row itself has not gone anywhere.
+pub fn Results.pinned_row(g: Results, i: u64) -> Option<u64> {
+    if !g.has_pinned_rows() { return .None }
+    let abs: u64 = g.matches[i].abs_row
+    if abs < g.clot + g.region_bottom + 1u64 { return .None }
+    .Some(abs - g.clot)
 }
 
 /// How many earlier matches sit on exactly the same cell as match `i`.
@@ -67,6 +100,23 @@ pub fn evicted_rows(t: vt.Terminal) -> u64 {
     if t.is_alt_screen() { t.alt.evicted_rows } else { t.primary.evicted_rows }
 }
 
+/// Rows on the pane's active screen.
+///
+/// `Terminal.size` always reports the primary screen, and the two are kept
+/// the same size — but which one a region bound belongs to is the active one,
+/// so read both from the same place.
+pub fn screen_rows(t: vt.Terminal) -> u64 {
+    if t.is_alt_screen() { t.alt.rows } else { t.primary.rows }
+}
+
+/// The last row of the active screen's scrolling region, as a live screen row.
+///
+/// `vt` keeps this at `rows - 1` until `DECSTBM` narrows it, and puts it back
+/// there on a reset, a resize and `DECALN`.
+pub fn region_bottom(t: vt.Terminal) -> u64 {
+    if t.is_alt_screen() { t.alt.scroll_bottom } else { t.primary.scroll_bottom }
+}
+
 /// True when the results held for pane `id` were scanned at the shape the
 /// pane has now: same width, same screen, same reflow generation.
 ///
@@ -96,7 +146,10 @@ pub fn Results.is_current(g: Results, generation: u64) -> bool {
 /// The selected match cannot be remembered as an index into the result list:
 /// output in an earlier pane inserts matches ahead of it and every later index
 /// shifts by one, which walks the selection backwards on each rescan.
-@derive(Copy, Eq, Show)
+///
+/// Moved rather than copied: nine fields of it, taken once per navigation, is
+/// not worth an implicit copy on every read.
+@derive(Eq, Show)
 pub struct Mark {
     pub id: u64,
     /// Counted from the pane's first ever row, so eviction cannot move it.
@@ -113,6 +166,14 @@ pub struct Mark {
     /// A grapheme can hold the same scalar more than once, so two matches
     /// can land on one cell and only their order tells them apart.
     pub dup: u64,
+    /// The screen's height when the mark was taken. `pinned_row` is counted
+    /// on that screen, and a resize moves rows between the clot and the live
+    /// screen, so a screen of another height is not the one it was counted on.
+    pub rows: u64,
+    /// The live screen row the match sat on, when it sat below a partial
+    /// scrolling region. That row keeps its place on screen while the region
+    /// scrolls underneath it, and its lifetime row does not.
+    pub pinned_row: Option<u64>,
 }
 
 pub struct Search {
@@ -217,6 +278,8 @@ pub fn Search.mark(s: Search) -> Option<Mark> {
                 alt: g.alt,
                 reflow: g.reflow,
                 dup: g.duplicates_before(i),
+                rows: g.rows,
+                pinned_row: g.pinned_row(i),
             })
         }
     }
@@ -314,19 +377,49 @@ priv fn Search.locate(s: Search, m: Mark, prior_ids: [u64]) -> Placement {
     .After(s.count)
 }
 
+/// The lifetime row `m` names, in the numbering `g` was scanned with.
+///
+/// Its own `lifetime_row` for all but one case: a match pinned below a
+/// partial scrolling region did not move when the region scrolled, but every
+/// such scroll appended a row to the clot and copied the pinned row down to
+/// keep it in place, so its lifetime row counted the scrolls rather than
+/// naming the row. While the row is still pinned, the screen row is the part
+/// that stayed put, and the lifetime row *that* row has now is what the mark
+/// means.
+///
+/// Two things have to hold for that screen row to still name the match, and
+/// the stale lifetime row is used when either does not — which places the
+/// selection rather than matching it, the same answer a width change gets and
+/// for the same reason:
+///
+/// - **The screen is the same height.** A resize moves rows between the clot
+///   and the live screen without moving them in absolute terms, so it leaves
+///   lifetime rows alone and screen rows wrong.
+/// - **The row is still below the region.** Narrowing a region moves nothing,
+///   so a row pinned under the old one is pinned under the narrower one too;
+///   widening it, or putting it back over the whole screen, hands the row
+///   back to the scrolling it was pinned against, at a moment nothing here
+///   can see.
+priv fn Results.anchor_row(g: Results, m: Mark) -> u64 {
+    let .Some(screen_row) = m.pinned_row else { return m.lifetime_row }
+    if g.rows != m.rows || screen_row <= g.region_bottom { return m.lifetime_row }
+    g.evicted.wrapping_add(g.clot + screen_row)
+}
+
 /// Find `m` among `g`'s matches, which are ordered by row and then column.
 ///
 /// A lower-bound search rather than a walk: a quiet pane with a large clot
 /// and a one-character query holds a great many matches, and the selection is
 /// often near the end of them.
 priv fn locate_in(g: Results, m: Mark) -> Placement {
+    let want: u64 = g.anchor_row(m)
     let lo: u64 = 0u64
     let hi: u64 = g.matches.len()
     while lo < hi {
         let mid: u64 = lo + (hi - lo) / 2u64
         let row: u64 = g.lifetime_row(mid)
         let col: u64 = g.matches[mid].start_col
-        if row < m.lifetime_row || (row == m.lifetime_row && col < m.start_col) {
+        if row < want || (row == want && col < m.start_col) {
             lo = mid + 1u64
         } else {
             hi = mid
@@ -335,23 +428,23 @@ priv fn locate_in(g: Results, m: Mark) -> Placement {
     // Among matches on the same cell, the one the mark counted to.
     let at: u64 = lo + m.dup
     if at < g.matches.len()
-        && g.lifetime_row(at) == m.lifetime_row
+        && g.lifetime_row(at) == want
         && g.matches[at].start_col == m.start_col {
         return .Exact(g.first + at)
     }
     // That occurrence is gone. The ones still on the cell came before it, so
     // its place is after them — falling back to the start of the run would
     // send Enter to an occurrence the user has already seen.
-    let run_end: u64 = lo + same_cell_run(g, lo, m)
+    let run_end: u64 = lo + same_cell_run(g, lo, want, m.start_col)
     .After(g.first + run_end)
 }
 
-/// How many matches starting at `from` share the mark's cell.
-priv fn same_cell_run(g: Results, from: u64, m: Mark) -> u64 {
+/// How many matches starting at `from` sit on row `row`, column `col`.
+priv fn same_cell_run(g: Results, from: u64, row: u64, col: u64) -> u64 {
     let n: u64 = 0u64
     while from + n < g.matches.len()
-        && g.lifetime_row(from + n) == m.lifetime_row
-        && g.matches[from + n].start_col == m.start_col {
+        && g.lifetime_row(from + n) == row
+        && g.matches[from + n].start_col == col {
         n += 1u64
     }
     n
@@ -470,7 +563,11 @@ priv fn Search.scan(
                 first, evicted: evicted_rows(panes[i].vein.terminal),
                 cols: panes[i].vein.terminal.size().cols,
                 alt: panes[i].vein.terminal.is_alt_screen(),
-                reflow: reflow_gen(panes[i].vein.terminal), matches: move matches,
+                reflow: reflow_gen(panes[i].vein.terminal),
+                rows: screen_rows(panes[i].vein.terminal),
+                region_bottom: region_bottom(panes[i].vein.terminal),
+                clot: panes[i].vein.terminal.scrollback_len(),
+                matches: move matches,
             })
         }
         i += 1u64
@@ -681,7 +778,7 @@ priv fn rebuild_keeping_place(mut b: Body, reverse: bool) -> bool {
     // would be skipped.
     let pending: bool = b.search.pending_mark.is_some()
     let mark: Option<ichor.search.Mark> = match b.search.pending_mark {
-        .Some(m) => .Some(m),
+        .Some(m) => .Some(m.clone()),
         .None => b.search.mark(),
     }
     // The order that goes with the mark: the one captured when it was taken
@@ -768,8 +865,9 @@ priv fn search_key(mut b: Body, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<
             // left the mark for this moment, when the direction is known.
             match b.search.pending_mark {
                 .Some(m) => {
+                    let held: ichor.search.Mark = m.clone()
                     let prior: Vec<u64> = b.search.pending_prior.clone()
-                    b.search.restore(m, reverse, prior.view_of())
+                    b.search.restore(held, reverse, prior.view_of())
                 },
                 // A selection a rescan chose and nobody has seen is shown,
                 // not stepped over.
