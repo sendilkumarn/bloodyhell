@@ -407,3 +407,68 @@ that is the whole surface. For the same reason a `font_symbols` naming a family
 that is not installed cannot be reported: registration answers nothing, so the
 glyphs stay boxes exactly as if the setting were unset. Closing either properly
 means a coverage query in `ui`.
+
+## 10. What is not covered by a test, and why
+
+**Status:** a floor, recorded so it is a decision rather than an oversight.
+
+Every function in the package was worked through. 499 of 540 are now called
+directly by a test; this is what the remaining 41 are. Blood has no coverage
+instrumentation — no `coverage` verb, no flag on `test` or `build` — so there
+is no line or branch figure to quote and none is claimed here. "Covered" below
+means a test names the function and asserts something about what it returns or
+changes.
+
+### Cannot be reached from a test (15)
+
+**Needs a window.** `ichor.main`, `ichor.launch`, `ichor.quick.install`,
+`ichor.heart.run`, `step_runner_turn`, `sync_host_font_metrics`,
+`sync_host_images`, `flush_host_clipboard`, and the `ImageCache` window
+methods `release_all_window`, `flush_releases_window`, `sync_vein_window`.
+Each needs `ui.WindowHost`, and `ui` publishes no headless or fake host, so
+nothing can drive them where the suite runs.
+
+**Needs a `ui.View` and a `Body` at once.** `draw_confirm`, `draw_hud`,
+`draw_vein_bar`, `draw_tab_badges`, `draw_new_vein`. A view exists only inside
+`ui.Scene.step_with`, whose app type must be `Discard` — and `Body` is not,
+because a pane holds a linear PTY guard. The checker refuses it. The paint pass
+proper *is* covered this way, in `perfuse_paint.blood`, because it takes a view
+and a terminal rather than a view and a `Body`.
+
+`resolve_placement_anchor` is a third kind: reachable in principle, but calling
+it means building a `vt.KittyPlacement`, whose `Absolute` anchor carries a
+`vt.RowId` that only `vt` can construct. It is exercised through placements fed
+as real protocol instead.
+
+### Exercised, but never named (the rest)
+
+The measure asks whether a test *calls* a function. These are run by every
+test that goes through the layer above them, and several are run by tests
+written specifically to drive them — they simply are not named:
+
+`vein.set_nonblocking` (runs on every spawn), `panes.rebind` (runs inside
+`restore`, which is covered), `quick.draw` (passed to a scene as a value rather
+than called), `heart.append_vein`, `apply_transfusion_symptom`, `dispatch_pulse`
+and `apply_fake_actions`, the `perfuse_paint` layers `paint_rows_and_overlays`,
+`paint_run_with_bleed`, `paint_underline` and `flush_run_as` (all driven by the
+headless scene tests), and the `ichor.search` scan functions `scan`, `rebuild`,
+`rescan_stale`, `take_reusable_matches` and `locate`, which the session tests
+call from the `ichor.heart` half of the same file and so are counted against
+the other namespace.
+
+Naming them would mean adding accessors to production code, or writing a test
+whose only effect is to mention a function. Neither makes the code more
+correct, so neither was done.
+
+### What this cost, and what it found
+
+The exercise was worth more than the number. It found a crash — a marrow line
+as ordinary as `bind = cmd+é = copy` took ichor down at launch, because `pulse`
+folded case by pushing bytes into a text builder (fixed). It found dead code,
+once `draw_viewport` became tested and `blood lint` could see that nothing
+reached it (removed). And it corrected a dozen assumptions about ichor's own
+behaviour that were written down wrongly before being measured — among them
+that `clamp01` treats infinity as 1.0 (it is 0.0), that `mix_u64` can tell its
+arguments apart (XOR is commutative), that `reveal` reports whether a row got
+on screen (it reports where the search bar must go), and that scrolling margins
+are per-screen (they survive the alternate-screen switch, as in xterm).

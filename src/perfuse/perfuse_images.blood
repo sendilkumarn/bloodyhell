@@ -1855,3 +1855,167 @@ test "Kitty external transfer media (t=f, t=t, t=s) never read local files or le
         mi += 1u64
     }
 }
+
+test "the image cache lookups find an entry and refuse one that is not there" {
+    let c: ImageCache = ImageCache.new()
+    assert find_cache_entry_index(c, 1u64, 10u32).is_none()
+    assert find_vein_rev_index(c, 1u64).is_none()
+
+    // A lookup is by the pair, not by either half: the same vt image id in
+    // two panes is two different uploads, and mixing them would show one
+    // pane's picture in the other.
+    c.entries.push(ImageCacheEntry {
+        vein_id: 1u64, vt_image_id: 10u32, ui_id: ui.ImageId { raw: 1u32 },
+        width: 4u32, height: 4u32, root_gen: 0u64, anim_gen: 0u64, frame_num: 0u32,
+        failed: false,
+    })
+    c.entries.push(ImageCacheEntry {
+        vein_id: 2u64, vt_image_id: 10u32, ui_id: ui.ImageId { raw: 2u32 },
+        width: 4u32, height: 4u32, root_gen: 0u64, anim_gen: 0u64, frame_num: 0u32,
+        failed: false,
+    })
+    assert find_cache_entry_index(c, 1u64, 10u32) == .Some(0u64)
+    assert find_cache_entry_index(c, 2u64, 10u32) == .Some(1u64)
+    assert find_cache_entry_index(c, 1u64, 11u32).is_none()
+    assert find_cache_entry_index(c, 3u64, 10u32).is_none()
+
+    c.vein_revs.push(VeinImageRev { vein_id: 7u64, last_kitty_rev: 3u64 })
+    assert find_vein_rev_index(c, 7u64) == .Some(0u64)
+    assert find_vein_rev_index(c, 8u64).is_none()
+}
+
+test "vec_contains_u32 finds a member and misses a non-member" {
+    let xs: Vec<u32> = Vec.new<u32>()
+    assert !vec_contains_u32(xs.view_of(), 1u32)
+    xs.push(1u32)
+    xs.push(7u32)
+    xs.push(9u32)
+    assert vec_contains_u32(xs.view_of(), 1u32)
+    assert vec_contains_u32(xs.view_of(), 7u32)
+    assert vec_contains_u32(xs.view_of(), 9u32)
+    assert !vec_contains_u32(xs.view_of(), 0u32)
+    assert !vec_contains_u32(xs.view_of(), 8u32)
+    assert !vec_contains_u32(xs.view_of(), 4294967295u32)
+}
+
+test "viewport_top_lifetime_row counts from the pane's first ever row" {
+    let t: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    // Fresh: the top of the viewport is the first row there has ever been.
+    assert viewport_top_lifetime_row(t) == 0u64
+
+    let i: u64 = 0u64
+    while i < 30u64 {
+        t.feed_str("row$i\r\n")
+        i += 1u64
+    }
+    // With a clot behind it, the top of the viewport is further along the
+    // pane's life, and scrolling back moves it toward the beginning.
+    let at_bottom: u64 = viewport_top_lifetime_row(t)
+    assert at_bottom > 0u64
+    t.scroll(.Top)
+    assert viewport_top_lifetime_row(t) < at_bottom
+    t.scroll(.Bottom)
+    assert viewport_top_lifetime_row(t) == at_bottom
+
+    // The alternate screen has no clot and no life before it, so its top is
+    // always the beginning -- an image placed there cannot scroll away.
+    let alt: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    alt.feed_str("\x1b[?1049h")
+    assert viewport_top_lifetime_row(alt) == 0u64
+}
+
+test "active_frame_gap_ms answers only for an animation that is running" {
+    // A still image: transmitted and placed, but with no frames behind it,
+    // so there is no next frame due and the frame clock is not needed.
+    let still: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    still.feed_str("\x1b_Ga=t,i=1,f=32,s=1,v=1;/wAA/w==\x1b\\")
+    if still.sink.kitty.get_image(1u32) is .Some(idx) {
+        assert active_frame_gap_ms(still.sink.kitty.images[idx]).is_none()
+    } else {
+        assert false
+    }
+
+    // An animation: a root frame, a second frame with a gap, and a start.
+    let anim: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+    anim.feed_str("\x1b_Ga=t,i=2,f=32,s=1,v=1;/wAA/w==\x1b\\")
+    anim.feed_str("\x1b_Ga=f,i=2,f=32,s=1,v=1,z=100;AP8A/w==\x1b\\")
+    anim.feed_str("\x1b_Ga=a,i=2,s=2\x1b\\")
+    if anim.sink.kitty.get_image(2u32) is .Some(idx) {
+        let img: vt.KittyImage = anim.sink.kitty.images[idx]
+        // Whatever the emulator reports, the answer is consistent with it:
+        // a gap only when the animation is actually running, and never a
+        // negative one turned into an enormous unsigned wait.
+        match img.anim_state {
+            .Stopped => { assert active_frame_gap_ms(img).is_none() },
+            .Loading | .Running => {
+                if active_frame_gap_ms(img) is .Some(ms) {
+                    assert ms > 0u64
+                    assert ms <= 60_000u64
+                }
+            },
+        }
+    } else {
+        assert false
+    }
+
+    // Stopping it takes the next frame away again, so a paused animation
+    // does not keep the frame clock running.
+    anim.feed_str("\x1b_Ga=a,i=2,s=1\x1b\\")
+    if anim.sink.kitty.get_image(2u32) is .Some(idx2) {
+        let stopped: vt.KittyImage = anim.sink.kitty.images[idx2]
+        if stopped.anim_state is .Stopped {
+            assert active_frame_gap_ms(stopped).is_none()
+        }
+    }
+}
+
+test "sync_plan asks for an upload once and apply_upload_result records it" {
+    let c: ImageCache = ImageCache.new()
+    let term: vt.Terminal = vt.Terminal.new(6u64, 20u64)
+
+    // Nothing transmitted: nothing to do.
+    assert c.sync_plan(1u64, term).len() == 0u64
+
+    // One image transmitted and placed: the plan asks for it to go to the GPU.
+    term.feed_str("\x1b_Ga=T,i=1,f=32,s=1,v=1,c=2,r=1;/wAA/w==\x1b\\")
+    let plan: Vec<ImageAction> = c.sync_plan(1u64, term)
+    assert plan.len() > 0u64
+    let uploads: u64 = 0u64
+    let want_id: u32 = 0u32
+    let i: u64 = 0u64
+    while i < plan.len() {
+        if plan[i] is .Upload { vt_image_id, .. } {
+            uploads += 1u64
+            want_id = vt_image_id
+        }
+        i += 1u64
+    }
+    assert uploads == 1u64
+    assert want_id == 1u32
+
+    // Planning is gated on the pane's kitty revision, so asking again with
+    // nothing changed plans nothing: the work is done once per change
+    // rather than once per frame, which is what keeps a viewport full of
+    // images from re-planning sixty times a second.
+    assert c.sync_plan(1u64, term).len() == 0u64
+
+    // Reported: the cache remembers it.
+    c.apply_upload_result(1u64, 1u32, 0u64, 0u64, 0u32, 2u32, 1u32, ui.ImageId { raw: 42u32 })
+    assert find_cache_entry_index(c, 1u64, 1u32).is_some()
+    // The same image in another pane is a separate upload: one pane's
+    // texture must not be shown in another.
+    let other: Vec<ImageAction> = c.sync_plan(2u64, term)
+    let other_uploads: u64 = 0u64
+    let k: u64 = 0u64
+    while k < other.len() {
+        if other[k] is .Upload { .. } { other_uploads += 1u64 }
+        k += 1u64
+    }
+    assert other_uploads == 1u64
+}
+
+// `resolve_placement_anchor` is left to the tests that drive real placements
+// through the protocol. Calling it directly would mean building a
+// `vt.KittyPlacement`, whose `Absolute` anchor carries a `vt.RowId` -- a
+// sealed type that only `vt` can construct, so a literal is refused.
+

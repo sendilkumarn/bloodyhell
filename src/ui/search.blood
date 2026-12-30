@@ -1046,3 +1046,161 @@ priv fn search_key(mut b: Body, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<
     }
     true
 }
+
+test "the search session opens, scans, navigates and closes against a real body" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        let i: u64 = 0u64
+        while i < 30u64 {
+            b.panes[0].vein.terminal.feed_str("needle $i and more text\r\n")
+            i += 1u64
+        }
+
+        // Cmd+F opens it; a key that is not Cmd+F while it is shut is not
+        // the search's business.
+        assert !search_key(mut b, .Char { ch: 97u32 }, ui.Mods {}, mut cmds)
+        assert !b.search.open
+        assert search_key(mut b, .Char { ch: 102u32 }, ui.Mods { cmd: true }, mut cmds)
+        assert b.search.open
+        assert !b.search.all
+
+        // Cmd+Shift+F is Find All, over every pane rather than the active one.
+        assert search_key(mut b, .Char { ch: 102u32 }, ui.Mods { cmd: true, shift: true }, mut cmds)
+        assert b.search.all
+
+        // Typing builds a query and finds the matches.
+        b.search.all = false
+        b.search.insert("needle")
+        refresh_search(mut b, mut cmds)
+        assert b.search.count == 30u64
+        assert b.search.groups.len() == 1u64
+
+        // The group describes the pane as it is now, so the highlights may
+        // be painted.
+        assert search_group_current(b, 0u64)
+        assert !search_group_current(b, 99u64)
+        assert !search_changed(b)
+
+        // Stepping moves the selection and wraps.
+        let start: u64 = b.search.current
+        b.search.advance(false)
+        assert b.search.current != start
+        show_search_result(mut b, mut cmds)
+
+        // Scrolling the pane keeps the group current rather than
+        // invalidating every highlight: a scroll moves nothing on the grid.
+        scroll_active(mut b, .Top)
+        assert search_group_current(b, 0u64)
+        scroll_active(mut b, .Bottom)
+
+        // New output does change the pane, and the session notices.
+        b.panes[0].vein.terminal.feed_str("needle again\r\n")
+        assert search_changed(b)
+
+        // A rescan finds the extra match.
+        rebuild_keeping_place_forward(mut b)
+        assert b.search.count == 31u64
+
+        // Restamping says "these coordinates describe what is there now".
+        // A scroll earns that and new output does not, so stamping after
+        // new output makes the next rescan reuse results that have moved
+        // on -- which is why only `scroll_active` calls it.
+        b.panes[0].vein.terminal.feed_str("needle once more\r\n")
+        assert search_changed(b)
+        restamp_search_group(mut b, 0u64)
+        assert search_group_current(b, 0u64)
+        rebuild_keeping_place_forward(mut b)
+        assert b.search.count == 31u64
+        // An index that is not a pane restamps nothing.
+        restamp_search_group(mut b, 99u64)
+
+        // Escape closes it.
+        assert search_key(mut b, .Escape, ui.Mods {}, mut cmds)
+        assert !b.search.open
+
+        b.clamp_all()
+    }
+}
+
+test "a stale session rescans on its own cadence and not before" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        b.panes[0].vein.terminal.feed_str("needle one\r\n")
+
+        // Shut, or open with nothing typed: there is nothing to rescan.
+        refresh_search_if_stale(mut b)
+        assert b.search.count == 0u64
+        b.search.open = true
+        refresh_search_if_stale(mut b)
+        assert b.search.count == 0u64
+
+        b.search.insert("needle")
+        refresh_search(mut b, mut cmds)
+        assert b.search.count == 1u64
+
+        // More output, but not enough time: the rescan waits rather than
+        // running on every frame of a noisy pane.
+        b.panes[0].vein.terminal.feed_str("needle two\r\n")
+        b.now_ns = 0u64
+        b.search_rescanned_ns = 0u64
+        refresh_search_if_stale(mut b)
+        assert b.search.count == 1u64
+
+        // Past the cadence it runs and picks the new one up.
+        b.now_ns = SEARCH_RESCAN_NS * 2u64
+        refresh_search_if_stale(mut b)
+        assert b.search.count == 2u64
+
+        // An unfinished regex matches nothing, which would make the
+        // staleness test true for ever, so it is left alone until the
+        // pattern is edited.
+        b.search.invalid = true
+        b.panes[0].vein.terminal.feed_str("needle three\r\n")
+        b.now_ns = SEARCH_RESCAN_NS * 10u64
+        refresh_search_if_stale(mut b)
+        assert b.search.count == 2u64
+
+        b.clamp_all()
+    }
+}
+
+test "rebuild and rescan_stale scan panes, reusing the ones that have not changed" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        split_active(mut b, true, mut cmds)
+        b.panes[0].vein.terminal.feed_str("alpha beta\r\n")
+        b.panes[1].vein.terminal.feed_str("alpha gamma\r\n")
+
+        // Find All over both panes.
+        b.search.open = true
+        b.search.all = true
+        b.search.insert("alpha")
+        b.search.rebuild(mut b.panes, b.active_vein)
+        assert b.search.count == 2u64
+        assert b.search.groups.len() == 2u64
+
+        // A rescan with nothing changed leaves the groups as they are.
+        b.search.rescan_stale(mut b.panes, b.active_vein)
+        assert b.search.count == 2u64
+
+        // One pane prints another match: a rescan picks it up.
+        b.panes[1].vein.terminal.feed_str("alpha delta\r\n")
+        b.search.rescan_stale(mut b.panes, b.active_vein)
+        assert b.search.count == 3u64
+
+        // A query that matches nothing clears the results rather than
+        // leaving the last ones highlighted.
+        b.search.query = "zzz-no-such-text"
+        b.search.rebuild(mut b.panes, b.active_vein)
+        assert b.search.count == 0u64
+
+        b.clamp_all()
+    }
+}
+
