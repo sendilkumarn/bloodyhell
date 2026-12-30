@@ -175,7 +175,13 @@ pub struct ParseResult {
 }
 
 /// True when no line was rejected.
-pub fn ParseResult.is_clean(r: ParseResult) -> bool {
+///
+/// Internal to `marrow`, and a free function rather than a method so every file
+/// in the namespace can reach it: what a caller outside does about a rejected
+/// line needs the line number and the reason, so `main` reads `errors` itself
+/// and reports each one. This is the predicate the parser's own tests assert
+/// against.
+priv fn is_clean(r: ParseResult) -> bool {
     r.errors.is_empty()
 }
 
@@ -804,7 +810,7 @@ test "clipboard_write permits exactly the panes each policy names" {
     assert ClipboardWrite.Focused.name() == "focused"
     assert ClipboardWrite.Allow.name() == "allow"
     let round: ParseResult = parse("clipboard_write = ${ClipboardWrite.Deny.name()}\n")
-    assert round.is_clean()
+    assert is_clean(round)
     assert round.marrow.clipboard_write == .Deny
 }
 
@@ -814,7 +820,7 @@ test "clipboard_write accepts every documented value, alias, and key spelling" {
     while i < 5u64 {
         let v: str = deny[i]
         let r: ParseResult = parse("clipboard_write = $v\n")
-        assert r.is_clean()
+        assert is_clean(r)
         assert r.marrow.clipboard_write == .Deny
         i += 1u64
     }
@@ -824,7 +830,7 @@ test "clipboard_write accepts every documented value, alias, and key spelling" {
     while i < 4u64 {
         let v: str = focused[i]
         let r: ParseResult = parse("clipboard_write = $v\n")
-        assert r.is_clean()
+        assert is_clean(r)
         assert r.marrow.clipboard_write == .Focused
         i += 1u64
     }
@@ -834,7 +840,7 @@ test "clipboard_write accepts every documented value, alias, and key spelling" {
     while i < 4u64 {
         let v: str = allow[i]
         let r: ParseResult = parse("clipboard_write = $v\n")
-        assert r.is_clean()
+        assert is_clean(r)
         assert r.marrow.clipboard_write == .Allow
         i += 1u64
     }
@@ -845,7 +851,7 @@ test "clipboard_write accepts every documented value, alias, and key spelling" {
     while i < 5u64 {
         let k: str = keys[i]
         let r: ParseResult = parse("$k = \"allow\"\n")
-        assert r.is_clean()
+        assert is_clean(r)
         assert r.warnings.is_empty()
         assert r.marrow.clipboard_write == .Allow
         i += 1u64
@@ -993,7 +999,7 @@ test "a bad line is rejected on its own and the rest of the file still applies" 
     ]
     for input in refused {
         let r: ParseResult = parse(input)
-        assert !r.is_clean()
+        assert !is_clean(r)
         assert r.errors.len() == 1u64
         assert r.errors[0].line == 1u64
         assert !r.errors[0].detail.is_empty()
@@ -1033,7 +1039,7 @@ test "one bad value costs that line, not the file" {
 
 test "a rejected override keeps the layered value underneath it" {
     let base: ParseResult = parse("font_size = 20\nserum = oxide\n")
-    assert base.is_clean()
+    assert is_clean(base)
     let layered: ParseResult = parse_over(move base.marrow, "font_size = 999\nmotion = calm\n")
     assert layered.errors.len() == 1u64
     assert layered.errors[0].key == "font_size"

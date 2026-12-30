@@ -453,8 +453,14 @@ pub fn select_last_command_output(mut term: vt.Terminal) -> Option<vt.Selection>
     .Some(sel)
 }
 
-/// Spawn the shell configured in `marrow` at `(rows, cols)` using default spawn options.
-pub fn Vein.spawn(
+/// Spawn the shell configured in `marrow` at `(rows, cols)` using default spawn
+/// options and no working directory.
+///
+/// Internal to `vein`: every pane ichor opens is opened through
+/// `ichor.circulation.spawn_tab`, which always knows a directory to start the
+/// child in and so always builds its own `pty.SpawnOptions`. This is the
+/// shorthand `vein`'s own tests spawn a child with.
+priv fn Vein.spawn(
     marrow: ichor.marrow.Marrow,
     rows: u64,
     cols: u64,
@@ -1570,7 +1576,7 @@ test "detached vein survives write, pump, resize, drain, and close without trapp
 priv const CHILD_DEADLINE_NS: u64 = 10u64 * 1000u64 * 1000u64 * 1000u64
 
 test "spawn /bin/echo pumps output, emits Flatline once, and survives post-exit calls" {
-    provide { pty.PtySys, std.os.Libc, std.sys.Clock.Live } {
+    provide { pty.PtySys, std.os.Libc } {
         let args: Vec<str> = Vec.new<str>()
         args.push("ichor-echo-ok")
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
@@ -1582,9 +1588,15 @@ test "spawn /bin/echo pumps output, emits Flatline once, and survives post-exit 
         let v: Vein = Vein.spawn(m, 24u64, 80u64)?
         let total: u64 = 0u64
         let deadline: u64 = std.perf.now_ns() + CHILD_DEADLINE_NS
+        // Up to EOF this waits on the event itself: `pump_within` blocks on the
+        // PTY master, so nothing here is a guess about how fast the child is.
+        // Past EOF there is no descriptor left to block on. The child has
+        // already closed the slave — that is what EOF means — so all that is
+        // outstanding is `waitpid` catching up with an exit that has happened,
+        // and `pump_within` asks it on every call. Asking again straight away is
+        // both quicker and no less certain than sleeping between asks, and the
+        // deadline is what turns a child that never exits into a failure.
         while (!v.eof || v.exit_status.is_none()) && std.perf.now_ns() < deadline {
-            // After EOF pump no longer blocks. Give waitpid time to see the exit.
-            if v.eof { std.time.sleep(std.time.millis(2i64)) }
             total += v.pump_within(std.time.millis(20i64))
         }
 

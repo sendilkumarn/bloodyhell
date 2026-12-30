@@ -1,5 +1,20 @@
 namespace ichor.heart
 
+/// One live child vein at `(rows, cols)`, for the tests that need a real PTY
+/// behind a headless `Body` built with `Body.from_veins`.
+///
+/// `ichor.circulation.spawn_tab` is how ichor itself opens a pane, but it also
+/// picks a working directory and a tmux session, and none of these tests are
+/// about either: they want one child on one PTY and nothing else.
+priv fn spawn_live_vein(
+    m: ichor.marrow.Marrow,
+    rows: u64,
+    cols: u64,
+) -> ichor.vein.Vein needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let size: vt.GridSize = ichor.vein.clamp_grid_size(rows, cols)
+    ichor.vein.Vein.spawn_with(m, size.rows, size.cols, ichor.vein.default_spawn_options(size, ""))?
+}
+
 /// One list of panes cannot fall out of step with itself, so all that is
 /// left to check is that the active index names one of them.
 priv fn assert_body_panes_consistent(b: Body) {
@@ -50,7 +65,7 @@ test "resize storm leaves grid, PTY winsize, pixel size, and perfusion caches co
         let ser: ichor.serum.Serum = ichor.serum.arterial()
 
         // Vein 0: live spawned /bin/cat PTY; Vein 1: detached vein with scrollback & wrapped text.
-        let v_live: ichor.vein.Vein = ichor.vein.Vein.spawn(m, 24u64, 80u64)?
+        let v_live: ichor.vein.Vein = spawn_live_vein(m, 24u64, 80u64)?
         let t_det: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
         let li: u64 = 0u64
         while li < 40u64 {
@@ -598,7 +613,26 @@ priv fn stop_test_session(m: ichor.marrow.Marrow, name: str) needs { std.sys.Pro
 
 test "tmux recovery orders sparse IDs numerically and only explicit tab close stops a shell" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
-        let .Some(bin) = std.sys.Env.var_non_empty("ICHOR_TEST_TMUX") else { return }
+        let configured: Option<str> = std.sys.Env.var_non_empty("ICHOR_TEST_TMUX")
+
+        // The other side of "only explicit tab close stops a shell", and the
+        // side that needs no tmux at all: with no tmux path configured there is
+        // no session to stop, so even an explicit close must queue nothing.
+        // Every run checks this much.
+        let no_tmux: ichor.marrow.Marrow = ichor.marrow.Marrow {
+            tmux_path: "", shell: "/bin/cat", motion: .Still, confirm_on_close: false,
+        }
+        let detached: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        detached.push(ichor.vein.Vein.new(ichor.vein.build_terminal(no_tmux, 6u64, 30u64), .None))
+        detached.push(ichor.vein.Vein.new(ichor.vein.build_terminal(no_tmux, 6u64, 30u64), .None))
+        let plain: Body = Body.from_veins(move detached, no_tmux, ichor.serum.arterial())
+        let plain_cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        on(mut plain, Signal.ClampVeinAt(0u64), mut plain_cmds)
+        assert plain.panes.len() == 1u64
+        assert plain.pending_stops.is_empty()
+        plain.clamp_all()
+
+        let .Some(bin) = move configured else { return }
         let pid: u32 = std.os.current_pid()
         // A tmux client lives on the alternate screen, which is exactly the
         // evidence the close question looks for, so every close here would
@@ -926,7 +960,7 @@ test "an OSC 52 clipboard read is refused under every policy and nothing goes ba
             motion: .Still,
             ..ichor.marrow.Marrow.default()
         }
-        let live: ichor.vein.Vein = ichor.vein.Vein.spawn(m, 6u64, 40u64)?
+        let live: ichor.vein.Vein = spawn_live_vein(m, 6u64, 40u64)?
         let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
         veins.push(move live)
         let body: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
@@ -1016,7 +1050,7 @@ test "a pane promoted by its neighbour dying does not get the write it queued wh
         }
         assert m.clipboard_write == .Focused
 
-        let dying: ichor.vein.Vein = ichor.vein.Vein.spawn(m, 4u64, 24u64)?
+        let dying: ichor.vein.Vein = spawn_live_vein(m, 4u64, 24u64)?
         let hidden: vt.Terminal = ichor.vein.build_terminal(m, 4u64, 24u64)
         let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
         veins.push(move dying)
@@ -1168,7 +1202,7 @@ test "a paste larger than the queue is refused whole and the user is told, while
             motion: .Still,
             ..ichor.marrow.Marrow.default()
         }
-        let v: ichor.vein.Vein = ichor.vein.Vein.spawn(m, 24u64, 80u64)?
+        let v: ichor.vein.Vein = spawn_live_vein(m, 24u64, 80u64)?
         let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
         veins.push(move v)
         let b: Body = Body.from_veins(move veins, m, ichor.serum.arterial())
@@ -1222,7 +1256,7 @@ test "a backlog that is moving keeps the fast drain cadence" {
             motion: .Still,
             ..ichor.marrow.Marrow.default()
         }
-        let v: ichor.vein.Vein = ichor.vein.Vein.spawn(m, 24u64, 80u64)?
+        let v: ichor.vein.Vein = spawn_live_vein(m, 24u64, 80u64)?
         let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
         veins.push(move v)
         let b: Body = Body.from_veins(move veins, m, ichor.serum.arterial())

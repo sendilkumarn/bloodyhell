@@ -821,6 +821,13 @@ pub fn Body.pump_all(
         }
 
         if flatlined {
+            // A shell that exited and a PTY ichor gave up reading both end with
+            // the pane gone, and nothing on screen tells them apart. The second
+            // one is a fault worth naming, so name it before the pane goes.
+            if b.panes[i].vein.occlusion() is .Some(.ReadFailed(kind)) {
+                let id: u64 = b.panes[i].id
+                notify(mut b, "vein $id stopped: PTY read failed ($kind)")
+            }
             clamp_vein_at(mut b, i, false, mut cmds)
             any_visual = true
             continue
@@ -2089,14 +2096,10 @@ priv fn draw_new_vein(
     mut b: Body,
     mut cmds: ui.Cmds<Signal>,
 ) needs { pty.PtySys, std.os.Libc } {
-    let next_chrome: f32 = VEIN_BAR_HEIGHT
-    let grid: vt.GridSize = ichor.perfuse.derive_grid_size_with_chrome(
-        b.window_w,
-        b.window_h,
-        b.marrow.window_padding,
-        next_chrome,
-        b.metrics,
-    )
+    // The chrome strip is always reserved, so the grid a new tab opens at is
+    // the body's own derived grid — the same one every existing pane was sized
+    // from, which is what keeps a fresh tab the same shape as its neighbours.
+    let grid: vt.GridSize = b.grid_size()
     // A new tab opens where the pane it was drawn from is, exactly as a split
     // does, and where a fresh shell would open when that is unknown.
     let known = if b.active_vein < b.panes.len() { b.panes[b.active_vein].cwd.clone() } else { "" }
@@ -2778,7 +2781,7 @@ test "window title updates from OSC title symptoms and reflexes control font, cl
 priv const CHILD_DEADLINE_NS: u64 = 10u64 * 1000u64 * 1000u64 * 1000u64
 
 test "pumping a live vein requests redraw when bytes arrive and clamps flatlined last vein" {
-    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
         let args: Vec<str> = Vec.new<str>()
         args.push("hello-heart-pump")
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow {
@@ -2810,9 +2813,13 @@ test "pumping a live vein requests redraw when bytes arrive and clamps flatlined
             if cmds_has_quit(mut cmds) {
                 saw_quit = true
             }
-            // EOF can arrive before waitpid reports exit. Once the PTY stops
-            // blocking, yield between pumps as the window timer would.
-            if !body.should_quit { std.time.sleep(std.time.millis(2i64)) }
+            // No yield between pumps. Up to EOF the `pump_within` above waits on
+            // the PTY master itself, and past EOF there is nothing left to wait
+            // on: the child has closed the slave, so the only thing outstanding
+            // is `waitpid` catching up with an exit that has already happened,
+            // which every pump asks about. Asking again straight away beats
+            // sleeping on it, and the deadline is what fails a child that never
+            // goes.
         }
 
         assert saw_redraw
