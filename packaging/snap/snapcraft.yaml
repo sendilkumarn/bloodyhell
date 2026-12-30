@@ -1,0 +1,73 @@
+name: ichor
+base: core24
+adopt-info: ichor
+summary: A native, GPU-accelerated terminal emulator written in Blood
+description: |
+  Ichor is an original native windowed terminal emulator written in Blood.
+  It features heme-chemistry palettes (serums), split panes, terminal search,
+  named workspaces, OSC 133 shell integration, OSC 8 clickable links, and
+  inline Kitty and DEC Sixel graphics.
+
+grade: stable
+confinement: classic
+license: MIT
+source-code: https://github.com/sendilkumarn/bloodyhell
+issues: https://github.com/sendilkumarn/bloodyhell/issues
+
+architectures:
+  - build-on: amd64
+  - build-on: arm64
+
+apps:
+  ichor:
+    command: bin/ichor
+    desktop: share/applications/ichor.desktop
+
+parts:
+  ichor:
+    plugin: nil
+    source: ../..
+    build-packages:
+      - clang
+      - lld
+      - curl
+      - ca-certificates
+      - libwayland-dev
+      - libxkbcommon-dev
+      - libxcb1-dev
+      - libxcb-randr0-dev
+      - libharfbuzz-dev
+      - libfontconfig1-dev
+      - libfreetype-dev
+      - libdbus-1-dev
+    stage-packages:
+      - libwayland-client0
+      - libxkbcommon0
+      - libxcb1
+      - libxcb-randr0
+      - libharfbuzz0b
+      - libfontconfig1
+      - libfreetype6
+      - libdbus-1-3
+    override-build: |
+      set -eu
+      . ./.github/blood-toolchain.env
+      case "$(dpkg --print-architecture)" in
+        amd64) slug=linux-x86_64; sha="$BLOOD_SHA256_LINUX_X86_64" ;;
+        arm64) slug=linux-arm64;  sha="$BLOOD_SHA256_LINUX_ARM64" ;;
+        *) echo "unsupported arch"; exit 1 ;;
+      esac
+      curl -fsSL -o /tmp/blood.tar.gz \
+        "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${slug}.tar.gz"
+      echo "${sha}  /tmp/blood.tar.gz" | sha256sum --check -
+      mkdir -p "$HOME/.blood/bin"
+      tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/bin"
+      export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+      blood pkg fetch
+      blood load . --frozen
+      blood build --frozen
+      version="$(./ichor --version | awk '{print $2}')"
+      craftctl set version="$version"
+      install -Dm755 ichor "$CRAFT_PART_INSTALL/bin/ichor"
+      install -Dm644 packaging/ichor.desktop "$CRAFT_PART_INSTALL/share/applications/ichor.desktop"
+      install -Dm644 docs/images/ichor-icon.png "$CRAFT_PART_INSTALL/share/icons/hicolor/512x512/apps/ichor.png"
