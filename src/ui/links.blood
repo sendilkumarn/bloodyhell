@@ -221,6 +221,259 @@ priv fn next_boundary(line: str, i: u64) -> u64 {
     j
 }
 
+// ---------------------------------------------------------------------------
+// Tests for the scanning rules
+//
+// `find_urls` is covered through behaviour in `tests/links_tests.blood`. These
+// pin the rules it is built from one at a time, because each is a decision
+// about what a terminal will hand to the desktop opener, and a composite test
+// passing says only that they agree today.
+// ---------------------------------------------------------------------------
+
+test "ascii_lower_byte folds only A-Z and leaves the bytes either side of them" {
+    assert ascii_lower_byte('A') == 'a'
+    assert ascii_lower_byte('Z') == 'z'
+    assert ascii_lower_byte('M') == 'm'
+    // The bytes immediately outside the range are where an off-by-one would
+    // show: '@' is 0x40 and '[' is 0x5B.
+    assert ascii_lower_byte('@') == '@'
+    assert ascii_lower_byte(0x5Bu8) == 0x5Bu8
+    // Already-lowercase, digits and everything above ASCII pass through.
+    assert ascii_lower_byte('a') == 'a'
+    assert ascii_lower_byte('z') == 'z'
+    assert ascii_lower_byte('5') == '5'
+    assert ascii_lower_byte(0u8) == 0u8
+    assert ascii_lower_byte(0xFFu8) == 0xFFu8
+}
+
+test "matches_ascii_icase compares in place and never reads past the line" {
+    assert matches_ascii_icase("https://x", 0u64, "https://")
+    assert matches_ascii_icase("HTTPS://x", 0u64, "https://")
+    assert matches_ascii_icase("HtTpS://x", 0u64, "https://")
+    assert !matches_ascii_icase("httpt://x", 0u64, "https://")
+
+    // Matching at an offset, which is how a row is scanned.
+    assert matches_ascii_icase("see HTTP://x", 4u64, "http://")
+    assert !matches_ascii_icase("see HTTP://x", 3u64, "http://")
+
+    // A needle longer than what is left refuses rather than reading on. This is
+    // the bound that keeps a scan at the end of a row inside it.
+    assert !matches_ascii_icase("https:/", 0u64, "https://")
+    assert !matches_ascii_icase("x", 1u64, "http://")
+    assert !matches_ascii_icase("", 0u64, "http://")
+}
+
+test "scheme_len_at reports the length of each openable scheme and nothing else" {
+    assert scheme_len_at("http://a", 0u64) == 7u64
+    assert scheme_len_at("https://a", 0u64) == 8u64
+    assert scheme_len_at("mailto:a", 0u64) == 7u64
+    assert scheme_len_at("ftp://a", 0u64) == 6u64
+
+    // Case is irrelevant to the scheme, as the URL standard requires.
+    assert scheme_len_at("HTTPS://a", 0u64) == 8u64
+    assert scheme_len_at("MailTo:a", 0u64) == 7u64
+
+    // Schemes a terminal must not hand to the desktop. `file://` would open a
+    // local path on a remote host's say-so; `javascript:` and `data:` are the
+    // classic ways to turn a click into execution.
+    assert scheme_len_at("file:///etc/passwd", 0u64) == 0u64
+    assert scheme_len_at("javascript:alert(1)", 0u64) == 0u64
+    assert scheme_len_at("data:text/html,x", 0u64) == 0u64
+    assert scheme_len_at("vbscript:x", 0u64) == 0u64
+    assert scheme_len_at("ssh://host", 0u64) == 0u64
+    assert scheme_len_at("", 0u64) == 0u64
+
+    // At an offset, and `ftps://` must not be read as `ftp://` plus junk: the
+    // prefix matches but the scheme is a different one.
+    assert scheme_len_at("x mailto:a", 2u64) == 7u64
+    assert scheme_len_at("ftps://a", 0u64) == 0u64
+}
+
+test "is_openable needs a scheme and something after it" {
+    assert is_openable("http://a")
+    assert is_openable("mailto:a@b")
+    // A scheme with nothing behind it opens nothing useful and is refused.
+    assert !is_openable("http://")
+    assert !is_openable("mailto:")
+    assert !is_openable("ftp://")
+    assert !is_openable("")
+    assert !is_openable("file:///x")
+    assert !is_openable("example.com")
+}
+
+test "is_url_byte excludes exactly what terminals and prose put around a link" {
+    // The characters a URL is quoted or wrapped in, which must end it.
+    assert !is_url_byte('"')
+    assert !is_url_byte(0x27u8)
+    assert !is_url_byte('<')
+    assert !is_url_byte('>')
+    assert !is_url_byte(0x60u8)
+    assert !is_url_byte(0x5Cu8)
+
+    // Whitespace and controls, including the boundaries of the range.
+    assert !is_url_byte(' ')
+    assert !is_url_byte(0u8)
+    assert !is_url_byte(0x09u8)
+    assert !is_url_byte(0x0Au8)
+    assert !is_url_byte(0x20u8)
+    assert !is_url_byte(0x7Fu8)
+
+    // Everything a URL legitimately carries.
+    assert is_url_byte('a') && is_url_byte('Z') && is_url_byte('0')
+    assert is_url_byte(':') && is_url_byte('/') && is_url_byte('?')
+    assert is_url_byte('#') && is_url_byte('&') && is_url_byte('=')
+    assert is_url_byte('%') && is_url_byte('~') && is_url_byte('+')
+    assert is_url_byte(0x21u8)
+    assert is_url_byte(0x7Eu8)
+
+    // Bytes above ASCII pass, so an IRI pasted into a terminal survives whole.
+    assert is_url_byte(0x80u8)
+    assert is_url_byte(0xC3u8)
+    assert is_url_byte(0xFFu8)
+}
+
+test "is_scheme_byte is the RFC 3986 scheme alphabet" {
+    assert is_scheme_byte('a') && is_scheme_byte('z')
+    assert is_scheme_byte('A') && is_scheme_byte('Z')
+    assert is_scheme_byte('0') && is_scheme_byte('9')
+    assert is_scheme_byte('+') && is_scheme_byte('-') && is_scheme_byte('.')
+
+    // Just outside each range.
+    assert !is_scheme_byte('@')
+    assert !is_scheme_byte(0x5Bu8)
+    assert !is_scheme_byte(0x60u8)
+    assert !is_scheme_byte('{')
+    assert !is_scheme_byte('/')
+    assert !is_scheme_byte(':')
+    assert !is_scheme_byte(' ')
+    assert !is_scheme_byte('=')
+}
+
+test "is_trailing_punctuation is sentence punctuation, not URL punctuation" {
+    assert is_trailing_punctuation('.')
+    assert is_trailing_punctuation(',')
+    assert is_trailing_punctuation(';')
+    assert is_trailing_punctuation(':')
+    assert is_trailing_punctuation('!')
+    assert is_trailing_punctuation('?')
+
+    // These end sentences too but carry meaning inside a URL, so they stay.
+    assert !is_trailing_punctuation('/')
+    assert !is_trailing_punctuation('#')
+    assert !is_trailing_punctuation('&')
+    assert !is_trailing_punctuation('=')
+    assert !is_trailing_punctuation('a')
+    assert !is_trailing_punctuation(')')
+}
+
+test "count_byte counts only within the half-open range it is given" {
+    let s: str = "a(b(c)d)"
+    assert count_byte(s, 0u64, s.len(), '(') == 2u64
+    assert count_byte(s, 0u64, s.len(), ')') == 2u64
+    // The range is half open, so the byte at `end` is not counted.
+    assert count_byte(s, 0u64, 2u64, '(') == 1u64
+    assert count_byte(s, 0u64, 1u64, '(') == 0u64
+    assert count_byte(s, 2u64, s.len(), '(') == 1u64
+    // An empty range counts nothing, whatever it sits on.
+    assert count_byte(s, 1u64, 1u64, '(') == 0u64
+    assert count_byte(s, 0u64, s.len(), 'z') == 0u64
+}
+
+test "trim_url_end drops the sentence around a link but keeps the link's own brackets" {
+    // A link at the end of a sentence.
+    let dot: str = "http://a/b."
+    assert trim_url_end(dot, 0u64, dot.len()) == dot.len() - 1u64
+    // Several in a row, as in "see http://a/b?!".
+    let bang: str = "http://a/b?!"
+    assert trim_url_end(bang, 0u64, bang.len()) == bang.len() - 2u64
+
+    // A link in brackets loses the bracket it never opened.
+    let wrapped: str = "http://a/b)"
+    assert trim_url_end(wrapped, 0u64, wrapped.len()) == wrapped.len() - 1u64
+    let square: str = "http://a/b]"
+    assert trim_url_end(square, 0u64, square.len()) == square.len() - 1u64
+
+    // But a path that opens its own bracket keeps the closing one: this is the
+    // Wikipedia case, where the parenthesis is part of the article name.
+    let wiki: str = "https://e.org/wiki/Blood_(disambiguation)"
+    assert trim_url_end(wiki, 0u64, wiki.len()) == wiki.len()
+    let both: str = "http://a/[x]"
+    assert trim_url_end(both, 0u64, both.len()) == both.len()
+
+    // Nothing to trim leaves the end alone, and a URL that is all punctuation
+    // trims no further than its start.
+    let plain: str = "http://a/b"
+    assert trim_url_end(plain, 0u64, plain.len()) == plain.len()
+    let dots: str = "..."
+    assert trim_url_end(dots, 0u64, dots.len()) == 0u64
+}
+
+test "scheme_start_at only starts a link where a scheme could start" {
+    // At the beginning, and after a character that cannot be in a scheme.
+    assert scheme_start_at("http://a", 0u64) == 0u64
+    assert scheme_start_at("see http://a", 0u64) == 4u64
+    assert scheme_start_at("path=https://a", 0u64) == 5u64
+    assert scheme_start_at("(http://a)", 0u64) == 1u64
+
+    // But not in the middle of a word: `xhttps://` is somebody's variable, and
+    // a scheme byte before the match is what says so.
+    let tail: str = "xhttp://a"
+    assert scheme_start_at(tail, 0u64) == tail.len()
+    let dotted: str = "a.http://b"
+    assert scheme_start_at(dotted, 0u64) == dotted.len()
+
+    // A scheme with nothing after it is not a link start either.
+    let bare: str = "http://"
+    assert scheme_start_at(bare, 0u64) == bare.len()
+
+    // Scanning onward from an offset finds the next one.
+    let two: str = "http://a http://b"
+    assert scheme_start_at(two, 0u64) == 0u64
+    assert scheme_start_at(two, 1u64) == 9u64
+    assert scheme_start_at(two, 10u64) == two.len()
+
+    // Nothing to find.
+    assert scheme_start_at("", 0u64) == 0u64
+    assert scheme_start_at("no links here", 0u64) == 13u64
+}
+
+test "next_boundary steps over a whole character, however many bytes it takes" {
+    // ASCII advances one byte at a time.
+    assert next_boundary("abc", 0u64) == 1u64
+    assert next_boundary("abc", 2u64) == 3u64
+
+    // Multi-byte characters advance by their whole length, so a scan never
+    // lands inside one and splits it.
+    let e: str = "\u{00E9}x"
+    assert next_boundary(e, 0u64) == 2u64
+    let euro: str = "\u{20AC}x"
+    assert next_boundary(euro, 0u64) == 3u64
+    let emoji: str = "\u{1F600}x"
+    assert next_boundary(emoji, 0u64) == 4u64
+
+    // And at the end it stops at the end.
+    assert next_boundary("a", 0u64) == 1u64
+    assert next_boundary("\u{1F600}", 0u64) == 4u64
+}
+
+test "col_span_of_byte_span measures a link in display cells, not bytes" {
+    // ASCII: one byte, one cell.
+    let plain: str = "see http://a"
+    let (s0, e0) = col_span_of_byte_span(plain, Span { start: 4u64, end: 12u64 })
+    assert s0 == 4u64 && e0 == 12u64
+
+    // A wide glyph before the link pushes it two cells per glyph while costing
+    // three bytes each, which is the whole reason this function exists.
+    let wide: str = "\u{4E16}\u{4E16} http://a"
+    let (s1, e1) = col_span_of_byte_span(wide, Span { start: 7u64, end: 15u64 })
+    assert s1 == 5u64
+    assert e1 == 13u64
+
+    // An empty span is empty wherever it sits.
+    let (s2, e2) = col_span_of_byte_span(plain, Span { start: 4u64, end: 4u64 })
+    assert s2 == 4u64 && e2 == 4u64
+}
+
 namespace ichor.heart
 
 /// The link under the pointer, if there is one.
@@ -330,3 +583,127 @@ priv fn flush_pending_open(mut b: Body) needs { std.sys.Process, std.sys.Stdio }
         std.sys.Stdio.eprintln("ichor: could not open $url")
     }
 }
+
+test "the hit-test functions answer for a point directly, with no signal in between" {
+    // `tests/links_tests.blood` drives these through pointer signals, which is
+    // what a user does. Calling them directly is what says the answer is about
+    // the point rather than about the sequence of events that reached it.
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        b.panes[0].vein.terminal.feed_str("see https://example.test/page now")
+
+        let pad: f32 = m.window_padding
+        let r: ichor.panes.Rect = active_rect(b)
+        let y: f32 = r.y + pad + b.metrics.cell_height * 0.5f32
+        let x0: f32 = r.x + pad + b.metrics.cell_width * 0.5f32
+        let cw: f32 = b.metrics.cell_width
+
+        // Inside the URL, the URL. The row reads
+        // `see https://example.test/page now`, so columns 4 through 28 are it.
+        assert link_at_point(b, x0 + cw * 4.0f32, y) == .Some("https://example.test/page")
+        assert link_at_point(b, x0 + cw * 28.0f32, y) == .Some("https://example.test/page")
+
+        // The word before it and the word after it are not links, and neither
+        // is the space between them.
+        assert link_at_point(b, x0 + cw * 0.0f32, y).is_none()
+        assert link_at_point(b, x0 + cw * 3.0f32, y).is_none()
+        assert link_at_point(b, x0 + cw * 29.0f32, y).is_none()
+        assert link_at_point(b, x0 + cw * 31.0f32, y).is_none()
+
+        // A row with nothing on it at all.
+        let empty_y: f32 = r.y + pad + b.metrics.cell_height * 3.5f32
+        assert link_at_point(b, x0 + cw * 4.0f32, empty_y).is_none()
+
+        // The hover answer carries the same URL and the columns to underline,
+        // which is what the painter needs and the click path does not.
+        let hover: Option<ichor.links.LinkHover> = link_hover_at_point(b, x0 + cw * 10.0f32, y)
+        assert hover.is_some()
+        if hover is .Some(h) {
+            // The hover answer is where to draw the underline, not what the
+            // link says: the columns, the row and which pane they are in.
+            assert h.pane_id == b.panes[0].id
+            assert h.row == 0u64
+            assert h.start_col == 4u64
+            assert h.end_col == 29u64
+        }
+        assert link_hover_at_point(b, x0 + cw * 0.0f32, y).is_none()
+
+        b.clamp_all()
+    }
+}
+
+test "open_link_at stages a link for the opener and refuses everything else" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        b.panes[0].vein.terminal.feed_str("see https://example.test/page now")
+
+        let pad: f32 = m.window_padding
+        let r: ichor.panes.Rect = active_rect(b)
+        let y: f32 = r.y + pad + b.metrics.cell_height * 0.5f32
+        let x0: f32 = r.x + pad + b.metrics.cell_width * 0.5f32
+        let cw: f32 = b.metrics.cell_width
+
+        // It reports whether it took the point, and stages the URL rather than
+        // opening it here: opening is a separate step that needs the process
+        // service, so a click cannot run a program from inside the input path.
+        assert b.pending_open.is_none()
+        assert open_link_at(mut b, x0 + cw * 10.0f32, y)
+        assert b.pending_open == .Some("https://example.test/page")
+
+        // A point with no link leaves the staged value alone rather than
+        // clearing it, and says it did nothing.
+        assert !open_link_at(mut b, x0 + cw * 0.0f32, y)
+        assert b.pending_open == .Some("https://example.test/page")
+
+        // A scheme ichor will not open is not staged, however plainly the row
+        // spells it out.
+        b.pending_open = .None
+        b.panes[0].vein.terminal.feed_str("\r\nfile:///etc/passwd")
+        let y2: f32 = r.y + pad + b.metrics.cell_height * 1.5f32
+        assert !open_link_at(mut b, x0 + cw * 2.0f32, y2)
+        assert b.pending_open.is_none()
+
+        b.clamp_all()
+    }
+}
+
+test "flush_pending_open consumes the staged link so one click opens once" {
+    // `Process` comes from the test layer, not the host. With the real one,
+    // this test would hand a URL to `/usr/bin/open` and put a browser on the
+    // screen of whoever ran the suite.
+    provide {
+        std.sys.Process = std.sys.Process.Test,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.Stdio.Capture,
+        pty.PtySys,
+        std.os.Libc,
+    } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+
+        // Nothing staged: flushing is a no-op rather than an error.
+        assert b.pending_open.is_none()
+        flush_pending_open(mut b)
+        assert b.pending_open.is_none()
+
+        // A staged link is taken, and taken exactly once. Were it left behind,
+        // every later frame would open the browser again.
+        b.pending_open = .Some("https://example.test/page")
+        flush_pending_open(mut b)
+        assert b.pending_open.is_none()
+        flush_pending_open(mut b)
+        assert b.pending_open.is_none()
+
+        // A staged value with no openable scheme is dropped, not handed over.
+        b.pending_open = .Some("file:///etc/passwd")
+        flush_pending_open(mut b)
+        assert b.pending_open.is_none()
+
+        b.clamp_all()
+    }
+}
+
