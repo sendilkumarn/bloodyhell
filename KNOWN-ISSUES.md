@@ -240,10 +240,9 @@ each way a region can move), and three through a real `vt` — a `DECSTBM` statu
 line that Enter no longer repeats, `CSI r` plus `CSI S` putting the region back,
 and a resize under one.
 
-## 8. The write-order test reads a grid two writers share
+## 8. The write-order test read a grid two writers share
 
-**Status:** open, and deliberately left alone. The test passes; what follows is
-why its one observed failure was not fixed.
+**Status:** fixed, by moving the assertion rather than patching the test.
 
 `ichor.vein.writes queued behind a backlog reach the child in the order they
 were made` spawns `/bin/cat`, writes 300 numbered lines and then one more, and
@@ -272,16 +271,30 @@ So the failure is a property of reading a shared grid for substrings, not
 evidence that the outbox reordered anything. `pty` exposes `echo_state` but no
 way to turn echo off, so the second writer cannot be removed from the test.
 
-**Why it is still the original test.** Three tightenings were tried and each was
-worse. Waiting for both copies of every marker, rather than the first sight of
-one, times out under load. Widening the grid so no row can wrap makes the dump
-large enough that scanning it once per poll starves the ten-second budget.
-Asserting the count of each marker turns a rare ordering failure into a frequent
-count failure. Measured over eight full-suite runs, the original passes eight
-times; the variants failed in most runs. The original is the most reliable
-version of this test that has been written for it.
+**What was tried first, and why none of it worked.** Waiting for both copies of
+every marker rather than the first sight of one times out under load. Widening
+the grid so no row can wrap makes the dump large enough that scanning it once
+per poll starves the ten-second budget. Asserting each marker's copy count turns
+a rare ordering failure into a frequent one. Writing `\n` instead of `\r`, on
+the theory that a bare carriage return was not being taken as a line delimiter,
+left 542 rows rather than 556 — fewer, not the ~602 the theory predicted. Over
+eight full-suite runs the original passed eight times and every variant failed in
+most, so each attempt was reverted.
 
-Closing it properly means not reading the grid: either a child whose output is
-distinguishable from the echo, so one stream can be searched on its own, or an
-assertion against the outbox directly, which is the part of this that ichor
-actually owns. Neither is a patch to the existing test.
+**The fix.** The assertion moved to where ichor owns the guarantee. `Outbox` —
+the queue of bytes owed to the child — is now tested directly: 300 writes plus
+one more behind them, drained in uneven pieces of 1 to 37 bytes so the drain
+crosses the compaction threshold at a different offset each lap, with the output
+compared to the input byte for byte. No child, no line discipline, no grid, so
+nothing that can reorder or hide a byte except the queue under test. A second
+test covers a partial drain, a refill behind the remainder, over-asking, and a
+clear.
+
+The integration test stays, under a name that says what it can establish — that
+a write larger than the line discipline accepts is delivered whole — and asserts
+that the first and last markers both came back, which `cat` could not do without
+reading everything between them. It no longer reads order out of the grid, and
+the comment there says why.
+
+Mutations confirm the new tests bite: making `advance` lose a byte of its offset
+fails 2, and making `push` prepend rather than append fails all 3.
