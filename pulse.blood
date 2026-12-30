@@ -919,12 +919,13 @@ test "mouse pointer events honour tracking modes X10, Normal, Button, Any and en
     assert handle_pointer(term, .Move, x, y, none_mods, .Some(.Right), metrics)
         == .Bytes(std.bytes.of_str("\x1b[<34;5;3M"))
 
-    // SGR-pixel encoding (?1016) reports scaled 0-based physical pixels.
+    // SGR-pixel encoding (?1016) reports scaled 1-based physical pixels, as vt
+    // has emitted since 0.0.27 (MouseEvent.px_x and px_y stay 0-based).
     term.feed_str("\x1b[?1016h")
     let retina: GridMetrics = GridMetrics { scale: 2.0f32, ..metrics }
-    // rel (45, 50) * scale 2 -> px (90, 100).
+    // rel (45, 50) * scale 2 -> 0-based px (90, 100) -> 1-based (91, 101).
     assert handle_pointer(term, .Down { button: .Left, clicks: 1u32 }, x, y, none_mods, .Some(.Left), retina)
-        == .Bytes(std.bytes.of_str("\x1b[<0;90;100M"))
+        == .Bytes(std.bytes.of_str("\x1b[<0;91;101M"))
 
     // URXVT encoding (?1015) uses 1-based cells and button+32 (release = 3+32 = 35).
     term.feed_str("\x1b[?1016l\x1b[?1006l\x1b[?1015h")
