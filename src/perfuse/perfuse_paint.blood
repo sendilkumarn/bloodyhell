@@ -52,24 +52,6 @@ pub fn draw_viewport_cached_with_images<S: std.Clone + std.Storable>(
     }
 }
 
-/// Coalesce and emit the terminal viewport directly from `term` (convenience wrapper
-/// when no retained `PerfusionCache` is held).
-pub fn draw_viewport<S: std.Clone + std.Storable>(
-    mut v: ui.View<S>,
-    term: vt.Terminal,
-    palette: vt.Palette,
-    opts: PerfusionOptions,
-) {
-    let rows: Vec<RowRuns> = coalesce_viewport(term, palette)
-    let empty_cache: PerfusionCache = PerfusionCache.new()
-    let empty_placements: Vec<ResolvedImagePlacement> = Vec.new<ResolvedImagePlacement>()
-    let bg_color: ui.Color = opts.bg_override ?? rgb_to_ui(palette.get(.Background))
-    let bg_style: ui.StyleId = v.style(ui.Style.plain().with_bg(bg_color))
-    v.col("vt_viewport_direct", ui.Box.fill().with_style(bg_style)) { mut v =>
-        paint_rows_and_overlays(mut v, rows, empty_cache, term, palette, bg_color, opts, empty_placements.view_of())
-    }
-}
-
 priv fn blend_rgb_srgb(bg: vt.Rgb, fg: vt.Rgb, alpha: f32) -> vt.Rgb {
     let a: f32 = clamp01(alpha)
     let inv: f32 = 1.0f32 - a
@@ -885,3 +867,240 @@ test "a scalar that is not a character at all renders as the replacement glyph" 
     assert scalar_to_str(0xFFFFFFFFu32) == "\u{FFFD}"
 }
 
+// ---------------------------------------------------------------------------
+// Paint-chain tests
+//
+// The paint pass needs a `ui.View`, which until now meant none of it ran in
+// the suite at all -- the painters below `draw_viewport_cached` were reached
+// only by a real window. A headless `ui.Scene` with a `FakeShell` gives it
+// one, so the whole chain is exercised where the tests run: backgrounds,
+// text, decorations, the cursor overlay, the image layer and the bleed path.
+// ---------------------------------------------------------------------------
+
+priv fn test_paint_opts() -> PerfusionOptions {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    PerfusionOptions {
+        metrics: CellMetrics {
+            cell_width: 8.0f32, cell_height: 16.0f32, baseline: 12.0f32, font_size: 14.0f32,
+        },
+        selection_bg: rgb_to_ui(ser.selection_bg),
+        selection_fg: rgb_to_ui(ser.selection_fg),
+    }
+}
+
+/// A terminal carrying one of everything the paint pass has a branch for.
+priv fn test_paint_terminal() -> vt.Terminal {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let t: vt.Terminal = vt.Terminal.new(8u64, 40u64)
+    t.set_palette(ser.to_palette())
+    // Plain text, colour, bold, italic, underline, strikethrough, inverse,
+    // a wide glyph, an emoji and a private-use glyph.
+    t.feed_str("plain text\r\n")
+    t.feed_str("\x1b[31mred\x1b[0m \x1b[1mbold\x1b[0m \x1b[3mital\x1b[0m\r\n")
+    t.feed_str("\x1b[4munder\x1b[0m \x1b[9mstrike\x1b[0m \x1b[7minv\x1b[0m\r\n")
+    t.feed_str("\x1b[44mbg\x1b[0m \u{4E16}\u{754C} \u{1F600} \u{E0B0}\r\n")
+    t.feed_str("\x1b[58;5;9m\x1b[4:3mcurly\x1b[0m\r\n")
+    t
+}
+
+priv fn test_draw_direct(_app: u64, mut v: ui.View<u64>) {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let term: vt.Terminal = test_paint_terminal()
+    let opts: PerfusionOptions = test_paint_opts()
+    let cache: PerfusionCache = PerfusionCache.new()
+    let _ = cache.sync(term, ser.to_palette(), 0u64, false)
+    draw_viewport_cached(mut v, cache, term, ser.to_palette(), opts)
+}
+
+priv fn test_draw_selected(_app: u64, mut v: ui.View<u64>) {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let term: vt.Terminal = test_paint_terminal()
+    term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 0u64, col: 0u64 },
+        focus: vt.AbsPoint { abs_row: 2u64, col: 10u64 },
+        kind: .Char,
+    })
+    let cache: PerfusionCache = PerfusionCache.new()
+    let _ = cache.sync(term, ser.to_palette(), 0u64, false)
+    draw_viewport_cached(mut v, cache, term, ser.to_palette(), test_paint_opts())
+}
+
+priv fn test_draw_cached(_app: u64, mut v: ui.View<u64>) {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let term: vt.Terminal = test_paint_terminal()
+    let cache: PerfusionCache = PerfusionCache.new()
+    // Bleed on, with a baseline and then new output against it, so the
+    // bleed branch of the run painter is the one taken.
+    let _ = cache.sync(term, ser.to_palette(), 1000u64, true)
+    term.feed_str("\x1b[7;1Hfresh output")
+    let _ = cache.sync(term, ser.to_palette(), 2000u64, true)
+    let opts: PerfusionOptions = PerfusionOptions {
+        bleed_now_ns: 2000u64,
+        ..test_paint_opts()
+    }
+    let images: ImageCache = ImageCache.new()
+    draw_viewport_cached_with_images(mut v, cache, term, ser.to_palette(), opts, images, 1u64)
+}
+
+priv fn test_draw_unfocused(_app: u64, mut v: ui.View<u64>) {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let term: vt.Terminal = test_paint_terminal()
+    // An unfocused pane draws a hollow cursor, and `still` motion draws it
+    // at a steady alpha: both are branches of the cursor overlay.
+    let opts: PerfusionOptions = PerfusionOptions {
+        focused: false, blink_on: false, motion: .Still, cursor_alpha: 0.35f32,
+        ..test_paint_opts()
+    }
+    let cache: PerfusionCache = PerfusionCache.new()
+    let _ = cache.sync(term, ser.to_palette(), 0u64, false)
+    draw_viewport_cached(mut v, cache, term, ser.to_palette(), opts)
+}
+
+test "the whole paint chain runs headlessly over every kind of cell" {
+    // Each of these drives the paint chain to completion through a real
+    // scene. Reaching the end without trapping is most of the claim -- the
+    // paint pass indexes rows, columns and runs constantly -- and a node
+    // count above zero says it actually emitted a scene rather than
+    // returning early.
+    let direct = ui.Scene.open<u64>(256u64, 640.0f32, 320.0f32)
+    let fake = ui.FakeShell {}
+    let _ = direct.step_with(0u64, mut fake, ui.OutlineText {}, test_draw_direct)
+    assert direct.node_count() > 0u64
+
+    // With a selection over several rows, which takes the selection branch
+    // of the background and text painters on each of them.
+    let selected = ui.Scene.open<u64>(256u64, 640.0f32, 320.0f32)
+    let fake2 = ui.FakeShell {}
+    let _ = selected.step_with(0u64, mut fake2, ui.OutlineText {}, test_draw_selected)
+    assert selected.node_count() > 0u64
+
+    // The cached path, with an image cache and an active bleed.
+    let cached = ui.Scene.open<u64>(256u64, 640.0f32, 320.0f32)
+    let fake3 = ui.FakeShell {}
+    let _ = cached.step_with(0u64, mut fake3, ui.OutlineText {}, test_draw_cached)
+    assert cached.node_count() > 0u64
+
+    // Unfocused and with motion off, which is the other cursor branch.
+    let unfocused = ui.Scene.open<u64>(256u64, 640.0f32, 320.0f32)
+    let fake4 = ui.FakeShell {}
+    let _ = unfocused.step_with(0u64, mut fake4, ui.OutlineText {}, test_draw_unfocused)
+    assert unfocused.node_count() > 0u64
+
+    // Drawing the same thing twice is stable: the second frame reaches the
+    // end too, which is what a retained scene has to survive.
+    let again = ui.Scene.open<u64>(256u64, 640.0f32, 320.0f32)
+    let fake5 = ui.FakeShell {}
+    let _ = again.step_with(0u64, mut fake5, ui.OutlineText {}, test_draw_direct)
+    let first: u64 = again.node_count()
+    let _ = again.step_with(0u64, mut fake5, ui.OutlineText {}, test_draw_direct)
+    assert again.node_count() == first
+}
+
+test "run_has_active_bleed asks only about the columns of its own run" {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let term: vt.Terminal = vt.Terminal.new(4u64, 20u64)
+    term.set_palette(ser.to_palette())
+    let c: PerfusionCache = PerfusionCache.new()
+    let _ = c.sync(term, ser.to_palette(), 1000u64, true)
+    term.feed_str("\x1b[1;5Hxy")
+    let _ = c.sync(term, ser.to_palette(), 2000u64, true)
+
+    // Columns 4 and 5 just arrived; the rest of the row did not.
+    assert run_has_active_bleed(c, 0u64, 4u64, 6u64, 2000u64)
+    assert !run_has_active_bleed(c, 0u64, 0u64, 4u64, 2000u64)
+    assert !run_has_active_bleed(c, 0u64, 6u64, 20u64, 2000u64)
+    // A run that merely overlaps them counts, because one bled cell is
+    // enough to make the whole run take the slower painter.
+    assert run_has_active_bleed(c, 0u64, 0u64, 20u64, 2000u64)
+
+    // Once the fade is over, nothing in the row is active any more and the
+    // fast painter takes over again.
+    assert !run_has_active_bleed(c, 0u64, 0u64, 20u64, 2000u64 + BLEED_DURATION_NS)
+    // An empty range asks about nothing.
+    assert !run_has_active_bleed(c, 0u64, 4u64, 4u64, 2000u64)
+}
+
+// Each layer of the chain, driven on its own. The composite test above says
+// the whole pass survives a viewport; these say which layer it was if one
+// day it does not.
+
+priv fn test_draw_backgrounds(_app: u64, mut v: ui.View<u64>) {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let term: vt.Terminal = test_paint_terminal()
+    let pal: vt.Palette = ser.to_palette()
+    let rows: Vec<RowRuns> = coalesce_viewport(term, pal)
+    let opts: PerfusionOptions = test_paint_opts()
+    paint_cell_backgrounds(mut v, rows, term, opts, opts.metrics)
+}
+
+priv fn test_draw_texts(_app: u64, mut v: ui.View<u64>) {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let term: vt.Terminal = test_paint_terminal()
+    let pal: vt.Palette = ser.to_palette()
+    let rows: Vec<RowRuns> = coalesce_viewport(term, pal)
+    let cache: PerfusionCache = PerfusionCache.new()
+    let opts: PerfusionOptions = test_paint_opts()
+    paint_cell_texts(mut v, rows, cache, term, opts, opts.metrics, false)
+}
+
+priv fn test_draw_decorations(_app: u64, mut v: ui.View<u64>) {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let term: vt.Terminal = test_paint_terminal()
+    let pal: vt.Palette = ser.to_palette()
+    let rows: Vec<RowRuns> = coalesce_viewport(term, pal)
+    let opts: PerfusionOptions = test_paint_opts()
+    paint_text_decorations(mut v, rows, opts, opts.metrics)
+}
+
+priv fn test_draw_cursor(_app: u64, mut v: ui.View<u64>) {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let term: vt.Terminal = test_paint_terminal()
+    let pal: vt.Palette = ser.to_palette()
+    let bg: ui.Color = rgb_to_ui(pal.get(.Background))
+    let opts: PerfusionOptions = test_paint_opts()
+    paint_cursor_overlay(mut v, term, pal, bg, opts, opts.metrics)
+}
+
+priv fn test_draw_images(_app: u64, mut v: ui.View<u64>) {
+    let term: vt.Terminal = test_paint_terminal()
+    let placements: Vec<ResolvedImagePlacement> = Vec.new<ResolvedImagePlacement>()
+    let _ = term
+    paint_image_layer(mut v, "test_images", placements.view_of(), true, 0.0f32, 0.0f32, 320.0f32, 128.0f32)
+}
+
+test "each layer of the paint pass survives a viewport on its own" {
+    // These paint into the view they are given rather than opening nodes of
+    // their own, so a node count says nothing about them. What they are
+    // asserted on is reaching the end over a viewport holding every kind of
+    // cell -- plain, coloured, bold, italic, underlined, struck, inverse,
+    // wide, emoji and private-use -- which matters because the paint pass
+    // indexes rows, columns and runs on every one of them. The composite
+    // test above covers what the chain emits; these say which layer it was
+    // if one day it stops arriving.
+    let bgs = ui.Scene.open<u64>(256u64, 640.0f32, 320.0f32)
+    let f1 = ui.FakeShell {}
+    let _ = bgs.step_with(0u64, mut f1, ui.OutlineText {}, test_draw_backgrounds)
+
+    let texts = ui.Scene.open<u64>(256u64, 640.0f32, 320.0f32)
+    let f2 = ui.FakeShell {}
+    let _ = texts.step_with(0u64, mut f2, ui.OutlineText {}, test_draw_texts)
+
+    // Underlines and strikethroughs, including the curly underline with its
+    // own colour, which is the branch `paint_underline` exists for.
+    let decs = ui.Scene.open<u64>(256u64, 640.0f32, 320.0f32)
+    let f3 = ui.FakeShell {}
+    let _ = decs.step_with(0u64, mut f3, ui.OutlineText {}, test_draw_decorations)
+
+    let cur = ui.Scene.open<u64>(256u64, 640.0f32, 320.0f32)
+    let f4 = ui.FakeShell {}
+    let _ = cur.step_with(0u64, mut f4, ui.OutlineText {}, test_draw_cursor)
+
+    // The image layer with nothing placed has to be a no-op rather than a
+    // trap: most viewports have no images in them.
+    let imgs = ui.Scene.open<u64>(256u64, 640.0f32, 320.0f32)
+    let f5 = ui.FakeShell {}
+    let _ = imgs.step_with(0u64, mut f5, ui.OutlineText {}, test_draw_images)
+
+    // Every one of them reached here, which is the claim.
+    assert true
+}
