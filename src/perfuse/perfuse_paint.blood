@@ -196,7 +196,11 @@ priv fn paint_cell_texts<S: std.Storable>(
             if run.has_text && !run.style.invisible && !run.text.is_empty() {
                 let run_x: f32 = opts.origin_x + (run.start_col.to_f32() * m.cell_width)
                 let run_w: f32 = (run.end_col - run.start_col).to_f32() * m.cell_width
-                let face: u8 = select_font_face(opts.faces, run.style)
+                let face: u8 = if run.symbols {
+                    select_symbol_face(opts.faces)
+                } else {
+                    select_font_face(opts.faces, run.style)
+                }
                 let font: ui.Font = ui.Font.sized(m.font_size, face)
                 if row_has_bleed && run_has_active_bleed(cache, r.row, run.start_col, run.end_col, opts.bleed_now_ns) {
                     paint_run_with_bleed(mut v, term, r.row, run, cache, row_y, m, font, opts)
@@ -628,6 +632,25 @@ priv fn flush_run(
     last_nonblank_end: u64,
     last_nonblank_bytes: u64,
 ) {
+    flush_run_as(
+        mut out, row, start_col, end_col, style, move buf,
+        has_text, last_nonblank_end, last_nonblank_bytes, false,
+    )
+}
+
+/// `flush_run`, with the symbol-face flag the caller wants on the run.
+priv fn flush_run_as(
+    mut out: Vec<StyledRun>,
+    row: u64,
+    start_col: u64,
+    end_col: u64,
+    style: ResolvedStyle,
+    move buf: std.text.Builder,
+    has_text: bool,
+    last_nonblank_end: u64,
+    last_nonblank_bytes: u64,
+    symbols: bool,
+) {
     let raw_text: str = buf.finish()
 
     if style.is_noop_blank() {
@@ -646,6 +669,7 @@ priv fn flush_run(
             text: move trimmed,
             style,
             has_text: true,
+            symbols,
         })
     } else {
         out.push(StyledRun {
@@ -655,6 +679,7 @@ priv fn flush_run(
             text: move raw_text,
             style,
             has_text,
+            symbols,
         })
     }
 }
