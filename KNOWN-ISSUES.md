@@ -26,10 +26,25 @@ lines into a 1-column grid (768 KiB). So this is a naming and contract problem, 
 unbounded growth: `clot_lines` behaves as a floor expressed in bytes, not a cap
 expressed in lines.
 
-`vt.Terminal` exposes no public trim (`clear_scrollback` is all-or-nothing), so
-ichor cannot enforce an exact line cap without discarding the whole clot. Found by
-the property test in `vein_tests.blood`, which now asserts the real contract: a
+`vt.Terminal` exposes no public trim (`clear_scrollback` is all-or-nothing) and
+no way to set the scrollback after construction — `vt.Config` takes it once and
+`vt.Screen.new` takes the byte budget. So ichor cannot enforce an exact line
+cap, and cannot re-derive the budget when a pane is resized. Found by the
+property test in `vein_tests.blood`, which asserts the real contract: a
 disabled clot keeps nothing, and allocation stays under a ceiling.
+
+**What was done about it.** `marrow` now has `clot_bytes`, which is the unit
+`vt` actually enforces and therefore the one that does not drift: a budget
+given there is the budget, whatever width the pane ends up at. `clot_lines`
+keeps its meaning and its default, and a byte budget wins when both are set,
+because it is the one the emulator can keep to. Zero means unset rather than
+"no clot", so `clot_lines = 0` is still how the clot is turned off — otherwise
+"unset" and "none" would be the same word.
+
+That gives anyone who cares about retention a setting that says what it does.
+It does not make `clot_lines` mean lines, and nothing in ichor can: the
+conversion happens inside `vt` at construction, and only a row cap there would
+close it.
 
 ## 2. Unreproduced fuzz rejection in key-byte structure
 

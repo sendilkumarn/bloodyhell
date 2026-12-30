@@ -220,7 +220,13 @@ pub fn default_spawn_options(size: vt.GridSize, cwd: str) -> pty.SpawnOptions {
 /// Construct a `vt.Terminal` configured from `ichor.marrow.Marrow` at `(rows, cols)`.
 pub fn build_terminal(marrow: ichor.marrow.Marrow, rows: u64, cols: u64) -> vt.Terminal {
     let size: vt.GridSize = clamp_grid_size(rows, cols)
-    let clot: vt.Scrollback = if marrow.clot_lines == 0u64 {
+    // `clot_bytes` is what `vt` actually enforces, so when it is given it is
+    // used as it stands: it does not drift when the pane is resized, which
+    // `clot_lines` does (KNOWN-ISSUES.md #1). A byte budget of zero would
+    // mean no clot at all, so zero is "unset" and `clot_lines` decides.
+    let clot: vt.Scrollback = if marrow.clot_bytes > 0u64 {
+        .Bytes(marrow.clot_bytes)
+    } else if marrow.clot_lines == 0u64 {
         .Disabled
     } else {
         .Lines(marrow.clot_lines)
@@ -2842,3 +2848,68 @@ test "writing to a vein whose child has gone reports a broken pipe, once" {
     }
 }
 
+test "clot_bytes is the budget, and beats clot_lines when both are given" {
+    // The point of the setting. `vt` enforces a byte budget; `clot_lines` is
+    // converted into one at the width the pane opened at, so what it keeps
+    // moves when the pane does (KNOWN-ISSUES.md #1). A budget given in bytes
+    // is the budget.
+    let small: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        clot_bytes: 4096u64, ..ichor.marrow.Marrow.default()
+    }
+    let large: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        clot_bytes: 262144u64, ..ichor.marrow.Marrow.default()
+    }
+    let tight: vt.Terminal = build_terminal(small, 24u64, 80u64)
+    let roomy: vt.Terminal = build_terminal(large, 24u64, 80u64)
+    let feed: u64 = 0u64
+    while feed < 2000u64 {
+        tight.feed_str("line$feed\r\n")
+        roomy.feed_str("line$feed\r\n")
+        feed += 1u64
+    }
+    // A bigger budget keeps more, and both keep less than everything fed:
+    // the setting is in force rather than ignored.
+    assert tight.scrollback_len() < roomy.scrollback_len()
+    assert tight.scrollback_len() < 2000u64
+
+    // A byte budget wins over a line count when both are given, because it
+    // is the one the emulator can actually keep to. 100000 lines would be
+    // the whole feed; 4 KiB is not.
+    let both: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        clot_bytes: 4096u64, clot_lines: 100000u64, ..ichor.marrow.Marrow.default()
+    }
+    let capped: vt.Terminal = build_terminal(both, 24u64, 80u64)
+    let k: u64 = 0u64
+    while k < 2000u64 {
+        capped.feed_str("row$k\r\n")
+        k += 1u64
+    }
+    assert capped.scrollback_len() < 2000u64
+    assert capped.scrollback_len() == tight.scrollback_len()
+
+    // Zero means unset, so `clot_lines` still decides and a clot is kept.
+    let unset: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        clot_bytes: 0u64, clot_lines: 500u64, ..ichor.marrow.Marrow.default()
+    }
+    let lines: vt.Terminal = build_terminal(unset, 24u64, 80u64)
+    let i: u64 = 0u64
+    while i < 200u64 {
+        lines.feed_str("row$i\r\n")
+        i += 1u64
+    }
+    assert lines.scrollback_len() > 0u64
+
+    // And `clot_lines = 0` is still how the clot is turned off entirely. A
+    // byte budget of zero must not be the way to say that, or "unset" and
+    // "none" would be the same word.
+    let off: ichor.marrow.Marrow = ichor.marrow.Marrow {
+        clot_bytes: 0u64, clot_lines: 0u64, ..ichor.marrow.Marrow.default()
+    }
+    let none: vt.Terminal = build_terminal(off, 24u64, 80u64)
+    let j: u64 = 0u64
+    while j < 200u64 {
+        none.feed_str("row$j\r\n")
+        j += 1u64
+    }
+    assert none.scrollback_len() == 0u64
+}
