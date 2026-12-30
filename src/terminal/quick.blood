@@ -44,3 +44,44 @@ test "Quick Terminal responds only to its own global hotkey, twice without rebui
     scene.input_with(mut visible, ui.Input.Key { key: .Hotkey { id: SUMMON_ID } }, draw, toggle)
     assert visible
 }
+
+test "the Quick Terminal hotkey is the registered id with no modifiers" {
+    // The host sends the registered id back with empty modifiers, even when
+    // the terminal has lost focus and the window is ordered out, so this is
+    // what the scene has to match on -- not Control-Option-Space as a chord.
+    assert key() == ui.KeyIn.Hotkey { id: SUMMON_ID }
+    assert key() != ui.KeyIn.Hotkey { id: SUMMON_ID + 1u32 }
+    // Space's virtual key code on macOS, which is what gets registered.
+    assert MAC_SPACE == 49u32
+    assert SUMMON_ID == 1u32
+}
+
+test "toggle flips only on its own message and draw binds the hotkey" {
+    // `toggle` is the whole state machine behind the summon: a true message
+    // flips, anything else leaves it be.
+    let shown: bool = false
+    let cmds: ui.Cmds<bool> = ui.Cmds.new<bool>()
+    let after: ui.Cmds<bool> = toggle(mut shown, true, move cmds)
+    assert shown
+    let again: ui.Cmds<bool> = toggle(mut shown, true, move after)
+    assert !shown
+    // A false message is not a summon and must not toggle: the scene sends
+    // one for every key that is not the hotkey.
+    let ignored: ui.Cmds<bool> = toggle(mut shown, false, move again)
+    assert !shown
+    let _ = ignored
+
+    // `draw` puts the hotkey binding on the terminal node, which is what
+    // makes the key reach `toggle` at all. Driving it through a scene is what
+    // the test above this does; this is that the node is built without one.
+    let scene = ui.Scene.open<bool>(16u64, 320.0f32, 180.0f32)
+    let fake = ui.FakeShell {}
+    let visible = true
+    let _ = scene.step_with(visible, mut fake, ui.OutlineText {}, draw)
+    // An unrelated hotkey changes nothing, the registered one flips it.
+    scene.input_with(mut visible, ui.Input.Key { key: .Hotkey { id: 99u32 } }, draw, toggle)
+    assert visible
+    scene.input_with(mut visible, ui.Input.Key { key: key() }, draw, toggle)
+    assert !visible
+}
+

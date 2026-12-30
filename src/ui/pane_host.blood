@@ -55,3 +55,76 @@ priv fn split_active(mut b: Body, side: bool, mut cmds: ui.Cmds<Signal>)
         .Err(e) => { std.sys.Stdio.eprintln("ichor: could not split pane ($e)") },
     }
 }
+
+test "the pane-host helpers answer from the layout and the live panes" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // One pane, one tab, and the frame fills the window below the bar.
+        assert b.panes.len() == 1u64
+        assert active_tab(b) == 0u64
+        let first_id: u64 = b.panes[0].id
+        let frame: ichor.panes.Frame = pane_frame(b, first_id)
+        assert frame.panes.len() == 1u64
+        assert frame.panes[0].id == first_id
+        assert frame.panes[0].rect.h == b.window_h - b.vein_bar_height()
+
+        // A label names the shell in that tab; a tab index past the end is
+        // empty rather than a guess.
+        assert tab_label(b, 0u64) == b.vein_title(0u64)
+        assert tab_label(b, 99u64) == ""
+
+        // Split, and both panes share the tab and divide the frame.
+        split_active(mut b, true, mut cmds)
+        assert b.panes.len() == 2u64
+        assert active_tab(b) == 0u64
+        let split_frame: ichor.panes.Frame = pane_frame(b, b.panes[0].id)
+        assert split_frame.panes.len() == 2u64
+        assert split_frame.dividers.len() == 1u64
+
+        // Focus follows the id, and asking for one that is not here leaves
+        // the focus where it was rather than moving it somewhere arbitrary.
+        let other: u64 = b.panes[1].id
+        focus_id(mut b, other, mut cmds)
+        assert b.active_vein_id() == other
+        focus_id(mut b, 99999u64, mut cmds)
+        assert b.active_vein_id() == other
+        focus_id(mut b, first_id, mut cmds)
+        assert b.active_vein_id() == first_id
+
+        // A maximized pane says so in its label, which is the only place the
+        // zoom state is visible once the frame is drawn full-window.
+        b.layout.toggle(first_id)
+        assert tab_label(b, 0u64).contains("[+]")
+        b.layout.toggle(first_id)
+        assert !tab_label(b, 0u64).contains("[+]")
+
+        b.clamp_all()
+    }
+}
+
+test "a second tab is its own tab index and its own frame" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
+        let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        let first: u64 = b.panes[0].id
+
+        on(mut b, Signal.Reflex(.Draw), mut cmds)
+        assert b.panes.len() == 2u64
+        // Two tabs now, and the active one is the new tab rather than the old.
+        assert b.layout.count() == 2u64
+        assert active_tab(b) == 1u64
+        assert tab_label(b, 0u64) != ""
+        assert tab_label(b, 1u64) != ""
+
+        // Each tab frames only its own pane.
+        assert pane_frame(b, first).panes.len() == 1u64
+        assert pane_frame(b, b.panes[1].id).panes.len() == 1u64
+
+        b.clamp_all()
+    }
+}
+

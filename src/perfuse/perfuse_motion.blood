@@ -404,3 +404,74 @@ test "flatline_alpha holds constant 0.35 for 600 ms then resumes systole continu
     // Same tinted options produce identical frame stamp (idle fast path preserved).
     assert s_tinted == frame_stamp(cache, term, tinted_opts)
 }
+
+test "clamp01 pins a parameter to the unit interval and refuses NaN" {
+    assert clamp01(0.0f32) == 0.0f32
+    assert clamp01(1.0f32) == 1.0f32
+    assert clamp01(0.5f32) == 0.5f32
+    // Outside is pinned rather than wrapped, so a phase past the end of a
+    // curve holds at the end instead of restarting it.
+    assert clamp01(-0.1f32) == 0.0f32
+    assert clamp01(-1000.0f32) == 0.0f32
+    assert clamp01(1.1f32) == 1.0f32
+    assert clamp01(1000.0f32) == 1.0f32
+    // *Any* non-finite value reads as zero, not only NaN: the finiteness test
+    // runs before the upper bound, so positive infinity clamps to the start of
+    // the curve rather than its end. Worth pinning, because reading the two
+    // branches in the other order would suggest 1.0 -- and because the start
+    // is the right answer for a parameter that has stopped meaning anything.
+    assert clamp01(std.f32.NAN) == 0.0f32
+    assert clamp01(std.f32.INFINITY) == 0.0f32
+    assert clamp01(-std.f32.INFINITY) == 0.0f32
+}
+
+test "elapsed_ns_since saturates rather than wrapping when time goes backwards" {
+    assert elapsed_ns_since(100u64, 40u64) == 60u64
+    assert elapsed_ns_since(40u64, 40u64) == 0u64
+    // The whole point: a clock that goes backwards gives zero, not a number
+    // just under u64's maximum, which is what a plain subtraction would give
+    // and what would make every motion curve jump to its end.
+    assert elapsed_ns_since(40u64, 100u64) == 0u64
+    assert elapsed_ns_since(0u64, 18_446_744_073_709_551_615u64) == 0u64
+    assert elapsed_ns_since(18_446_744_073_709_551_615u64, 0u64) == 18_446_744_073_709_551_615u64
+}
+
+test "the cubic curves start at zero, end at one, and never leave the interval" {
+    assert ease_out_cubic(0.0f32) == 0.0f32
+    assert ease_out_cubic(1.0f32) == 1.0f32
+    assert ease_in_out_cubic(0.0f32) == 0.0f32
+    assert ease_in_out_cubic(1.0f32) == 1.0f32
+
+    // Ease-out is ahead of linear everywhere inside; ease-in-out is behind it
+    // in the first half and ahead in the second. That shape is the difference
+    // between the two and is what a reader of the curve names expects.
+    assert ease_out_cubic(0.5f32) > 0.5f32
+    assert ease_in_out_cubic(0.25f32) < 0.25f32
+    assert ease_in_out_cubic(0.75f32) > 0.75f32
+    // Symmetric about the middle, which a cubic ease-in-out has to be.
+    let mid: f32 = ease_in_out_cubic(0.5f32)
+    assert mid > 0.499f32 && mid < 0.501f32
+
+    // Monotone and inside [0, 1] across the whole range, including out of
+    // range input, which clamp01 folds back in.
+    let prev_out: f32 = -1.0f32
+    let prev_io: f32 = -1.0f32
+    let i: u64 = 0u64
+    while i <= 100u64 {
+        let t: f32 = i.to_f32() / 100.0f32
+        let a: f32 = ease_out_cubic(t)
+        let b: f32 = ease_in_out_cubic(t)
+        assert a >= 0.0f32 && a <= 1.0f32
+        assert b >= 0.0f32 && b <= 1.0f32
+        assert a >= prev_out
+        assert b >= prev_io
+        prev_out = a
+        prev_io = b
+        i += 1u64
+    }
+    assert ease_out_cubic(-5.0f32) == 0.0f32
+    assert ease_out_cubic(5.0f32) == 1.0f32
+    assert ease_in_out_cubic(-5.0f32) == 0.0f32
+    assert ease_in_out_cubic(5.0f32) == 1.0f32
+}
+

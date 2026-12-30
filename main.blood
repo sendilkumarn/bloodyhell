@@ -348,3 +348,84 @@ test "load_marrow and resolve_serum handle present, missing, and invalid marrow 
         assert load_marrow() == ichor.marrow.Marrow.default()
     }
 }
+
+test "marrow_candidate_paths adds the legacy names only when no path was named" {
+    provide { std.sys.Env.Test } {
+        // Nowhere to look at all.
+        assert marrow_candidate_paths().len() == 0u64
+
+        // From HOME: the marrow, then the two older spellings that a config
+        // written before the rename would be sitting in.
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        let home: Vec<str> = marrow_candidate_paths()
+        assert home.len() == 3u64
+        assert home[0] == "/Users/tester/.config/ichor/marrow"
+        assert home[1] == "/Users/tester/.config/ichor/config"
+        assert home[2] == "/Users/tester/.config/hellterm/config"
+
+        // XDG wins over HOME, and brings its own legacy pair rather than
+        // mixing the two roots.
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/etc/xdg")
+        let xdg: Vec<str> = marrow_candidate_paths()
+        assert xdg.len() == 3u64
+        assert xdg[0] == "/etc/xdg/ichor/marrow"
+        assert xdg[1] == "/etc/xdg/ichor/config"
+        assert xdg[2] == "/etc/xdg/hellterm/config"
+
+        // But a path named outright is the only one tried. Searching on from
+        // an explicit path would load a file the user did not ask for, which
+        // is worse than finding nothing.
+        std.sys.Env.Test.set("ICHOR_MARROW", "/custom/ichor.marrow")
+        let explicit: Vec<str> = marrow_candidate_paths()
+        assert explicit.len() == 1u64
+        assert explicit[0] == "/custom/ichor.marrow"
+    }
+
+    // Each of the three explicit variables suppresses the search on its own.
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        std.sys.Env.Test.set("ICHOR_CONFIG", "/custom/ichor.conf")
+        assert marrow_candidate_paths().len() == 1u64
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        std.sys.Env.Test.set("HELLTERM_CONFIG", "/legacy/hellterm.conf")
+        let only: Vec<str> = marrow_candidate_paths()
+        assert only.len() == 1u64
+        assert only[0] == "/legacy/hellterm.conf"
+    }
+}
+
+test "print_out writes the text and reports an exit code either way" {
+    provide { std.sys.Stdio.Capture } {
+        assert print_out("ichor 0.1.0\n") == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "ichor 0.1.0\n"
+    }
+    provide { std.sys.Stdio.Capture } {
+        // The empty write is still a success, and still writes nothing.
+        assert print_out("") == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+    provide { std.sys.Stdio.Capture } {
+        // `--help` goes through here, so what it prints is worth pinning: it
+        // has to name the binary, every option, and the exit codes a script
+        // would branch on.
+        assert print_out(USAGE) == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("usage: ichor [OPTIONS]")
+        assert out.contains("--workspace NAME")
+        assert out.contains("--quick")
+        assert out.contains("--list-workspaces")
+        assert out.contains("--version, -V")
+        assert out.contains("--help, -h")
+        assert out.contains("ICHOR_WORKSPACE")
+        assert out.contains("ICHOR_MARROW")
+        assert out.contains("exit codes:")
+        assert out.contains("failed to spawn the initial shell vein")
+        assert out.contains("failed to open the native desktop window")
+        // The version in the banner is the one the build carries, so `--help`
+        // and `--version` cannot drift apart.
+        assert out.contains(VERSION)
+    }
+}
+
