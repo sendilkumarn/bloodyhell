@@ -376,23 +376,34 @@ the comment there says why.
 Mutations confirm the new tests bite: making `advance` lose a byte of its offset
 fails 2, and making `push` prepend rather than append fails all 3.
 
-## 9. No font fallback for private-use glyphs
+## 9. Private-use glyphs need the family naming
 
-**Status:** open. Found while verifying issue 5.
+**Status:** addressed by `font_symbols`, with a limit that is not ichor's to
+close.
 
 A row of powerline and Nerd Font glyphs (`U+E0B0`, `U+F015`, `U+F09B`,
-`U+E0A0`, `U+F121`) renders as replacement boxes under
-`font_family = Cascadia Code`, and the row's closing delimiter lands 1.23 cells
-short like any other fallback glyph.
+`U+E0A0`, `U+F121`) rendered as replacement boxes under
+`font_family = Cascadia Code`, which has no private-use area.
 
-The immediate cause is that Cascadia Code has no private-use area; the NF
-variant installed beside it does. But `marrow` has exactly two font settings,
-`font_family` and `font_size`, so there is no way to name a second face to fall
-back to. A user whose prompt is starship or powerlevel10k — which is most people
-with a configured prompt — sees boxes, and the only remedy is to set
-`font_family` to a patched font and hope it also covers everything else they
-type.
+A private-use code point is one Unicode assigns no meaning to, so nothing can
+pick a font for it the way a system picks one for 世 or é: the family that
+defines the glyph has to be named. `marrow` now has `font_symbols` for exactly
+that, and `coalesce_row` marks a cell whose text is entirely private-use so the
+paint pass draws it from that family instead. The ranges routed are the BMP
+area at `U+E000..U+F8FF` and the two supplementary planes Nerd Fonts v3 uses.
 
-Closing this means a font fallback list in `marrow` and a face-selection step in
-`perfuse` that consults it, which is also what issue 5's fix needs in order to
-draw a fallback glyph at its own cell origin.
+Verified with `font_symbols = Cascadia Code NF`: the row draws real glyphs, and
+the closing delimiter on all thirteen rows of the sheet sits at the same pixel,
+spread zero.
+
+Bold and italic are not consulted for such a run. A private-use glyph is an
+icon and the family that has it rarely has a bold cut of it, so asking would
+get a synthesised slant over an icon, or nothing.
+
+**The limit.** This is not a general fallback chain, and cannot be one here.
+Choosing a family per glyph needs a way to ask whether a family covers a code
+point, and `ui` exposes none — `Window.font` binds a family to a face slot and
+that is the whole surface. For the same reason a `font_symbols` naming a family
+that is not installed cannot be reported: registration answers nothing, so the
+glyphs stay boxes exactly as if the setting were unset. Closing either properly
+means a coverage query in `ui`.

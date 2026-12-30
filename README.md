@@ -143,6 +143,7 @@ for a newer build still boots. Reload live with **`Cmd+Shift+,`**.
 # Appearance
 serum = arterial              # arterial | venous | plasma | oxide
 font_family = Menlo
+# font_symbols = Cascadia Code NF   # family for powerline / Nerd Font glyphs
 font_size = 14
 window_padding = 12
 motion = full                 # full | calm | still
@@ -400,8 +401,9 @@ before you install:
 - **`clot_lines` is a byte budget** converted once at the configured width — a
   line floor, not a cap.
 
-There is also no font fallback list, so private-use glyphs (powerline, Nerd
-Fonts) render as boxes unless the single configured family covers them.
+Private-use glyphs (powerline, Nerd Fonts) need `font_symbols` set to a family
+that has them; there is no general per-glyph fallback, because `ui` exposes no
+way to ask whether a family covers a code point.
 
 `ichor` is an experimental project under active development. Use at your own
 risk.

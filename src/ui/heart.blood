@@ -487,7 +487,11 @@ pub fn Body.grid_size(b: Body) -> vt.GridSize {
 
 /// Font face slots selected for `b.marrow.font_family`.
 pub fn Body.font_faces(b: Body) -> ichor.perfuse.FontFaces {
-    ichor.perfuse.FontFaces.for_family(b.marrow.font_family)
+    let f: ichor.perfuse.FontFaces = ichor.perfuse.FontFaces.for_family(b.marrow.font_family)
+    if b.marrow.font_symbols.trim().is_empty() {
+        return f
+    }
+    ichor.perfuse.FontFaces { symbols: ichor.perfuse.FACE_TERM_SYMBOLS, ..f }
 }
 
 /// True when Systole cursor pulsing is currently active on the focused active vein.
@@ -1530,6 +1534,12 @@ pub fn run(
     if faces.regular == ichor.perfuse.FACE_TERM_REGULAR {
         r.font(ichor.perfuse.FACE_TERM_REGULAR, b.marrow.font_family, 0u8)
         r.font(ichor.perfuse.FACE_TERM_BOLD, b.marrow.font_family, ui.FACE_BOLD)
+    }
+    if faces.symbols == ichor.perfuse.FACE_TERM_SYMBOLS {
+        // Registration reports nothing back here, so a family that is not
+        // installed cannot be distinguished from one that is: the glyphs stay
+        // boxes either way. `marrow` says so where the setting is documented.
+        r.font(ichor.perfuse.FACE_TERM_SYMBOLS, b.marrow.font_symbols, 0u8)
     }
 
     let opened: bool = false

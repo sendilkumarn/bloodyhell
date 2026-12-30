@@ -3,6 +3,8 @@ namespace ichor.perfuse
 /// User font face slots registered when a custom font family is configured.
 pub const FACE_TERM_REGULAR: u8 = ui.FACE_USER
 pub const FACE_TERM_BOLD: u8 = ui.FACE_USER + 1u8
+/// The face private-use glyphs are drawn from, when `font_symbols` names one.
+pub const FACE_TERM_SYMBOLS: u8 = ui.FACE_USER + 2u8
 
 /// Monospace advance-width sample measured across 10 cells for sub-pixel accuracy.
 pub const CELL_MEASURE_SAMPLE: str = "MMMMMMMMMM"
@@ -27,6 +29,10 @@ pub struct FontFaces {
     pub bold: u8 = ui.FACE_MONO,
     pub italic: u8 = ui.FACE_MONO,
     pub bold_italic: u8 = ui.FACE_MONO,
+    /// Where a private-use glyph is drawn from. Equal to `regular` when
+    /// `font_symbols` is unset, which is the behaviour that was there before:
+    /// the one configured family is asked for every glyph.
+    pub symbols: u8 = ui.FACE_MONO,
 }
 
 /// Built-in monospace face slots.
@@ -44,6 +50,7 @@ pub fn FontFaces.for_family(family: str) -> FontFaces {
         FontFaces {
             regular: FACE_TERM_REGULAR,
             bold: FACE_TERM_BOLD,
+            symbols: FACE_TERM_REGULAR,
             italic: FACE_TERM_REGULAR,
             bold_italic: FACE_TERM_BOLD,
         }
@@ -51,6 +58,15 @@ pub fn FontFaces.for_family(family: str) -> FontFaces {
 }
 
 /// Select the face slot matching `style`'s bold/italic attributes.
+/// The face a run of private-use glyphs is drawn from.
+///
+/// Bold and italic are not consulted: a private-use glyph is an icon, and the
+/// family that has it rarely has a bold cut of it. Asking for one would get a
+/// synthesised slant over an icon, or nothing.
+priv fn select_symbol_face(f: FontFaces) -> u8 {
+    f.symbols
+}
+
 priv fn select_font_face(f: FontFaces, style: ResolvedStyle) -> u8 {
     if style.bold && style.italic {
         f.bold_italic
@@ -132,6 +148,11 @@ pub struct StyledRun {
     pub text: str,
     pub style: ResolvedStyle,
     pub has_text: bool,
+    /// This run holds private-use glyphs and is drawn from `FontFaces.symbols`.
+    ///
+    /// Only ever set on a run of one cell, because such a cell never joins a
+    /// run (see `cell_joins_run`).
+    pub symbols: bool = false,
 }
 
 /// Cached coalesced runs for one viewport row.
@@ -573,6 +594,30 @@ pub fn derive_grid_size_with_chrome(
 }
 
 /// Walk one viewport row of `term` and coalesce contiguous cells sharing a `ResolvedStyle`
+/// True when `cp` sits in a Unicode Private Use Area.
+///
+/// A private-use code point has no meaning Unicode assigns, so no font can be
+/// said to have the right glyph for it and the system has nothing to fall back
+/// to -- which is why powerline and Nerd Font glyphs come out as boxes unless
+/// the family that defines them is asked by name. `marrow`'s `font_symbols`
+/// names that family, and these are the ranges routed to it: the BMP area that
+/// holds powerline (`U+E0A0`..) and most Nerd Font glyphs, and the two
+/// supplementary planes Nerd Fonts v3 moved its icon sets into.
+pub fn is_private_use(cp: u32) -> bool {
+    (cp >= 0xE000u32 && cp <= 0xF8FFu32)
+        || (cp >= 0xF0000u32 && cp <= 0xFFFFDu32)
+        || (cp >= 0x100000u32 && cp <= 0x10FFFDu32)
+}
+
+/// True when every scalar in `text` is private-use, and there is at least one.
+priv fn text_is_private_use(text: str) -> bool {
+    if text.is_empty() { return false }
+    for ch in text.chars() {
+        if !is_private_use(ch) { return false }
+    }
+    true
+}
+
 /// True when a cell can safely share a text run with its neighbours.
 ///
 /// A run is painted as one string at one origin, so every glyph after the
@@ -648,6 +693,9 @@ pub fn coalesce_row(
         // A cell the text engine would misplace inside a run gets a run of its
         // own, so the paint pass puts it at `start_col * cell_width`.
         let alone: bool = !cell_joins_run(cell_text, width)
+        // ... and a private-use cell is additionally drawn from the symbol
+        // face, since no other family can be expected to have the glyph.
+        let symbols: bool = alone && text_is_private_use(cell_text)
 
         // Flush the open run when the resolved style changes, or when this cell
         // has to be positioned on its own.
@@ -697,7 +745,7 @@ pub fn coalesce_row(
         // rather than after this glyph's advance.
         if alone {
             let solo_buf: std.text.Builder = std.mem.replace(mut run_buf, std.text.Builder.new())
-            flush_run(
+            flush_run_as(
                 mut out,
                 row,
                 run_start,
@@ -707,6 +755,7 @@ pub fn coalesce_row(
                 run_has_text,
                 run_last_nonblank_end,
                 run_last_nonblank_bytes,
+                symbols,
             )
             has_open = false
             run_has_text = false
@@ -1808,5 +1857,98 @@ test "cell_joins_run admits printable ASCII in a narrow cell and nothing else" {
     assert !cell_joins_run("a", .Wide)
     assert !cell_joins_run(" ", .WideHead)
     assert !cell_joins_run(" ", .WideTail)
+}
+
+test "is_private_use covers the ranges a Nerd Font uses and nothing assigned" {
+    // The BMP area, where powerline lives at U+E0A0 and most Nerd Font glyphs
+    // sit, checked at both ends and just outside.
+    assert !is_private_use(0xDFFFu32)
+    assert is_private_use(0xE000u32)
+    assert is_private_use(0xE0B0u32)
+    assert is_private_use(0xF015u32)
+    assert is_private_use(0xF8FFu32)
+    assert !is_private_use(0xF900u32)
+
+    // The two supplementary planes Nerd Fonts v3 moved its icon sets into.
+    assert !is_private_use(0xEFFFFu32)
+    assert is_private_use(0xF0000u32)
+    assert is_private_use(0xF1AF0u32)
+    assert is_private_use(0xFFFFDu32)
+    assert !is_private_use(0xFFFFEu32)
+    assert is_private_use(0x100000u32)
+    assert is_private_use(0x10FFFDu32)
+    assert !is_private_use(0x10FFFEu32)
+
+    // Assigned characters are never routed away from the configured family.
+    assert !is_private_use(0x41u32)
+    assert !is_private_use(0x4E16u32)
+    assert !is_private_use(0x1F600u32)
+    assert !is_private_use(0x2665u32)
+    assert !is_private_use(0u32)
+}
+
+test "a private-use cell is given the symbol face and an assigned one is not" {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    let pal: vt.Palette = ser.to_palette()
+    let term: vt.Terminal = vt.Terminal.new(4u64, 30u64)
+    term.set_palette(ser.to_palette())
+
+    // A prompt-shaped line: ASCII, a powerline separator, ASCII again.
+    term.feed_str("ok \u{E0B0} go")
+    let runs: Vec<StyledRun> = coalesce_row(term, 0u64, pal, false)
+
+    let symbol_runs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < runs.len() {
+        if runs[i].symbols {
+            symbol_runs += 1u64
+            // A symbol run is one cell and holds only the private-use glyph.
+            assert runs[i].end_col - runs[i].start_col == 1u64
+            assert runs[i].text == "\u{E0B0}"
+        } else {
+            // And no ordinary run has been dragged onto the symbol face.
+            assert !text_is_private_use(runs[i].text)
+        }
+        i += 1u64
+    }
+    assert symbol_runs == 1u64
+
+    // A row with no private-use glyph asks for the symbol face nowhere, so a
+    // user who sets `font_symbols` sees no change to ordinary text.
+    term.feed_str("\x1b[2;1Hplain ascii only")
+    let plain: Vec<StyledRun> = coalesce_row(term, 1u64, pal, false)
+    let j: u64 = 0u64
+    while j < plain.len() {
+        assert !plain[j].symbols
+        j += 1u64
+    }
+
+    // Nor does a wide glyph: it is alone in its run for placement, but it is
+    // an assigned character and the configured family is asked for it.
+    term.feed_str("\x1b[3;1H\u{4E16}\u{1F600}")
+    let wide: Vec<StyledRun> = coalesce_row(term, 2u64, pal, false)
+    let k: u64 = 0u64
+    while k < wide.len() {
+        assert !wide[k].symbols
+        k += 1u64
+    }
+}
+
+test "the symbol face is the configured family until font_symbols names another" {
+    // Unset: every slot is the one configured family, which is what ichor did
+    // before this setting existed.
+    let plain: FontFaces = FontFaces.for_family("Cascadia Code")
+    assert plain.symbols == plain.regular
+    assert plain.symbols == FACE_TERM_REGULAR
+
+    // The built-in monospace case keeps its own slot throughout.
+    let mono: FontFaces = FontFaces.for_family("monospace")
+    assert mono.symbols == mono.regular
+    assert mono.symbols == ui.FACE_MONO
+
+    // And a distinct slot is a distinct slot: nothing else may collide with it.
+    assert FACE_TERM_SYMBOLS != FACE_TERM_REGULAR
+    assert FACE_TERM_SYMBOLS != FACE_TERM_BOLD
+    assert FACE_TERM_SYMBOLS != ui.FACE_MONO
 }
 

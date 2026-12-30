@@ -116,6 +116,14 @@ pub struct BindOverride {
 @derive(Eq, Show)
 pub struct Marrow {
     pub font_family: str = DEFAULT_FONT_FAMILY,
+    /// Family used for private-use glyphs (powerline, Nerd Fonts), or `""` to
+    /// ask `font_family` for them as before.
+    ///
+    /// A private-use code point means nothing to Unicode, so nothing can pick
+    /// a font for it: the family that defines the glyph has to be named. This
+    /// is not a general fallback chain -- `ui` exposes no way to ask whether a
+    /// family covers a code point, so ichor cannot choose one per glyph.
+    pub font_symbols: str = "",
     pub font_size: f32 = DEFAULT_FONT_SIZE,
     pub serum: str = DEFAULT_SERUM,
     /// Clot (scrollback) retention. NOTE: vt converts this to a BYTE budget once,
@@ -348,6 +356,11 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
         } else if norm_key == "option_as_alt" {
             match try setting_option_as_alt(val_raw, line_no, key_raw) {
                 .Ok(v) => { m.option_as_alt = v },
+                .Err(e) => { errors.push(e) },
+            }
+        } else if norm_key == "font_symbols" || norm_key == "font_symbol_family" {
+            match try setting_text(val_raw, line_no, key_raw, "a font family") {
+                .Ok(v) => { m.font_symbols = move v },
                 .Err(e) => { errors.push(e) },
             }
         } else if norm_key == "tmux_path" {
@@ -1546,5 +1559,27 @@ test "bad_value carries the line, key and value the reader has to be told" {
     assert e.value == "huge"
     assert e.kind == .InvalidValue
     assert e.detail == "font_size must be between 4 and 256"
+}
+
+test "font_symbols is parsed, aliased, and left empty when unset" {
+    let unset: ParseResult = parse("font_family = Cascadia Code")
+    assert unset.marrow.font_symbols == ""
+    assert unset.errors.len() == 0u64
+
+    let set: ParseResult = parse("font_symbols = Symbols Nerd Font Mono")
+    assert set.marrow.font_symbols == "Symbols Nerd Font Mono"
+    assert set.errors.len() == 0u64
+
+    // A family name with spaces survives quoting, and the alias spelling works.
+    let quoted: ParseResult = parse("font_symbols = \"Cascadia Code NF\"")
+    assert quoted.marrow.font_symbols == "Cascadia Code NF"
+    let alias: ParseResult = parse("font-symbol-family = Cascadia Code NF")
+    assert alias.marrow.font_symbols == "Cascadia Code NF"
+    assert alias.errors.len() == 0u64
+
+    // It is independent of font_family: setting one leaves the other alone.
+    let both: ParseResult = parse("font_family = Menlo\nfont_symbols = Cascadia Code NF")
+    assert both.marrow.font_family == "Menlo"
+    assert both.marrow.font_symbols == "Cascadia Code NF"
 }
 
