@@ -1335,3 +1335,45 @@ test "input the child has not taken keeps the fast poll, moving or stalled" {
         b.clamp_all()
     }
 }
+
+test "dynamic OSC 4/10/11/12 palette overrides update the pane and reset cleanly without leaking across panes" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m: ichor.marrow.Marrow = ichor.marrow.Marrow { motion: .Still, ..ichor.marrow.Marrow.default() }
+        let ser: ichor.serum.Serum = ichor.serum.arterial()
+        let t1: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
+        let t2: vt.Terminal = ichor.vein.build_terminal(m, 24u64, 80u64)
+        let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+        veins.push(ichor.vein.Vein.new(move t1, .None))
+        veins.push(ichor.vein.Vein.new(move t2, .None))
+        let b: Body = Body.from_veins(move veins, m, ser)
+
+        // Override bg (OSC 11), fg (OSC 10), cursor (OSC 12), and ANSI slot 1 (OSC 4;1) on pane 0.
+        b.panes[0].vein.terminal.feed_str("\x1b]11;rgb:11/22/33\x07\x1b]10;rgb:aa/bb/cc\x07\x1b]12;rgb:44/55/66\x07\x1b]4;1;rgb:77/88/99\x07")
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        b.needs_redraw = false
+        on(mut b, .Pump, mut cmds)
+
+        assert b.needs_redraw
+        assert b.cursor_color() == vt.Rgb { r: 0x44u8, g: 0x55u8, b: 0x66u8 }
+        assert b.ground_color() == ichor.perfuse.rgb_to_ui(vt.Rgb { r: 0x11u8, g: 0x22u8, b: 0x33u8 })
+        assert b.panes[0].vein.terminal.palette_color(.Foreground) == vt.Rgb { r: 0xAAu8, g: 0xBBu8, b: 0xCCu8 }
+        assert b.panes[0].vein.terminal.palette_color(.Palette(1u8)) == vt.Rgb { r: 0x77u8, g: 0x88u8, b: 0x99u8 }
+
+        // Pane 1 keeps the original serum palette untouched.
+        assert b.panes[1].vein.terminal.palette_color(.Background) == ser.bg
+        assert b.panes[1].vein.terminal.palette_color(.Cursor) == ser.cursor
+        assert b.panes[1].vein.terminal.palette_color(.Palette(1u8)) == ser.ansi[1]
+
+        // Reset bg/fg/cursor/slot 1 (OSC 111/110/112/104) back to the serum defaults.
+        b.panes[0].vein.terminal.feed_str("\x1b]111\x07\x1b]110\x07\x1b]112\x07\x1b]104;1\x07")
+        b.needs_redraw = false
+        on(mut b, .Pump, mut cmds)
+
+        assert b.needs_redraw
+        assert b.cursor_color() == ser.cursor
+        assert b.ground_color() == ichor.perfuse.rgb_to_ui(ser.bg)
+        assert b.panes[0].vein.terminal.palette_color(.Foreground) == ser.fg
+        assert b.panes[0].vein.terminal.palette_color(.Palette(1u8)) == ser.ansi[1]
+        b.clamp_all()
+    }
+}

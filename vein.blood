@@ -79,6 +79,8 @@ pub enum Symptom {
     Cwd(str),
     /// Semantic prompt/command lifecycle mark (`OSC 133;A/B/C/D`).
     Prompt(vt.PromptEvent),
+    /// Dynamic palette override or reset (`OSC 4/10/11/12`, `OSC 104/110/111/112`).
+    PaletteChanged,
     /// The child process exited with the given status (emitted at most once).
     Flatline(pty.ExitStatus),
 }
@@ -262,7 +264,9 @@ pub fn translate_event(
         .PromptMark(pe) => {
             out_symptoms.push(.Prompt(pe))
         },
-        .PaletteChanged { .. } => {},
+        .PaletteChanged { .. } => {
+            out_symptoms.push(.PaletteChanged)
+        },
         .TmuxControl(_) => {},
     }
 }
