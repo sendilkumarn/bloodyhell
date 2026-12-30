@@ -1,5 +1,45 @@
 namespace ichor.heart
 
+/// A child's own report of how far along its work is (`OSC 9;4`), while it is
+/// still showing.
+///
+/// The state is kept rather than flattened to a fraction because the three
+/// quantified states are three different pieces of news — running, paused and
+/// failed — and the vein bar colours them apart. A `vt.ProgressState.Hidden`
+/// report is never stored: it is the child taking the indicator away, so it
+/// clears the whole `Option` instead.
+@derive(Copy, Eq, Show)
+pub struct ProgressIndicator {
+    pub state: vt.ProgressState,
+    /// Percentage in `0..=100`, or `.None` when the child reported a state
+    /// without one — `Indeterminate` always, and `Normal`, `Error` or `Paused`
+    /// whenever the sender left the percentage off.
+    pub progress: Option<u8>,
+    /// When this indicator last changed *state*, which is the epoch the
+    /// indeterminate sweep runs from. A percentage moving does not reset it:
+    /// a determinate bar that is being updated sixty times a second would
+    /// otherwise never leave the start of its sweep if it dropped back to an
+    /// unquantified report.
+    pub at_ns: u64,
+}
+
+/// The last notification a child asked ichor to surface, and whether the user
+/// has looked at it.
+///
+/// Only one is kept per pane. A badge is a badge however many arrived behind
+/// it, and a queue of them would only mean the bar spent its next minute
+/// reciting a build log.
+@derive(Eq, Show)
+pub struct PaneNotification {
+    /// `OSC 777`'s title, an `OSC 99` `p=title` payload, or empty: plain
+    /// `OSC 9` carries a body and no title at all.
+    pub title: str,
+    pub body: str,
+    /// Set while this pane's tab has not been looked at since the notification
+    /// arrived, which is what puts the dot on the tab.
+    pub unread: bool,
+}
+
 /// One pane: the shell running in it, and everything ichor keeps alongside.
 ///
 /// This was seven `Vec`s held side by side and indexed in lockstep — the
@@ -30,6 +70,11 @@ pub struct Pane {
     pub flatline_start: Option<u64> = .None,
     /// Mouse pointer shape requested by the child via `OSC 22`, if any.
     pub pointer_shape: Option<str> = .None,
+    /// What the child last said about its own progress (`OSC 9;4`), or `.None`
+    /// when it has said nothing or has reported `ProgressState.Hidden`.
+    pub progress: Option<ProgressIndicator> = .None,
+    /// The last notification this pane raised (`OSC 9`, `OSC 777`, `OSC 99`).
+    pub notification: Option<PaneNotification> = .None,
 }
 
 /// Build the pane for a freshly spawned vein.

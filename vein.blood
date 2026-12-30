@@ -83,6 +83,22 @@ pub enum Symptom {
     PaletteChanged,
     /// Mouse pointer cursor shape requested by the child (`OSC 22`).
     PointerShape(Option<str>),
+    /// Progress a child is reporting on its own work (`OSC 9;4`).
+    ///
+    /// `state` carries the shape of the report and `progress` the percentage
+    /// when the child gave one: `OSC 9;4` lets a sender omit it on `Normal`,
+    /// `Error` and `Paused`, and `vt` normalizes it away entirely on `Hidden`
+    /// and `Indeterminate`. `Hidden` is the child saying it is finished, so it
+    /// is reported like every other state rather than dropped — somebody has to
+    /// take the indicator back off the bar.
+    Progress { state: vt.ProgressState, progress: Option<u8> },
+    /// A notification a child asked to have surfaced (`OSC 9;<body>`,
+    /// `OSC 777;notify;<title>;<body>`, or `OSC 99`).
+    ///
+    /// Either field may be empty — `OSC 9` carries only a body and a bare
+    /// `OSC 99` chunk only a title — but never both: a notification with
+    /// nothing in it is dropped rather than reported.
+    Notification { title: str, body: str },
     /// The child process exited with the given status (emitted at most once).
     Flatline(pty.ExitStatus),
 }
@@ -1228,6 +1244,15 @@ priv fn translate_osc_ext(move ext: vt.OscExtEvent, mut out_symptoms: Vec<Sympto
         .PointerShape(shape) => {
             out_symptoms.push(.PointerShape(move shape))
         },
+        .Progress { state, progress } => {
+            out_symptoms.push(.Progress { state, progress })
+        },
+        .Notification { title, body } => {
+            push_notification(mut out_symptoms, move title, move body)
+        },
+        .KittyNotification { notification, .. } => {
+            translate_kitty_notification(move notification, mut out_symptoms)
+        },
         // Everything else here is reported by `vt` and not yet acted on. That
         // includes `OSC 5522`, the Kitty multi-MIME clipboard protocol: it does
         // not become a `Transfusion`, so it is not a second road to the system
@@ -1235,6 +1260,86 @@ priv fn translate_osc_ext(move ext: vt.OscExtEvent, mut out_symptoms: Vec<Sympto
         // up later means giving it the same policy, not a new one.
         _ => {},
     }
+}
+
+/// Report a notification, unless both halves of it are empty.
+///
+/// `vt` already refuses an all-empty `OSC 9` / `OSC 777`, but an `OSC 99` chunk
+/// whose payload decodes to nothing arrives here as one, and a notice with no
+/// text in it is worse than none: it takes the bar for five seconds to say
+/// nothing at all.
+priv fn push_notification(mut out_symptoms: Vec<Symptom>, move title: str, move body: str) {
+    if title.is_empty() && body.is_empty() {
+        return
+    }
+    out_symptoms.push(.Notification { title: move title, body: move body })
+}
+
+/// Turn one `OSC 99` chunk into a `Symptom.Notification`.
+///
+/// Kitty's protocol streams a notification as a series of chunks tagged by
+/// `p=`: `title` (the default) and `body` carry the text, and `alive`,
+/// `close`, `icon`, `buttons` and a `?` capability query carry none, so only
+/// the first two produce anything here. A chunked notification therefore
+/// arrives as one symptom per chunk and the body decides what to do with the
+/// pair; this translation deliberately holds no state, so that
+/// `drain_terminal_events` stays a pure function of the events it is handed.
+///
+/// `done` (`d=`) is not consulted: a chunk that carries text carries it whether
+/// or not more is coming, and waiting for `d=1` would silently throw away the
+/// title of every notification that sends one.
+priv fn translate_kitty_notification(move notification: vt.KittyNotification, mut out_symptoms: Vec<Symptom>) {
+    let is_title: bool = notification.payload_type == "title"
+    if !is_title && notification.payload_type != "body" {
+        return
+    }
+    let .Some(text) = kitty_notification_text(notification.payload, notification.encoding_base64) else {
+        return
+    }
+    if is_title {
+        push_notification(mut out_symptoms, move text, "")
+    } else {
+        push_notification(mut out_symptoms, "", move text)
+    }
+}
+
+/// Decode one `OSC 99` payload into text fit to put on screen.
+///
+/// `vt` validates the payload as control-free UTF-8 only when the child sent it
+/// literally; under `e=1` it validates the *encoding* and hands the base64 on
+/// undecoded. So the decoded form is checked here against the same bar the
+/// literal form already passed: anything that is not valid UTF-8, or that
+/// carries a C0/DEL byte, is dropped rather than painted into the vein bar.
+priv fn kitty_notification_text(payload: str, encoded: bool) -> Option<str> {
+    if !encoded {
+        return if payload.is_empty() { .None } else { .Some(payload.clone()) }
+    }
+    let decoded: Option<str> = try {
+        let raw: Vec<u8> = std.enc.base64_decode_vec(payload, std.enc.Base64.Standard)?
+        .Some(std.text.from_utf8_slice(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = move decoded else {
+        return .None
+    }
+    if text.is_empty() || !is_control_free(text) {
+        return .None
+    }
+    .Some(move text)
+}
+
+/// True when `s` holds no C0 control byte and no DEL.
+priv fn is_control_free(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 priv fn map_io_write_error(kind: std.sys.IoKind) -> WriteError {

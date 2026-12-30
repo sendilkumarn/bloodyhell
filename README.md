@@ -617,6 +617,72 @@ nothing is written back to the child. Refusals are counted on
 deliberately not wired to the system clipboard at all, so it is not a way around
 either rule.
 
+### Progress Bars (OSC 9;4)
+
+A program can report how far along its own work is with ConEmu's
+`OSC 9;4;<state>[;<percentage>]`, and `ichor` draws it as a thin rule along the
+bottom edge of that program's tab slot in the vein bar — never as a pop-up, and
+never anywhere it can push the tabs around.
+
+| State | Sequence | How it is drawn |
+|---|---|---|
+| Normal | `OSC 9;4;1;<pct>` | `plasma`, filling the slot in proportion |
+| Error | `OSC 9;4;2;<pct>` | ANSI `arterial` (`#C8202F`), same geometry |
+| Indeterminate | `OSC 9;4;3` | a travelling segment, a third of the slot wide |
+| Paused | `OSC 9;4;4;<pct>` | `bilirubin` (`#D9A62E`), same geometry |
+| Hidden | `OSC 9;4;0` | nothing — the indicator is taken off the bar |
+
+A percentage out of range is clamped to `0..=100`, and a state sent without one
+(`OSC 9;4;1`) is drawn the indeterminate way in that state's colour, because a
+full bar would be claiming a completion the program never reported.
+
+The indeterminate sweep honours [`motion`](#supported-keys): under `full` the
+segment travels out and back across the slot every `1400 ms`; under `calm` and
+`still` it is a steady dimmed rule across the whole slot, so the state is still
+legible and nothing on screen moves. A bar with a percentage on it never
+animates in any mode — it moves when the program says it moved.
+
+The bright `arterial` accent stays rationed to the cursor: the error bar spends
+the ANSI arterial slot instead, which is a different red on purpose. A tab shows
+the indicator of the pane you have selected inside it, or of a background split
+if that is the only one with work running.
+
+### Notifications (OSC 9, OSC 777, OSC 99)
+
+Three notification protocols are accepted and all three land in the same place:
+
+- `OSC 9;<body>` — the plain ConEmu notification, a body with no title.
+  (`OSC 9;4` and `OSC 9;9` are the numeric subcommands above and the working
+  directory, and are never read as notification text.)
+- `OSC 777;notify;<title>;<body>` — title and body.
+- `OSC 99;<metadata>;<payload>` — the Kitty desktop-notification protocol, with
+  `p=title` (the default) and `p=body` payloads, and `e=1` base64 payloads.
+  Chunks that carry no text (`p=alive`, `p=close`, `p=icon`, `p=buttons`, `p=?`)
+  are accepted and produce nothing. A base64 payload that does not decode to
+  control-free UTF-8 is dropped rather than painted into the chrome.
+
+`ichor` does not raise a desktop notification — it has no business taking over
+your screen on a program's say-so. What it does is quieter:
+
+- **A dot on the tab.** The tab whose pane raised the notification gets a small
+  `buffy` dot above its pill, and it stays there until you look at that tab.
+  Looking is what clears it: switching to the tab, or giving the window the
+  keyboard back when the notification arrived while you were in another
+  application.
+- **A notice in the vein bar.** The text appears at the right of the bar for
+  five seconds, the same mechanism that reports input `ichor` could not deliver.
+  It is elided to 64 columns: the text belongs to the program, and a 2 KiB
+  "title" must not push your tabs off the bar.
+
+Nothing is raised at all for a pane you are already looking at. The program that
+asked has just printed whatever it is about on the screen in front of you, and
+repeating it in the chrome is the noise the dot exists to avoid. Split siblings
+count as in view, because they are drawn at the same time as the focused pane.
+
+Only the most recent notification is kept per pane — a badge is a badge however
+many arrived behind it. A Kitty notification streamed as a `p=title` chunk and
+then a `p=body` chunk is joined back into one notification rather than two dots.
+
 ## Module Layout
 
 The core modules live in the package root.

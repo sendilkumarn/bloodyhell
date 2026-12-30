@@ -1377,3 +1377,495 @@ test "dynamic OSC 4/10/11/12 palette overrides update the pane and reset cleanly
         b.clamp_all()
     }
 }
+
+// ============================================================================
+// OSC 9;4 progress bars and OSC 9 / 777 / 99 notifications
+// ============================================================================
+
+/// Two detached panes in two tabs, with no motion in the way, for the tests
+/// below that are about what a child reports rather than about a live child.
+priv fn two_pane_body(motion: ichor.marrow.Motion) -> Body needs { std.os.Libc } {
+    let m: ichor.marrow.Marrow = ichor.marrow.Marrow { motion, ..ichor.marrow.Marrow.default() }
+    let front: vt.Terminal = ichor.vein.build_terminal(m, 4u64, 20u64)
+    let back: vt.Terminal = ichor.vein.build_terminal(m, 4u64, 20u64)
+    let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
+    veins.push(ichor.vein.Vein.new(move front, .None))
+    veins.push(ichor.vein.Vein.new(move back, .None))
+    Body.from_veins(move veins, m, ichor.serum.arterial())
+}
+
+/// Draw one frame of `b` into a headless scene and hand back its counts.
+///
+/// `quads` counts the nodes the frame presented and the text marks painted over
+/// them; `ui.FakeShell`'s projection does not account `View.paint_rect` marks,
+/// so a progress rule is checked through `progress_bar_span` and this only
+/// answers for the notice and for the frame surviving at all.
+priv fn frame_counts(b: Body) -> (u64, u64) {
+    let scene: ui.Scene<Signal> = ui.Scene.open<Signal>(512u64, b.window_w, b.window_h)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    let _ = scene.step_with((), mut shell, ui.OutlineText {}) { _, mut v => draw(b, mut v) }
+    assert shell.presented == 1u64
+    (shell.quads, shell.runs)
+}
+
+test "OSC 9;4 carries a pane through every state, and hidden takes the bar back off" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let body: Body = two_pane_body(.Still)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        assert body.panes[1].progress.is_none()
+        assert body.tab_progress(1u64).is_none()
+
+        // A build running in the tab nobody is looking at, at 0%, then 42%,
+        // then all the way to 100%.
+        body.panes[1].vein.terminal.feed_str("\x1b]9;4;1;0\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[1].progress == .Some(ProgressIndicator {
+            state: .Normal,
+            progress: .Some(0u8),
+            at_ns: 0u64,
+        })
+        assert body.tab_progress(1u64).is_some()
+        // The other tab's child has said nothing, so its slot stays bare.
+        assert body.tab_progress(0u64).is_none()
+
+        body.panes[1].vein.terminal.feed_str("\x1b]9;4;1;42\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[1].progress == .Some(ProgressIndicator {
+            state: .Normal,
+            progress: .Some(42u8),
+            at_ns: 0u64,
+        })
+
+        body.panes[1].vein.terminal.feed_str("\x1b]9;4;1;100\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[1].progress == .Some(ProgressIndicator {
+            state: .Normal,
+            progress: .Some(100u8),
+            at_ns: 0u64,
+        })
+
+        // It fails, which is the same bar in a different colour.
+        body.panes[1].vein.terminal.feed_str("\x1b]9;4;2;100\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[1].progress == .Some(ProgressIndicator {
+            state: .Error,
+            progress: .Some(100u8),
+            at_ns: 0u64,
+        })
+
+        // It is paused.
+        body.panes[1].vein.terminal.feed_str("\x1b]9;4;4;60\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[1].progress == .Some(ProgressIndicator {
+            state: .Paused,
+            progress: .Some(60u8),
+            at_ns: 0u64,
+        })
+
+        // It goes indeterminate: `vt` normalizes the percentage away, because
+        // the state is the child saying it has no percentage to give.
+        body.now_ns = 500u64
+        body.panes[1].vein.terminal.feed_str("\x1b]9;4;3\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[1].progress == .Some(ProgressIndicator {
+            state: .Indeterminate,
+            progress: .None,
+            at_ns: 500u64,
+        })
+
+        // A report that says exactly what the last one said moves nothing, so
+        // it does not ask for a frame.
+        body.needs_redraw = false
+        body.now_ns = 900u64
+        body.panes[1].vein.terminal.feed_str("\x1b]9;4;3\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert !body.needs_redraw
+        // And the sweep epoch is untouched, so the segment keeps travelling
+        // from where it was rather than snapping back to the left edge.
+        assert body.panes[1].progress == .Some(ProgressIndicator {
+            state: .Indeterminate,
+            progress: .None,
+            at_ns: 500u64,
+        })
+
+        // Hidden is the child taking its indicator away.
+        body.panes[1].vein.terminal.feed_str("\x1b]9;4;0\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[1].progress.is_none()
+        assert body.tab_progress(1u64).is_none()
+        assert body.needs_redraw
+
+        body.clamp_all()
+    }
+}
+
+test "a progress state keeps its sweep epoch while only its percentage moves" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let body: Body = two_pane_body(.Full)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        body.now_ns = 1_000u64
+        body.panes[0].vein.terminal.feed_str("\x1b]9;4;1;10\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[0].progress == .Some(ProgressIndicator {
+            state: .Normal,
+            progress: .Some(10u8),
+            at_ns: 1_000u64,
+        })
+
+        // A hundred frames later the percentage moves but the state has not.
+        body.now_ns = 2_000u64
+        body.panes[0].vein.terminal.feed_str("\x1b]9;4;1;90\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[0].progress == .Some(ProgressIndicator {
+            state: .Normal,
+            progress: .Some(90u8),
+            at_ns: 1_000u64,
+        })
+
+        // The state changing is what restarts it.
+        body.now_ns = 3_000u64
+        body.panes[0].vein.terminal.feed_str("\x1b]9;4;2;90\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[0].progress == .Some(ProgressIndicator {
+            state: .Error,
+            progress: .Some(90u8),
+            at_ns: 3_000u64,
+        })
+
+        body.clamp_all()
+    }
+}
+
+test "progress_bar_span fills a measured bar, sweeps an unmeasured one, and holds it still without motion" {
+    // A quantified report fills the slot from its left edge, in proportion.
+    let half: ProgressIndicator = ProgressIndicator { state: .Normal, progress: .Some(50u8), at_ns: 0u64 }
+    let (hx, hw): (f32, f32) = progress_bar_span(20.0f32, 100.0f32, half, 0u64, true)
+    assert hx == 20.0f32 && hw == 50.0f32
+
+    // Both ends of the range are honest: 0% draws nothing at all, 100% fills.
+    let none_yet: ProgressIndicator = ProgressIndicator { state: .Normal, progress: .Some(0u8), at_ns: 0u64 }
+    let (_, zw): (f32, f32) = progress_bar_span(20.0f32, 100.0f32, none_yet, 0u64, true)
+    assert zw == 0.0f32
+    let done: ProgressIndicator = ProgressIndicator { state: .Normal, progress: .Some(100u8), at_ns: 0u64 }
+    let (_, fw): (f32, f32) = progress_bar_span(20.0f32, 100.0f32, done, 0u64, true)
+    assert fw == 100.0f32
+
+    // Error and paused are the same geometry in a different colour.
+    let failed: ProgressIndicator = ProgressIndicator { state: .Error, progress: .Some(25u8), at_ns: 0u64 }
+    let (ex, ew): (f32, f32) = progress_bar_span(20.0f32, 100.0f32, failed, 0u64, true)
+    assert ex == 20.0f32 && ew == 25.0f32
+
+    // An indeterminate report under `motion = full` is a segment that travels
+    // out and back: a third of the slot wide, starting at the left edge, at the
+    // far edge half a period later, and back at the start a whole period on.
+    let ind: ProgressIndicator = ProgressIndicator { state: .Indeterminate, progress: .None, at_ns: 0u64 }
+    let seg_w: f32 = 100.0f32 * PROGRESS_SWEEP_FRACTION
+    let (sx0, sw0): (f32, f32) = progress_bar_span(20.0f32, 100.0f32, ind, 0u64, true)
+    assert sw0 == seg_w && sx0 == 20.0f32
+    let (sx_mid, sw_mid): (f32, f32) = progress_bar_span(
+        20.0f32, 100.0f32, ind, PROGRESS_SWEEP_PERIOD_NS / 2u64, true,
+    )
+    assert sw_mid == seg_w
+    assert std.f32.abs(sx_mid - (20.0f32 + (100.0f32 - seg_w))) < 0.01f32
+    let (sx_end, _): (f32, f32) = progress_bar_span(
+        20.0f32, 100.0f32, ind, PROGRESS_SWEEP_PERIOD_NS, true,
+    )
+    assert std.f32.abs(sx_end - 20.0f32) < 0.01f32
+    // Never past either edge of the slot, at any point in the cycle.
+    let step: u64 = 0u64
+    while step < 64u64 {
+        let at: u64 = (PROGRESS_SWEEP_PERIOD_NS * step) / 64u64
+        let (px, pw): (f32, f32) = progress_bar_span(20.0f32, 100.0f32, ind, at, true)
+        assert px >= 20.0f32 && px + pw <= 120.0f32 + 0.01f32
+        step += 1u64
+    }
+
+    // With motion off the same report is a steady full-width rule, dimmed: the
+    // state is still carried, and nothing on screen moves.
+    let (qx, qw): (f32, f32) = progress_bar_span(20.0f32, 100.0f32, ind, 0u64, false)
+    assert qx == 20.0f32 && qw == 100.0f32
+    let (qx2, qw2): (f32, f32) = progress_bar_span(
+        20.0f32, 100.0f32, ind, PROGRESS_SWEEP_PERIOD_NS / 3u64, false,
+    )
+    assert qx2 == qx && qw2 == qw
+    assert progress_bar_alpha(ind, false) == PROGRESS_STILL_ALPHA
+    assert progress_bar_alpha(ind, true) == 1.0f32
+    assert progress_bar_alpha(half, false) == 1.0f32
+
+    // Hidden draws nothing, and neither does a slot with no width to draw in.
+    let gone: ProgressIndicator = ProgressIndicator { state: .Hidden, progress: .None, at_ns: 0u64 }
+    let (_, gw): (f32, f32) = progress_bar_span(20.0f32, 100.0f32, gone, 0u64, true)
+    assert gw == 0.0f32
+    let (_, nw): (f32, f32) = progress_bar_span(20.0f32, 0.0f32, half, 0u64, true)
+    assert nw == 0.0f32
+}
+
+test "the progress bar spends plasma, bilirubin and arterial, and never the cursor accent" {
+    let ser: ichor.serum.Serum = ichor.serum.arterial()
+    assert progress_bar_color(ser, .Normal) == ser.fg
+    assert progress_bar_color(ser, .Indeterminate) == ser.fg
+    assert progress_bar_color(ser, .Paused) == ser.ansi[3]
+    assert progress_bar_color(ser, .Error) == ser.ansi[1]
+    // The one bright red belongs to the cursor; the error bar uses the ANSI
+    // arterial slot, which is a different colour on purpose.
+    assert progress_bar_color(ser, .Error) != ser.cursor
+    // Every serum has to answer, not just the default one.
+    for ser2 in [ichor.serum.venous(), ichor.serum.plasma(), ichor.serum.oxide()] {
+        assert progress_bar_color(ser2, .Normal) == ser2.fg
+        assert progress_bar_color(ser2, .Paused) == ser2.ansi[3]
+        assert progress_bar_color(ser2, .Error) == ser2.ansi[1]
+    }
+}
+
+test "an indeterminate bar asks for frames only under motion = full" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        // `still` and `calm` both hold the sweep: under `calm` the only motion
+        // ichor keeps is systole, and under `still` there is none at all.
+        for motion in [ichor.marrow.Motion.Still, .Calm] {
+            let quiet: Body = two_pane_body(motion)
+            let qcmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+            quiet.panes[0].vein.terminal.feed_str("\x1b]9;4;3\x07")
+            on(mut quiet, Signal.Pump, mut qcmds)
+            assert quiet.panes[0].progress.is_some()
+            assert !quiet.has_sweeping_progress()
+            // `calm` still beats the cursor, so only the sweep is asserted away.
+            quiet.needs_redraw = false
+            let moved: bool = quiet.advance_motion(quiet.now_ns + 16_000_000u64)
+            assert moved == quiet.systole_active()
+            quiet.clamp_all()
+        }
+
+        // Under `full` the segment has to keep travelling, so every tick it is
+        // up is a tick the bar moved.
+        let body: Body = two_pane_body(.Full)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        body.panes[0].vein.terminal.feed_str("\x1b]9;4;3\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.has_sweeping_progress()
+        assert body.has_active_motion()
+        body.needs_redraw = false
+        assert body.advance_motion(body.now_ns + 16_000_000u64)
+        assert body.needs_redraw
+
+        // A bar with a percentage on it moves when the child says it moved and
+        // costs no frames in between.
+        body.panes[0].vein.terminal.feed_str("\x1b]9;4;1;30\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert !body.has_sweeping_progress()
+
+        // And the child taking the indicator away ends it.
+        body.panes[0].vein.terminal.feed_str("\x1b]9;4;3\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.has_sweeping_progress()
+        body.panes[0].vein.terminal.feed_str("\x1b]9;4;0\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert !body.has_sweeping_progress()
+
+        body.clamp_all()
+    }
+}
+
+test "a notification from a tab nobody is looking at raises a notice and a dot, and looking clears it" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let body: Body = two_pane_body(.Still)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+        assert body.focused && body.active_vein == 0u64
+        assert !body.tab_unread(0u64) && !body.tab_unread(1u64)
+
+        body.panes[1].vein.terminal.feed_str("\x1b]777;notify;ichor;tests are green\x1b\\")
+        on(mut body, Signal.Pump, mut cmds)
+
+        assert body.panes[1].notification == .Some(PaneNotification {
+            title: "ichor",
+            body: "tests are green",
+            unread: true,
+        })
+        assert body.tab_unread(1u64)
+        assert !body.tab_unread(0u64)
+        let shown: str = body.notice_text() ?? ""
+        assert shown == "ichor — tests are green"
+        assert body.needs_redraw
+
+        // Looking at the tab is what clears the dot. The notification itself is
+        // kept — only the "you have not seen this" part of it goes.
+        on(mut body, Signal.SwitchVein(1u64), mut cmds)
+        assert body.active_vein == 1u64
+        assert !body.tab_unread(1u64)
+        assert body.panes[1].notification == .Some(PaneNotification {
+            title: "ichor",
+            body: "tests are green",
+            unread: false,
+        })
+
+        body.clamp_all()
+    }
+}
+
+test "a notification from the pane in front of the user is not repeated in the chrome" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let body: Body = two_pane_body(.Still)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // The program that asked for this has just printed it on the screen the
+        // user is looking at; saying it again in the bar is the spam the badge
+        // exists to avoid.
+        body.panes[0].vein.terminal.feed_str("\x1b]9;build finished\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[0].notification == .Some(PaneNotification {
+            title: "",
+            body: "build finished",
+            unread: false,
+        })
+        assert body.notice_text().is_none()
+        assert !body.tab_unread(0u64)
+
+        body.clamp_all()
+    }
+}
+
+test "a notification that lands while ichor is away waits for the user to come back" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let body: Body = two_pane_body(.Still)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // A tab on screen behind another application has not been looked at.
+        on(mut body, Signal.FocusChanged(false), mut cmds)
+        assert !body.focused
+        body.panes[0].vein.terminal.feed_str("\x1b]777;notify;deploy;staging is up\x1b\\")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.tab_unread(0u64)
+        assert body.notice_text().is_some()
+
+        // Taking the keyboard back is looking at it.
+        on(mut body, Signal.FocusChanged(true), mut cmds)
+        assert body.focused
+        assert !body.tab_unread(0u64)
+
+        body.clamp_all()
+    }
+}
+
+test "a chunked kitty notification becomes one unread notification, not two" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let body: Body = two_pane_body(.Still)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        // Kitty streams a title chunk and then a body chunk, which reach the
+        // body as two symptoms with one half each.
+        body.panes[1].vein.terminal.feed_str("\x1b]99;i=7:d=0:p=title;Deploy\x1b\\")
+        body.panes[1].vein.terminal.feed_str("\x1b]99;i=7:d=1:p=body;staging is up\x1b\\")
+        on(mut body, Signal.Pump, mut cmds)
+
+        assert body.panes[1].notification == .Some(PaneNotification {
+            title: "Deploy",
+            body: "staging is up",
+            unread: true,
+        })
+        assert body.notice_text() == .Some("Deploy — staging is up")
+
+        // A notification the user has already seen is replaced, not merged: it
+        // is a different piece of news, not the other half of this one.
+        on(mut body, Signal.SwitchVein(1u64), mut cmds)
+        assert !body.tab_unread(1u64)
+        on(mut body, Signal.SwitchVein(0u64), mut cmds)
+        body.panes[1].vein.terminal.feed_str("\x1b]9;rollback started\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[1].notification == .Some(PaneNotification {
+            title: "",
+            body: "rollback started",
+            unread: true,
+        })
+
+        body.clamp_all()
+    }
+}
+
+test "a child cannot take the vein bar with a notification it chose the length of" {
+    // `vt` caps each half at 2048 bytes, which is far more than a 44pt strip
+    // can show, and the text belongs to the child.
+    let long: str = std.text.repeat("verylongword", 200u64)
+    let label: str = notification_label("build", long)
+    assert std.text.str_width(label) <= NOTIFY_MAX_WIDTH
+    assert label.ends_with("…")
+    assert label.starts_with("build — verylongword")
+
+    // Both one-sided shapes keep their one half and gain no separator.
+    assert notification_label("", "just a body") == "just a body"
+    assert notification_label("just a title", "") == "just a title"
+    assert notification_label("", "") == ""
+    // Wide text is measured in columns, not bytes.
+    let cjk: str = std.text.repeat("日本語", 100u64)
+    assert std.text.str_width(notification_label("", cjk)) <= NOTIFY_MAX_WIDTH
+}
+
+test "a frame carrying a progress rule, a dot and a notice draws cleanly in every motion mode" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        // `ui.FakeShell` does not project `paint_rect` marks, so what a frame is
+        // asked for here is that it survives: the vein bar lays out, presents
+        // once, and keeps every pill it had before the badges arrived.
+        for motion in [ichor.marrow.Motion.Full, .Calm, .Still] {
+            let body: Body = two_pane_body(motion)
+            let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+            let (bare_quads, bare_runs): (u64, u64) = frame_counts(body)
+            assert bare_quads > 0u64 && bare_runs > 0u64
+
+            // A progress rule and a dot are painted over the pills, so they can
+            // move nothing: the pills and their labels are exactly as they were.
+            body.panes[1].vein.terminal.feed_str("\x1b]9;4;1;40\x07")
+            on(mut body, Signal.Pump, mut cmds)
+            assert body.tab_progress(1u64).is_some()
+            let (bar_quads, bar_runs): (u64, u64) = frame_counts(body)
+            assert bar_quads == bare_quads && bar_runs == bare_runs
+
+            // The notice is text, and text the projection does count: one more
+            // mark than the same frame without it, which is what catches a
+            // notice painted into a group `paint_text` had already closed.
+            body.panes[1].vein.terminal.feed_str("\x1b]777;notify;ichor;done\x1b\\")
+            on(mut body, Signal.Pump, mut cmds)
+            assert body.tab_unread(1u64)
+            assert body.notice_text() == .Some("ichor — done")
+            let (notice_quads, _): (u64, u64) = frame_counts(body)
+            assert notice_quads == bare_quads + 1u64
+
+            // An indeterminate sweep under `full` moves between frames without
+            // changing what the frame is made of.
+            body.panes[1].vein.terminal.feed_str("\x1b]9;4;3\x07")
+            on(mut body, Signal.Pump, mut cmds)
+            let _ = body.advance_motion(body.now_ns + (PROGRESS_SWEEP_PERIOD_NS / 4u64))
+            let (swept_quads, _): (u64, u64) = frame_counts(body)
+            assert swept_quads == bare_quads + 1u64
+
+            body.clamp_all()
+        }
+    }
+}
+
+test "progress and notifications stay with the pane that reported them across a close" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let body: Body = two_pane_body(.Still)
+        let cmds: ui.Cmds<Signal> = ui.Cmds.new<Signal>()
+
+        body.panes[1].vein.terminal.feed_str("\x1b]9;4;1;40\x07")
+        body.panes[1].vein.terminal.feed_str("\x1b]9;second tab\x07")
+        on(mut body, Signal.Pump, mut cmds)
+        assert body.panes[0].progress.is_none()
+        assert body.panes[0].notification.is_none()
+        assert body.panes[1].progress.is_some()
+        assert body.tab_unread(1u64)
+
+        // Closing the first tab renumbers everything after it; the indicator
+        // and the badge follow the pane, not the index they happened to be at.
+        on(mut body, Signal.ClampVeinAt(0u64), mut cmds)
+        assert body.panes.len() == 1u64
+        assert body.panes[0].id == 2u64
+        assert body.panes[0].progress == .Some(ProgressIndicator {
+            state: .Normal,
+            progress: .Some(40u8),
+            at_ns: 0u64,
+        })
+        assert body.tab_progress(0u64).is_some()
+
+        body.clamp_all()
+    }
+}
