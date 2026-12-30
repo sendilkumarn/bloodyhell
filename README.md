@@ -156,7 +156,8 @@ motion = full                 # full | calm | still
 # color_selection_fg = #f2ebd8
 
 # Behavior & security
-clot_lines = 10000
+clot_lines = 10000             # lines at the width the pane opened at
+# clot_bytes = 1048576         # or say it in the unit vt actually enforces
 cursor_shape = block          # block | bar | underline
 cursor_blink = true
 option_as_alt = none          # none | left | right | both
@@ -398,8 +399,9 @@ docs/                    Performance measurements, Quick Terminal, releasing, ic
 See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) for open findings. The two worth knowing
 before you install:
 
-- **`clot_lines` is a byte budget** converted once at the configured width — a
-  line floor, not a cap.
+- **`clot_lines` is a byte budget** converted once at the width the pane opened
+  at, so a pane later made narrower keeps more rows and one made wider keeps
+  fewer. Set `clot_bytes` instead to say what is actually enforced.
 
 Private-use glyphs (powerline, Nerd Fonts) need `font_symbols` set to a family
 that has them; there is no general per-glyph fallback, because `ui` exposes no

@@ -126,11 +126,24 @@ pub struct Marrow {
     pub font_symbols: str = "",
     pub font_size: f32 = DEFAULT_FONT_SIZE,
     pub serum: str = DEFAULT_SERUM,
-    /// Clot (scrollback) retention. NOTE: vt converts this to a BYTE budget once,
-    /// at the configured width, so a narrow grid retains considerably more rows
-    /// than this number. Memory stays bounded; the line count is a floor, not a
-    /// cap. See KNOWN-ISSUES.md.
+    /// Clot (scrollback) retention, in lines.
+    ///
+    /// `vt` converts this to a byte budget once, at the width the pane opened
+    /// at, and enforces the bytes rather than the lines. A pane later made
+    /// narrower therefore keeps more rows than this number and one made wider
+    /// keeps fewer. Memory stays bounded either way: the line count is a floor
+    /// at the opening width, not a cap. See KNOWN-ISSUES.md #1.
+    ///
+    /// Set `clot_bytes` instead to say what is actually enforced.
     pub clot_lines: u64 = DEFAULT_CLOT_LINES,
+    /// Clot retention as an explicit byte budget, or `0` to derive one from
+    /// `clot_lines`.
+    ///
+    /// This is the unit `vt` enforces, so it is the one that does not drift
+    /// when a pane is resized: a budget given here is the budget, whatever
+    /// width the pane ends up at. It is the setting to use when what matters
+    /// is how much memory a pane may hold rather than how far back it reaches.
+    pub clot_bytes: u64 = 0u64,
     pub cursor_shape: vt.CursorShape = .Block,
     pub cursor_blink: bool = DEFAULT_CURSOR_BLINK,
     pub window_padding: f32 = DEFAULT_WINDOW_PADDING,
@@ -358,6 +371,11 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
                 .Ok(v) => { m.option_as_alt = v },
                 .Err(e) => { errors.push(e) },
             }
+        } else if norm_key == "clot_bytes" || norm_key == "scrollback_bytes" {
+            match try setting_clot_bytes(val_raw, line_no, key_raw) {
+                .Ok(v) => { m.clot_bytes = v },
+                .Err(e) => { errors.push(e) },
+            }
         } else if norm_key == "font_symbols" || norm_key == "font_symbol_family" {
             match try setting_text(val_raw, line_no, key_raw, "a font family") {
                 .Ok(v) => { m.font_symbols = move v },
@@ -491,6 +509,16 @@ priv fn setting_clot_lines(raw: str, line: u64, key: str) -> u64 fails { ParseEr
     let n: u64 = parse_u64_value(v, line, key)?
     if n > vt.MAX_SCROLLBACK_LINES {
         fail bad_value(line, key, raw, "clot_lines exceeds maximum")
+    }
+    n
+}
+
+/// `clot_bytes`, bounded by what `vt` will retain.
+priv fn setting_clot_bytes(raw: str, line: u64, key: str) -> u64 fails { ParseError } {
+    let v: str = unquote_value(raw, line, key)?
+    let n: u64 = parse_u64_value(v, line, key)?
+    if n > vt.MAX_SCROLLBACK_BYTES {
+        fail bad_value(line, key, raw, "clot_bytes exceeds maximum")
     }
     n
 }
@@ -1581,5 +1609,41 @@ test "font_symbols is parsed, aliased, and left empty when unset" {
     let both: ParseResult = parse("font_family = Menlo\nfont_symbols = Cascadia Code NF")
     assert both.marrow.font_family == "Menlo"
     assert both.marrow.font_symbols == "Cascadia Code NF"
+}
+
+test "clot_bytes is parsed, bounded, and independent of clot_lines" {
+    let unset: ParseResult = parse("clot_lines = 5000")
+    assert unset.marrow.clot_lines == 5000u64
+    assert unset.marrow.clot_bytes == 0u64
+    assert unset.errors.len() == 0u64
+
+    let set: ParseResult = parse("clot_bytes = 1048576")
+    assert set.marrow.clot_bytes == 1048576u64
+    // It does not disturb the line setting, which still carries its default.
+    assert set.marrow.clot_lines == DEFAULT_CLOT_LINES
+
+    // Both at once: each is read, and the vein decides which wins.
+    let both: ParseResult = parse("clot_lines = 100\nclot_bytes = 65536")
+    assert both.marrow.clot_lines == 100u64
+    assert both.marrow.clot_bytes == 65536u64
+
+    // The alias, for somebody who thinks in the standard vocabulary.
+    let alias: ParseResult = parse("scrollback_bytes = 2048")
+    assert alias.marrow.clot_bytes == 2048u64
+
+    // Zero means unset rather than "no clot": a byte budget of nothing and
+    // an unset setting are the same word, so the harmless reading wins and
+    // `clot_lines = 0` stays the way to turn the clot off.
+    let zero: ParseResult = parse("clot_bytes = 0")
+    assert zero.marrow.clot_bytes == 0u64
+    assert zero.errors.len() == 0u64
+
+    // Past what vt will retain, and not a number at all.
+    let over: ParseResult = parse("clot_bytes = 999999999999999")
+    assert over.errors.len() == 1u64
+    assert over.errors[0].key == "clot_bytes"
+    assert over.marrow.clot_bytes == 0u64
+    let bad: ParseResult = parse("clot_bytes = lots")
+    assert bad.errors.len() == 1u64
 }
 
