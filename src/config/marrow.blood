@@ -1212,3 +1212,339 @@ test "parse motion variants and reject invalid motion values" {
     let empty_motion: ParseResult = parse("motion =   ")
     assert empty_motion.errors.len() == 1u64
 }
+
+// ---------------------------------------------------------------------------
+// Tests for the parsing pieces
+//
+// `parse` is covered through whole files above. These cover the pieces it is
+// built from directly, because this is the one part of ichor that reads a file
+// a person wrote by hand: a value it misreads is a setting silently not in
+// force, and a value it rejects is a line of someone's config thrown away.
+// ---------------------------------------------------------------------------
+
+priv fn test_err_kind(e: ParseError, key: str) -> bool {
+    e.kind == .InvalidValue && e.key == key
+}
+
+test "normalize_key folds case and treats a dash as an underscore" {
+    assert normalize_key("font_size") == "font_size"
+    assert normalize_key("FONT_SIZE") == "font_size"
+    assert normalize_key("Font-Size") == "font_size"
+    assert normalize_key("font-size") == "font_size"
+    // Every dash, not just the first: `option-as-alt` is one key.
+    assert normalize_key("option-as-alt") == "option_as_alt"
+    assert normalize_key("OPTION-AS-ALT") == "option_as_alt"
+    assert normalize_key("") == ""
+}
+
+test "strip_bom removes a byte order mark and nothing that merely looks like one" {
+    assert strip_bom("${UTF8_BOM}serum = venous") == "serum = venous"
+    assert strip_bom("serum = venous") == "serum = venous"
+    assert strip_bom("") == ""
+    // Only at the head, and only once: a second mark is content.
+    let twice: str = "${UTF8_BOM}${UTF8_BOM}x"
+    assert strip_bom(twice) == "${UTF8_BOM}x"
+}
+
+test "hex_nibble accepts both cases of hex and refuses everything else" {
+    assert hex_nibble('0') == .Some(0u8)
+    assert hex_nibble('9') == .Some(9u8)
+    assert hex_nibble('a') == .Some(10u8)
+    assert hex_nibble('f') == .Some(15u8)
+    assert hex_nibble('A') == .Some(10u8)
+    assert hex_nibble('F') == .Some(15u8)
+    // One past each range is where an off-by-one lands.
+    assert hex_nibble('g').is_none()
+    assert hex_nibble('G').is_none()
+    assert hex_nibble('/').is_none()
+    assert hex_nibble(':').is_none()
+    assert hex_nibble('`').is_none()
+    assert hex_nibble(' ').is_none()
+}
+
+test "is_hex_color_at recognises a colour only where one ends cleanly" {
+    assert is_hex_color_at("#2A0A12", 0u64)
+    assert is_hex_color_at("#2a0a12", 0u64)
+    // A colour may be followed by whitespace or a comment, because that is how
+    // it appears in a real file.
+    assert is_hex_color_at("#2A0A12 ", 0u64)
+    assert is_hex_color_at("#2A0A12\t", 0u64)
+    assert is_hex_color_at("#2A0A12 # the ground", 0u64)
+    assert is_hex_color_at("#2A0A12# comment", 0u64)
+
+    // Too short, not hex, or no hash at all.
+    assert !is_hex_color_at("#2A0A1", 0u64)
+    assert !is_hex_color_at("#2A0A1Z", 0u64)
+    assert !is_hex_color_at("2A0A12", 0u64)
+    assert !is_hex_color_at("", 0u64)
+
+    // A seventh hex digit means this is not a six-digit colour followed by a
+    // separator, so it is refused rather than truncated.
+    assert !is_hex_color_at("#2A0A12A", 0u64)
+
+    // And at an offset, which is how a line is scanned.
+    assert is_hex_color_at("bg = #2A0A12", 5u64)
+    assert !is_hex_color_at("bg = #2A0A12", 4u64)
+}
+
+test "strip_inline_comment cuts at a hash outside quotes and leaves one inside" {
+    assert strip_inline_comment("venous # the cooler one") == "venous"
+    assert strip_inline_comment("venous") == "venous"
+    assert strip_inline_comment("#  all comment") == ""
+
+    // A hash inside either kind of quote is part of the value: a colour or a
+    // shell argument may contain one.
+    assert strip_inline_comment("\"a # b\"") == "\"a # b\""
+    assert strip_inline_comment("'a # b'") == "'a # b'"
+    assert strip_inline_comment("\"a # b\" # trailing") == "\"a # b\""
+
+    // An escaped quote does not end the string, so the hash after it is still
+    // inside one.
+    assert strip_inline_comment("\"a \\\" # b\"") == "\"a \\\" # b\""
+
+    // A hex colour keeps its hash, which is the reason this function knows
+    // about colours at all -- but only where a value can start. The exception
+    // needs the `#` to follow a space, a tab or the `=`, so a `#` in the first
+    // column is a comment line and not a colour, which is what this is run over
+    // a whole line to decide.
+    assert strip_inline_comment("#2A0A12") == ""
+    assert strip_inline_comment("color_bg = #2A0A12") == "color_bg = #2A0A12"
+    assert strip_inline_comment("color_bg = #2A0A12 # ground") == "color_bg = #2A0A12"
+    assert strip_inline_comment("color_bg =\t#2A0A12") == "color_bg =\t#2A0A12"
+    // And a colour is only carried over when it really is one: six hex digits
+    // and a clean end. Anything else after the `=` is a comment as usual.
+    assert strip_inline_comment("color_bg = #2A0A1Z") == "color_bg ="
+    assert strip_inline_comment("serum = venous #2A0A12") == "serum = venous #2A0A12"
+}
+
+test "unquote_value unwraps either quote and refuses an unterminated one" {
+    match try unquote_value("plain", 1u64, "k") { .Ok(v) => { assert v == "plain" }, .Err(_) => { assert false } }
+    match try unquote_value("\"quoted\"", 1u64, "k") { .Ok(v) => { assert v == "quoted" }, .Err(_) => { assert false } }
+    match try unquote_value("'quoted'", 1u64, "k") { .Ok(v) => { assert v == "quoted" }, .Err(_) => { assert false } }
+    match try unquote_value("", 1u64, "k") { .Ok(v) => { assert v == "" }, .Err(_) => { assert false } }
+    match try unquote_value("\"\"", 1u64, "k") { .Ok(v) => { assert v == "" }, .Err(_) => { assert false } }
+
+    // A single quote is not a quoted empty string; it is a value that never
+    // closed, and guessing which would change what the line means.
+    match try unquote_value("\"", 1u64, "k") { .Ok(_) => { assert false }, .Err(e) => { assert test_err_kind(e, "k") } }
+    match try unquote_value("'", 1u64, "k") { .Ok(_) => { assert false }, .Err(e) => { assert test_err_kind(e, "k") } }
+    match try unquote_value("\"open", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+    match try unquote_value("'open", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+
+    // Single quotes are literal: no escape processing inside them.
+    match try unquote_value("'a\\nb'", 1u64, "k") { .Ok(v) => { assert v == "a\\nb" }, .Err(_) => { assert false } }
+}
+
+test "unescape_double_quoted handles each escape and refuses a dangling backslash" {
+    match try unescape_double_quoted("a\\nb", 1u64, "k", "raw") { .Ok(v) => { assert v == "a\nb" }, .Err(_) => { assert false } }
+    match try unescape_double_quoted("a\\tb", 1u64, "k", "raw") { .Ok(v) => { assert v == "a\tb" }, .Err(_) => { assert false } }
+    match try unescape_double_quoted("a\\\\b", 1u64, "k", "raw") { .Ok(v) => { assert v == "a\\b" }, .Err(_) => { assert false } }
+    match try unescape_double_quoted("a\\\"b", 1u64, "k", "raw") { .Ok(v) => { assert v == "a\"b" }, .Err(_) => { assert false } }
+    match try unescape_double_quoted("plain", 1u64, "k", "raw") { .Ok(v) => { assert v == "plain" }, .Err(_) => { assert false } }
+    match try unescape_double_quoted("", 1u64, "k", "raw") { .Ok(v) => { assert v == "" }, .Err(_) => { assert false } }
+
+    // A backslash with nothing after it is refused rather than dropped, because
+    // dropping it silently changes the value.
+    match try unescape_double_quoted("a\\", 1u64, "k", "raw") { .Ok(_) => { assert false }, .Err(e) => { assert test_err_kind(e, "k") } }
+}
+
+test "the value parsers accept every documented spelling and refuse the rest" {
+    // Booleans: three spellings of each side, any case.
+    let yes: [str; 4] = ["true", "yes", "on", "1"]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        match try parse_bool_value(yes[i], 1u64, "k") { .Ok(v) => { assert v }, .Err(_) => { assert false } }
+        i += 1u64
+    }
+    let no: [str; 4] = ["false", "no", "off", "0"]
+    let j: u64 = 0u64
+    while j < 4u64 {
+        match try parse_bool_value(no[j], 1u64, "k") { .Ok(v) => { assert !v }, .Err(_) => { assert false } }
+        j += 1u64
+    }
+    match try parse_bool_value("TRUE", 1u64, "k") { .Ok(v) => { assert v }, .Err(_) => { assert false } }
+    match try parse_bool_value("maybe", 1u64, "k") { .Ok(_) => { assert false }, .Err(e) => { assert test_err_kind(e, "k") } }
+    match try parse_bool_value("", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+    match try parse_bool_value("2", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+
+    // Integers, and the two ways one can fail.
+    match try parse_u64_value("0", 1u64, "k") { .Ok(v) => { assert v == 0u64 }, .Err(_) => { assert false } }
+    match try parse_u64_value("10000", 1u64, "k") { .Ok(v) => { assert v == 10000u64 }, .Err(_) => { assert false } }
+    match try parse_u64_value("-1", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+    match try parse_u64_value("ten", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+    match try parse_u64_value("", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+    // Past u64: reported as overflow, not wrapped to a small number.
+    match try parse_u64_value("99999999999999999999999", 1u64, "k") { .Ok(_) => { assert false }, .Err(e) => { assert test_err_kind(e, "k") } }
+
+    // Floats.
+    match try parse_f32_value("14", 1u64, "k") { .Ok(v) => { assert v == 14.0f32 }, .Err(_) => { assert false } }
+    match try parse_f32_value("13.5", 1u64, "k") { .Ok(v) => { assert v == 13.5f32 }, .Err(_) => { assert false } }
+    match try parse_f32_value("big", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+
+    // Cursor shapes, including the `beam` alias for `bar`.
+    match try parse_cursor_shape("block", 1u64, "k") { .Ok(v) => { assert v == .Block }, .Err(_) => { assert false } }
+    match try parse_cursor_shape("UNDERLINE", 1u64, "k") { .Ok(v) => { assert v == .Underline }, .Err(_) => { assert false } }
+    match try parse_cursor_shape("bar", 1u64, "k") { .Ok(v) => { assert v == .Bar }, .Err(_) => { assert false } }
+    match try parse_cursor_shape("beam", 1u64, "k") { .Ok(v) => { assert v == .Bar }, .Err(_) => { assert false } }
+    match try parse_cursor_shape("caret", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+
+    // option_as_alt, where `true` and `false` are aliases for both and none.
+    match try parse_option_as_alt("none", 1u64, "k") { .Ok(v) => { assert v == .None }, .Err(_) => { assert false } }
+    match try parse_option_as_alt("false", 1u64, "k") { .Ok(v) => { assert v == .None }, .Err(_) => { assert false } }
+    match try parse_option_as_alt("left", 1u64, "k") { .Ok(v) => { assert v == .Left }, .Err(_) => { assert false } }
+    match try parse_option_as_alt("right", 1u64, "k") { .Ok(v) => { assert v == .Right }, .Err(_) => { assert false } }
+    match try parse_option_as_alt("both", 1u64, "k") { .Ok(v) => { assert v == .Both }, .Err(_) => { assert false } }
+    match try parse_option_as_alt("true", 1u64, "k") { .Ok(v) => { assert v == .Both }, .Err(_) => { assert false } }
+    match try parse_option_as_alt("maybe", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+
+    // Motion.
+    match try parse_motion("full", 1u64, "k") { .Ok(v) => { assert v == .Full }, .Err(_) => { assert false } }
+    match try parse_motion("CALM", 1u64, "k") { .Ok(v) => { assert v == .Calm }, .Err(_) => { assert false } }
+    match try parse_motion("still", 1u64, "k") { .Ok(v) => { assert v == .Still }, .Err(_) => { assert false } }
+    match try parse_motion("bouncy", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+}
+
+test "parse_clipboard_write lands a switch-like value on the side its writer meant" {
+    // Every spelling of the three policies, dashes and case included.
+    let deny: [str; 5] = ["deny", "never", "off", "false", "none"]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        match try parse_clipboard_write(deny[i], 1u64, "k") { .Ok(v) => { assert v == .Deny }, .Err(_) => { assert false } }
+        i += 1u64
+    }
+    let focused: [str; 3] = ["focused", "focused_only", "active"]
+    let j: u64 = 0u64
+    while j < 3u64 {
+        match try parse_clipboard_write(focused[j], 1u64, "k") { .Ok(v) => { assert v == .Focused }, .Err(_) => { assert false } }
+        j += 1u64
+    }
+    let allow: [str; 4] = ["allow", "always", "on", "true"]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        match try parse_clipboard_write(allow[k], 1u64, "k") { .Ok(v) => { assert v == .Allow }, .Err(_) => { assert false } }
+        k += 1u64
+    }
+
+    // A dash is an underscore here too, so `focused-only` works.
+    match try parse_clipboard_write("focused-only", 1u64, "k") { .Ok(v) => { assert v == .Focused }, .Err(_) => { assert false } }
+    match try parse_clipboard_write("FOCUSED-ONLY", 1u64, "k") { .Ok(v) => { assert v == .Focused }, .Err(_) => { assert false } }
+    match try parse_clipboard_write("sometimes", 1u64, "k") { .Ok(_) => { assert false }, .Err(_) => {} }
+}
+
+test "parse_shell_args splits on whitespace and keeps a quoted argument whole" {
+    match try parse_shell_args("-l", 1u64, "k") { .Ok(v) => { assert v.len() == 1u64 && v[0] == "-l" }, .Err(_) => { assert false } }
+    match try parse_shell_args("-c  ls", 1u64, "k") { .Ok(v) => { assert v.len() == 2u64 && v[0] == "-c" && v[1] == "ls" }, .Err(_) => { assert false } }
+    match try parse_shell_args("", 1u64, "k") { .Ok(v) => { assert v.len() == 0u64 }, .Err(_) => { assert false } }
+    match try parse_shell_args("   ", 1u64, "k") { .Ok(v) => { assert v.len() == 0u64 }, .Err(_) => { assert false } }
+
+    // A quoted argument containing spaces is one argument, which is the whole
+    // reason quoting is supported: `shell_args = -c "cd src && make"`.
+    match try parse_shell_args("-c \"cd src && make\"", 1u64, "k") {
+        .Ok(v) => { assert v.len() == 2u64 && v[0] == "-c" && v[1] == "cd src && make" },
+        .Err(_) => { assert false },
+    }
+    match try parse_shell_args("'one arg'", 1u64, "k") { .Ok(v) => { assert v.len() == 1u64 && v[0] == "one arg" }, .Err(_) => { assert false } }
+}
+
+test "the setting wrappers enforce the bounds their values have to sit inside" {
+    // font_size, at both ends and just outside them.
+    match try setting_font_size("14", 1u64, "font_size") { .Ok(v) => { assert v == 14.0f32 }, .Err(_) => { assert false } }
+    match try setting_font_size("4", 1u64, "font_size") { .Ok(v) => { assert v == MIN_FONT_SIZE }, .Err(_) => { assert false } }
+    match try setting_font_size("256", 1u64, "font_size") { .Ok(v) => { assert v == MAX_FONT_SIZE }, .Err(_) => { assert false } }
+    match try setting_font_size("3", 1u64, "font_size") { .Ok(_) => { assert false }, .Err(e) => { assert test_err_kind(e, "font_size") } }
+    match try setting_font_size("257", 1u64, "font_size") { .Ok(_) => { assert false }, .Err(_) => {} }
+    match try setting_font_size("0", 1u64, "font_size") { .Ok(_) => { assert false }, .Err(_) => {} }
+    // A quoted value is unwrapped first, so quoting a number still works.
+    match try setting_font_size("\"14\"", 1u64, "font_size") { .Ok(v) => { assert v == 14.0f32 }, .Err(_) => { assert false } }
+
+    // clot_lines, bounded by what vt will retain.
+    match try setting_clot_lines("10000", 1u64, "clot_lines") { .Ok(v) => { assert v == 10000u64 }, .Err(_) => { assert false } }
+    match try setting_clot_lines("0", 1u64, "clot_lines") { .Ok(v) => { assert v == 0u64 }, .Err(_) => { assert false } }
+    match try setting_clot_lines("99999999999", 1u64, "clot_lines") { .Ok(_) => { assert false }, .Err(e) => { assert test_err_kind(e, "clot_lines") } }
+
+    // window_padding.
+    match try setting_window_padding("12", 1u64, "window_padding") { .Ok(v) => { assert v == 12.0f32 }, .Err(_) => { assert false } }
+    match try setting_window_padding("x", 1u64, "window_padding") { .Ok(_) => { assert false }, .Err(_) => {} }
+
+    // tmux_path must be absolute: a relative one would resolve against
+    // whatever directory ichor happened to start in.
+    match try setting_tmux_path("/opt/homebrew/bin/tmux", 1u64, "tmux_path") { .Ok(v) => { assert v == "/opt/homebrew/bin/tmux" }, .Err(_) => { assert false } }
+    match try setting_tmux_path("", 1u64, "tmux_path") { .Ok(v) => { assert v == "" }, .Err(_) => { assert false } }
+    match try setting_tmux_path("bin/tmux", 1u64, "tmux_path") { .Ok(_) => { assert false }, .Err(e) => { assert test_err_kind(e, "tmux_path") } }
+    match try setting_tmux_path("tmux", 1u64, "tmux_path") { .Ok(_) => { assert false }, .Err(_) => {} }
+
+    // The thin wrappers each hand through to their parser.
+    match try setting_bool("yes", 1u64, "k") { .Ok(v) => { assert v }, .Err(_) => { assert false } }
+    match try setting_text("  spaced  ", 1u64, "k", "a font") { .Ok(v) => { assert v == "  spaced  " }, .Err(_) => { assert false } }
+    match try setting_cursor_shape("\"beam\"", 1u64, "k") { .Ok(v) => { assert v == .Bar }, .Err(_) => { assert false } }
+    match try setting_option_as_alt("'left'", 1u64, "k") { .Ok(v) => { assert v == .Left }, .Err(_) => { assert false } }
+    match try setting_motion("\"still\"", 1u64, "k") { .Ok(v) => { assert v == .Still }, .Err(_) => { assert false } }
+    match try setting_clipboard_write("\"deny\"", 1u64, "k") { .Ok(v) => { assert v == .Deny }, .Err(_) => { assert false } }
+}
+
+test "setting_hex_rgb reads a colour with or without its hash" {
+    match try setting_hex_rgb("#2A0A12", 1u64, "color_bg") {
+        .Ok(c) => { assert c.r == 42u8 && c.g == 10u8 && c.b == 18u8 },
+        .Err(_) => { assert false },
+    }
+    // Lowercase, and the hash is optional.
+    match try setting_hex_rgb("#e3d9b0", 1u64, "color_fg") {
+        .Ok(c) => { assert c.r == 227u8 && c.g == 217u8 && c.b == 176u8 },
+        .Err(_) => { assert false },
+    }
+    match try setting_hex_rgb("2A0A12", 1u64, "color_bg") {
+        .Ok(c) => { assert c.r == 42u8 && c.g == 10u8 && c.b == 18u8 },
+        .Err(_) => { assert false },
+    }
+    match try setting_hex_rgb("\"#000000\"", 1u64, "color_bg") {
+        .Ok(c) => { assert c.r == 0u8 && c.g == 0u8 && c.b == 0u8 },
+        .Err(_) => { assert false },
+    }
+    match try setting_hex_rgb("#FFFFFF", 1u64, "color_bg") {
+        .Ok(c) => { assert c.r == 255u8 && c.g == 255u8 && c.b == 255u8 },
+        .Err(_) => { assert false },
+    }
+
+    // Three-digit shorthand is not accepted, because silently doubling the
+    // digits would make a colour the writer did not ask for.
+    match try setting_hex_rgb("#abc", 1u64, "color_bg") { .Ok(_) => { assert false }, .Err(e) => { assert test_err_kind(e, "color_bg") } }
+    match try setting_hex_rgb("#2A0A1", 1u64, "color_bg") { .Ok(_) => { assert false }, .Err(_) => {} }
+    match try setting_hex_rgb("#2A0A1Z", 1u64, "color_bg") { .Ok(_) => { assert false }, .Err(_) => {} }
+    match try setting_hex_rgb("", 1u64, "color_bg") { .Ok(_) => { assert false }, .Err(_) => {} }
+    match try setting_hex_rgb("red", 1u64, "color_bg") { .Ok(_) => { assert false }, .Err(_) => {} }
+}
+
+test "setting_bind_override needs both a chord and an action" {
+    match try setting_bind_override("cmd+shift+r = reload_marrow", 1u64, "bind") {
+        .Ok(b) => { assert b.chord == "cmd+shift+r" && b.action == "reload_marrow" },
+        .Err(_) => { assert false },
+    }
+    // Whitespace around either side is trimmed.
+    match try setting_bind_override("  cmd+k   =   flush  ", 1u64, "bind") {
+        .Ok(b) => { assert b.chord == "cmd+k" && b.action == "flush" },
+        .Err(_) => { assert false },
+    }
+    // The split is on the first `=`, so an action may contain one.
+    match try setting_bind_override("cmd+1 = a=b", 1u64, "bind") {
+        .Ok(b) => { assert b.chord == "cmd+1" && b.action == "a=b" },
+        .Err(_) => { assert false },
+    }
+
+    // Half a binding binds nothing, and is refused rather than half-applied.
+    match try setting_bind_override("cmd+shift+r", 1u64, "bind") { .Ok(_) => { assert false }, .Err(e) => { assert test_err_kind(e, "bind") } }
+    match try setting_bind_override("cmd+shift+r =", 1u64, "bind") { .Ok(_) => { assert false }, .Err(_) => {} }
+    match try setting_bind_override("= reload_marrow", 1u64, "bind") { .Ok(_) => { assert false }, .Err(_) => {} }
+    match try setting_bind_override("", 1u64, "bind") { .Ok(_) => { assert false }, .Err(_) => {} }
+}
+
+test "bad_value carries the line, key and value the reader has to be told" {
+    // Every refusal above becomes one of these, and a message without the line
+    // number is a message that does not help anyone find the line.
+    let e: ParseError = bad_value(42u64, "font_size", "huge", "font_size must be between 4 and 256")
+    assert e.line == 42u64
+    assert e.key == "font_size"
+    assert e.value == "huge"
+    assert e.kind == .InvalidValue
+    assert e.detail == "font_size must be between 4 and 256"
+}
+
