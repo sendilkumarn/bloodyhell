@@ -126,24 +126,77 @@ previously covered this. The pre-existing split test only covers a horizontal
 split, where `r.y` stays 0 and the vertical path is never exercised.
 
 The honest limit: this establishes the origin is right. It does not establish
-that `cell_width` and `cell_height` match the advance the font actually
-renders at, which is the other way selection could drift, and which needs
-measuring on screen.
+that `cell_width` and `cell_height` match the advance the font actually renders
+at, which is the other way selection could drift.
 
-## 5. Unverified on screen
+That half is now settled, and badly: see issue 5. `cell_width` matches the
+advance for ASCII and does not for anything drawn from a fallback face, so
+selection on a row containing CJK, Hangul or emoji does pick the wrong cell.
+The origin was never the problem.
 
-Rendering, not logic. `vt` handles these and `perfuse` has coalescing tests for
-them, but nobody has confirmed what reaches the glass:
+## 5. Wide glyphs render narrower than the cells reserved for them
 
-- **Wide CJK and emoji.** Run coalescing is tested — including ZWJ sequences,
-  skin-tone modifiers and regional-indicator flags, with exact column spans. The
-  untested part is whether the rendered advance matches the two columns the
-  grid reserves.
-- **Ligatures and complex shaping.** Untested entirely. Cascadia Code is a
-  reasonable font to try, since it has programming ligatures.
+**Status:** verified on screen, and it is a bug. Measured, root cause found,
+not yet fixed.
 
-Settling either means looking at a window, so neither can be closed from a
-test suite.
+Somebody finally looked at the glass. A sheet was rendered in which every
+payload is exactly 8 columns by `vt`'s own reckoning — measured by feeding each
+one into a `vt.Terminal` and reading the cursor column, not by guessing — and
+each payload was bracketed by `|`. Every row's opening `|` sits at the same
+place, so every closing `|` must too. Cascadia Code at 22pt, cell width
+25.78px.
+
+| Row | Payload | Closing `|` | Span | Error |
+|---|---|---|---|---|
+| ascii | `abcdefgh` | 464 | 9.03 cells | — |
+| combine | `é` x8 | 464 | 9.03 | none |
+| lig-arr | `=>` x4 | 464 | 9.03 | none |
+| lig-neq | `!=` x4 | 464 | 9.03 | none |
+| lig-dash | `->` x4 | 464 | 9.03 | none |
+| cjk | 世界世界 | 434 | 7.86 | **−1.17 cells** |
+| kana | こんにち | 434 | 7.86 | **−1.17 cells** |
+| hangul | 한국어글 | 410 | 6.93 | **−2.10 cells** |
+| emoji | 😀 x4 | 450 | 8.48 | **−0.55 cells** |
+| zwj family | 👨‍👩‍👧‍👦 x4 | 450 | 8.48 | **−0.55 cells** |
+| flag | 🇯🇵 x4 | 450 | 8.48 | **−0.55 cells** |
+| skin tone | 👍🏽 x4 | 450 | 8.48 | **−0.55 cells** |
+
+Per glyph: a CJK ideograph draws at about 85% of the two columns reserved for
+it, a Hangul syllable at about 74%, an emoji at about 93%. **Ligatures are
+fine** — all four ASCII rows land exactly where ASCII does, so shaping that
+merges glyphs still preserves the run's total advance.
+
+**Root cause**, in `perfuse_paint.blood:205`: a run of same-styled cells is
+handed to `paint_text` as one string at one origin.
+
+```
+let run_x: f32 = opts.origin_x + (run.start_col.to_f32() * m.cell_width)
+let _ = v.paint_text(run.text, ui.PaintText { at: ui.Rect { x: run_x, ... } ... })
+```
+
+The run's *start* is cell-positioned correctly. Every glyph after it inside the
+run is positioned by the text engine using the font's own advances. For ASCII in
+a monospace font the advance equals `cell_width` and nothing shows; for a glyph
+that came from a fallback face — Cascadia Code has no CJK, no Hangul and no
+emoji — the advance is whatever that face uses, and the rest of the row slides
+left by the accumulated difference. The error is cumulative, so a row of prose
+containing CJK drifts further the further along it goes.
+
+What this costs: any full-screen program drawing a box around text that contains
+CJK or emoji has its right-hand border in the wrong column, `ls` output with
+emoji misaligns, and mouse selection on such a row picks the wrong cell — which
+is the half of issue 4 that could not be settled by reasoning about origins.
+
+**The fix is not "position every cell separately".** That would give up the
+single-draw fast path that makes an ASCII row cheap. The narrower change is to
+break a run wherever a cell is not a plain narrow one, so wide and fallback
+glyphs are drawn at their own cell origin while ASCII keeps its fast path. That
+is what other terminals do, and it is a change to run building in
+`perfuse.blood` plus the paint loop above.
+
+**Still unverified:** whether a wide glyph is also *clipped* rather than merely
+advanced short, and how this behaves with a font that does cover CJK natively
+(the error may be a fallback-face property rather than a universal one).
 
 ## 6. A soft reset hid a running command from the close question
 
@@ -298,3 +351,24 @@ the comment there says why.
 
 Mutations confirm the new tests bite: making `advance` lose a byte of its offset
 fails 2, and making `push` prepend rather than append fails all 3.
+
+## 9. No font fallback for private-use glyphs
+
+**Status:** open. Found while verifying issue 5.
+
+A row of powerline and Nerd Font glyphs (`U+E0B0`, `U+F015`, `U+F09B`,
+`U+E0A0`, `U+F121`) renders as replacement boxes under
+`font_family = Cascadia Code`, and the row's closing delimiter lands 1.23 cells
+short like any other fallback glyph.
+
+The immediate cause is that Cascadia Code has no private-use area; the NF
+variant installed beside it does. But `marrow` has exactly two font settings,
+`font_family` and `font_size`, so there is no way to name a second face to fall
+back to. A user whose prompt is starship or powerlevel10k — which is most people
+with a configured prompt — sees boxes, and the only remedy is to set
+`font_family` to a patched font and hope it also covers everything else they
+type.
+
+Closing this means a font fallback list in `marrow` and a face-selection step in
+`perfuse` that consults it, which is also what issue 5's fix needs in order to
+draw a fallback glyph at its own cell origin.
