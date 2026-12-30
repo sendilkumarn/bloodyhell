@@ -1,0 +1,140 @@
+namespace ichor.hud
+
+// Opt-in runtime frame-time and pump-time telemetry HUD.
+// Measures real wall-clock nanoseconds via `std.perf.now_ns()` (which requires
+// no capability) using a fixed-size 64-sample ring buffer with zero per-frame
+// heap allocations.
+
+priv const WINDOW_LEN: u64 = 64u64
+
+/// Rolling latency accumulator over the last 64 samples (in nanoseconds).
+priv struct RingMetric {
+    samples: [u64; 64],
+    count: u64,
+    cursor: u64,
+    last_ns: u64,
+}
+
+priv fn RingMetric.new() -> RingMetric {
+    RingMetric {
+        samples: [0u64; 64],
+        count: 0u64,
+        cursor: 0u64,
+        last_ns: 0u64,
+    }
+}
+
+priv fn RingMetric.record(mut m: RingMetric, ns: u64) {
+    m.samples[m.cursor] = ns
+    m.cursor = (m.cursor + 1u64) % WINDOW_LEN
+    if m.count < WINDOW_LEN {
+        m.count += 1u64
+    }
+    m.last_ns = ns
+}
+
+priv fn RingMetric.avg_ns(m: RingMetric) -> u64 {
+    if m.count == 0u64 { return 0u64 }
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.count {
+        sum = sum.wrapping_add(m.samples[i])
+        i += 1u64
+    }
+    sum / m.count
+}
+
+priv fn RingMetric.max_ns(m: RingMetric) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.count {
+        if m.samples[i] > best { best = m.samples[i] }
+        i += 1u64
+    }
+    best
+}
+
+/// Live runtime telemetry for the HUD overlay.
+pub struct FrameStats {
+    priv pump: RingMetric,
+    priv frame: RingMetric,
+    pub total_frames: u64,
+    pub total_pumps: u64,
+}
+
+pub fn FrameStats.new() -> FrameStats {
+    FrameStats {
+        pump: RingMetric.new(),
+        frame: RingMetric.new(),
+        total_frames: 0u64,
+        total_pumps: 0u64,
+    }
+}
+
+pub fn FrameStats.record_pump(mut s: FrameStats, elapsed_ns: u64) {
+    s.pump.record(elapsed_ns)
+    s.total_pumps += 1u64
+}
+
+pub fn FrameStats.record_frame(mut s: FrameStats, elapsed_ns: u64) {
+    s.frame.record(elapsed_ns)
+    s.total_frames += 1u64
+}
+
+priv fn FrameStats.avg_frame_us(s: FrameStats) -> u64 { s.frame.avg_ns() / 1000u64 }
+priv fn FrameStats.max_frame_us(s: FrameStats) -> u64 { s.frame.max_ns() / 1000u64 }
+priv fn FrameStats.avg_pump_us(s: FrameStats) -> u64 { s.pump.avg_ns() / 1000u64 }
+priv fn FrameStats.max_pump_us(s: FrameStats) -> u64 { s.pump.max_ns() / 1000u64 }
+
+/// Format nanoseconds as `X.XXms` (for >= 1000 us) or `Xus`.
+pub fn format_duration(ns: u64) -> str {
+    let us: u64 = ns / 1000u64
+    if us < 1000u64 {
+        return "${us}us"
+    }
+    let ms_whole: u64 = us / 1000u64
+    let ms_frac: u64 = (us % 1000u64) / 10u64
+    if ms_frac < 10u64 {
+        "${ms_whole}.0${ms_frac}ms"
+    } else {
+        "${ms_whole}.${ms_frac}ms"
+    }
+}
+
+/// Compact one-line summary painted in the top-right HUD pill.
+pub fn FrameStats.summary(s: FrameStats) -> str {
+    let favg: str = format_duration(s.frame.avg_ns())
+    let fmax: str = format_duration(s.frame.max_ns())
+    let pavg: str = format_duration(s.pump.avg_ns())
+    "frame $favg (max $fmax) · pump $pavg · ${s.total_frames}f"
+}
+
+test "FrameStats tracks rolling average, max, and compact duration formatting" {
+    let s: FrameStats = FrameStats.new()
+    assert s.total_frames == 0u64
+    assert s.avg_frame_us() == 0u64
+    assert format_duration(32_000u64) == "32us"
+    assert format_duration(1_050_000u64) == "1.05ms"
+    assert format_duration(16_670_000u64) == "16.67ms"
+
+    s.record_frame(1_000_000u64) // 1.00 ms
+    s.record_frame(3_000_000u64) // 3.00 ms
+    s.record_pump(200_000u64)    // 200 us
+    assert s.total_frames == 2u64
+    assert s.total_pumps == 1u64
+    assert s.avg_frame_us() == 2000u64
+    assert s.max_frame_us() == 3000u64
+    assert s.avg_pump_us() == 200u64
+    assert s.max_pump_us() == 200u64
+    assert s.summary() == "frame 2.00ms (max 3.00ms) · pump 200us · 2f"
+
+    // Ring buffer wraps cleanly after 64 samples without growing or retaining stale spikes.
+    let i: u64 = 0u64
+    while i < 64u64 {
+        s.record_frame(500_000u64)
+        i += 1u64
+    }
+    assert s.total_frames == 66u64
+    assert s.avg_frame_us() == 500u64
+    assert s.max_frame_us() == 500u64
+}

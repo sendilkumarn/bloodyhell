@@ -69,10 +69,11 @@ memory. None of the following is measured:
 - actual on-screen frame time, which is what a user feels
 
 So this establishes that the emulator and the render-plan construction are
-fast, and that neither is a plausible bottleneck. It does not establish that
-Ichor draws a frame in any particular time. Measuring that needs a different
-instrument — a timing harness inside the running application rather than a
-benchmark beside it.
+fast, and that neither is a plausible bottleneck. For live on-screen telemetry
+inside a running window (real runner frame turns and PTY pump durations),
+toggle the built-in timing HUD with `Cmd+Shift+I` or launch with
+`ICHOR_STATS=1 ./ichor`. The HUD uses a fixed 64-sample ring buffer with zero
+per-frame heap allocations and zero overhead when closed.
 
 ## Variance
 

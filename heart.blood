@@ -236,6 +236,9 @@ pub struct Body {
     /// Serial number of the last close question raised, so an answer aimed at a
     /// question that has been replaced cannot answer the one replacing it.
     priv next_confirm_seq: u64 = 0u64,
+    /// Opt-in runtime frame-time and pump-time telemetry HUD (`ICHOR_STATS=1` or `Cmd+Shift+I`).
+    pub hud_open: bool = false,
+    pub stats: ichor.hud.FrameStats = ichor.hud.FrameStats.new(),
 }
 
 /// Construct initial organism state and draw the first terminal vein.
@@ -1219,6 +1222,9 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
                         ichor.search.bar(mut v, b.search, b.window_w, height, b.metrics, faces, base_bg_ui, fg_ui)
                     }
                 }
+                if b.hud_open {
+                    draw_hud(b, mut v, faces)
+                }
             }
             // Last child of the stack, so the question covers every pane, the
             // dividers and the find bar alike.
@@ -1246,8 +1252,14 @@ pub fn on(
 
     match move sig {
         .Pump => {
+            let t0: u64 = if b.hud_open { std.perf.now_ns() } else { 0u64 }
             let _ = b.pump_all(mut cmds)
             refresh_search_if_stale(mut b)
+            if b.hud_open {
+                let elapsed: u64 = std.perf.now_ns().wrapping_sub(t0)
+                b.stats.record_pump(elapsed)
+                b.needs_redraw = true
+            }
         },
         .Tick => {
             let _ = b.advance_motion(b.now_ns)
@@ -1521,7 +1533,11 @@ pub fn run(
     let next_activation_check = 0u64
 
     while !b.should_quit {
+        let frame_t0: u64 = if b.hud_open { std.perf.now_ns() } else { 0u64 }
         let keep_going: bool = step_runner_turn(mut r, mut b)
+        if b.hud_open {
+            b.stats.record_frame(std.perf.now_ns().wrapping_sub(frame_t0))
+        }
 
         flush_pending_stops(mut b)
 
@@ -2354,7 +2370,36 @@ priv fn handle_reflex(
                 b.needs_redraw = true
             }
         },
+        .ToggleHud => {
+            b.hud_open = !b.hud_open
+            b.needs_redraw = true
+        },
     }
+}
+
+/// Paint the compact top-right runtime telemetry HUD pill when `b.hud_open` is active.
+priv fn draw_hud(b: Body, mut v: ui.View<Signal>, faces: ichor.perfuse.FontFaces) {
+    let text: str = b.stats.summary()
+    let pill_w: f32 = std.f32.min(b.window_w - 16.0f32, std.f32.max(180.0f32, text.len().to_f32() * 7.2f32 + 20.0f32))
+    let pill_h: f32 = 22.0f32
+    let x: f32 = std.f32.max(8.0f32, b.window_w - pill_w - 10.0f32)
+    let y: f32 = 8.0f32
+    let bg: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.packed_deep)
+    let border: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.venous)
+    let fg: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.buffy)
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect { x: x - 1.0f32, y: y - 1.0f32, w: pill_w + 2.0f32, h: pill_h + 2.0f32 },
+        fill: border,
+    })
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect { x, y, w: pill_w, h: pill_h },
+        fill: bg,
+    })
+    let _ = v.paint_text(text, ui.PaintText {
+        at: ui.Rect { x: x + 10.0f32, y: y + 4.0f32, w: pill_w - 20.0f32, h: pill_h - 6.0f32 },
+        color: fg,
+        font: ui.Font.sized(11.0f32, faces.regular),
+    })
 }
 
 priv fn draw_new_vein(
