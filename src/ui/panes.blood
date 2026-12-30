@@ -387,3 +387,122 @@ pub fn restore(data: str, ids: Vec<u64>) -> Layout {
     for id in ids { flat.add(id) }
     flat
 }
+
+priv fn test_sample_layout() -> Layout {
+    let l = Layout.new()
+    l.add(10u64)
+    l.add(20u64)
+    l.split(10u64, 30u64, true)
+    l.split(30u64, 40u64, false)
+    l
+}
+
+test "Rect.contains is half-open, so neighbouring panes never both claim a point" {
+    let r: Rect = Rect { x: 10.0f32, y: 20.0f32, w: 100.0f32, h: 50.0f32 }
+
+    // Inside, and the top-left corner, which belongs to this rect.
+    assert r.contains(10.0f32, 20.0f32)
+    assert r.contains(60.0f32, 45.0f32)
+    assert r.contains(109.9f32, 69.9f32)
+
+    // The far edges belong to whatever is next, not to this one. Were they
+    // inclusive, a click on the seam between two panes would hit both and the
+    // first in the list would always win.
+    assert !r.contains(110.0f32, 45.0f32)
+    assert !r.contains(60.0f32, 70.0f32)
+    assert !r.contains(110.0f32, 70.0f32)
+
+    // Outside on every side.
+    assert !r.contains(9.9f32, 45.0f32)
+    assert !r.contains(60.0f32, 19.9f32)
+    assert !r.contains(-1.0f32, -1.0f32)
+
+    // A rect with no area contains nothing, including its own origin.
+    let empty: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    assert !empty.contains(0.0f32, 0.0f32)
+}
+
+test "layout_frame fills the window, and zoom is honoured only when allowed" {
+    let l: Layout = test_sample_layout()
+
+    // Two tabs: tab 0 holds 10, 30 and 40; tab 1 holds 20 alone.
+    let solo: Frame = layout_frame(l, 20u64, 800.0f32, 600.0f32, true)
+    assert solo.panes.len() == 1u64
+    assert solo.panes[0].id == 20u64
+    assert solo.panes[0].rect.w == 800.0f32
+    assert solo.panes[0].rect.h == 600.0f32
+    assert solo.dividers.len() == 0u64
+
+    // The split tab tiles the same window: every pane inside it, no pane
+    // outside the bounds, and a divider for each split.
+    let split: Frame = layout_frame(l, 10u64, 800.0f32, 600.0f32, true)
+    assert split.panes.len() == 3u64
+    assert split.dividers.len() == 2u64
+    let i: u64 = 0u64
+    while i < split.panes.len() {
+        let r: Rect = split.panes[i].rect
+        assert r.x >= 0.0f32 && r.y >= 0.0f32
+        assert r.x + r.w <= 800.0f32 + 0.5f32
+        assert r.y + r.h <= 600.0f32 + 0.5f32
+        assert r.w > 0.0f32 && r.h > 0.0f32
+        i += 1u64
+    }
+
+    // A zoomed pane takes the whole window when zoom is allowed, and tiles
+    // with its neighbours when it is not. The second is what the snapshot and
+    // the hit test want: the layout as it would be unzoomed.
+    l.toggle(10u64)
+    let zoomed: Frame = layout_frame(l, 10u64, 800.0f32, 600.0f32, true)
+    assert zoomed.panes.len() == 1u64
+    assert zoomed.panes[0].id == 10u64
+    assert zoomed.panes[0].rect.w == 800.0f32
+    let ignored: Frame = layout_frame(l, 10u64, 800.0f32, 600.0f32, false)
+    assert ignored.panes.len() == 3u64
+
+    // An id in no tab draws nothing rather than guessing a tab.
+    let missing: Frame = layout_frame(l, 999u64, 800.0f32, 600.0f32, true)
+    assert missing.panes.len() == 0u64
+
+    // A window with no area still answers, with no pane of negative size.
+    let zero: Frame = layout_frame(l, 20u64, 0.0f32, 0.0f32, true)
+    assert zero.panes.len() == 1u64
+    assert zero.panes[0].rect.w == 0.0f32
+    // And a negative size is floored at zero rather than inverting the rect.
+    let neg: Frame = layout_frame(l, 20u64, -50.0f32, -50.0f32, true)
+    assert neg.panes[0].rect.w == 0.0f32
+    assert neg.panes[0].rect.h == 0.0f32
+}
+
+test "position numbers ids from one so that zero can mean absent" {
+    let ids: Vec<u64> = Vec.new<u64>()
+    ids.push(10u64)
+    ids.push(20u64)
+    ids.push(30u64)
+
+    // One-based, because a snapshot stores these and 0 is its "no pane" value.
+    assert position(ids, 10u64) == 1u64
+    assert position(ids, 20u64) == 2u64
+    assert position(ids, 30u64) == 3u64
+    assert position(ids, 40u64) == 0u64
+
+    let empty: Vec<u64> = Vec.new<u64>()
+    assert position(empty, 10u64) == 0u64
+}
+
+test "parent finds the split a leaf hangs from" {
+    // `sample` builds tab 0 as a split of 10 against a split of 30 and 40, so
+    // the nodes are: [split, 10, split, 30, 40].
+    let l: Layout = test_sample_layout()
+    let nodes: Vec<Node> = l.tabs[0].nodes.clone()
+    assert nodes.len() == 5u64
+
+    // Each leaf reports the nearest enclosing split, and the outermost split
+    // reports node 0, which is itself: there is nothing above it.
+    assert nodes[1].id == 10u64
+    assert parent(nodes, 1u64) == 0u64
+    assert nodes[3].id == 30u64
+    assert parent(nodes, 3u64) == 2u64
+    assert nodes[4].id == 40u64
+    assert parent(nodes, 4u64) == 2u64
+    assert parent(nodes, 0u64) == 0u64
+}

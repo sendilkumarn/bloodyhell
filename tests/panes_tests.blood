@@ -216,3 +216,45 @@ test "move_tab reorders tabs left and right and stops at the ends" {
     assert l.selected(1u64) == 30u64
     assert l.selected(2u64) == 10u64
 }
+
+test "restore rebinds a snapshot onto live ids and falls back to a flat layout" {
+    // Save a layout under one set of ids and bring it back under another:
+    // the shape survives, bound to whichever shells actually opened.
+    let l: Layout = sample()
+    let saved_ids: Vec<u64> = Vec.new<u64>()
+    saved_ids.push(10u64)
+    saved_ids.push(20u64)
+    saved_ids.push(30u64)
+    saved_ids.push(40u64)
+    let data: str = l.save(saved_ids)
+
+    let fresh: Vec<u64> = Vec.new<u64>()
+    fresh.push(71u64)
+    fresh.push(72u64)
+    fresh.push(73u64)
+    fresh.push(74u64)
+    let back: Layout = restore(data, fresh)
+    assert back.count() == 2u64
+    // Same shape: three panes in the first tab, one in the second.
+    assert back.frame(71u64, 800.0f32, 600.0f32).panes.len() == 3u64
+    assert back.frame(72u64, 800.0f32, 600.0f32).panes.len() == 1u64
+
+    // Too few shells for the saved shape: rather than bind some panes to
+    // nothing, the whole layout is discarded for a flat one, so every shell
+    // that did open is reachable.
+    let two: Vec<u64> = Vec.new<u64>()
+    two.push(81u64)
+    two.push(82u64)
+    let flat: Layout = restore(data, two)
+    assert flat.count() == 2u64
+    assert flat.frame(81u64, 800.0f32, 600.0f32).panes.len() == 1u64
+    assert flat.frame(82u64, 800.0f32, 600.0f32).panes.len() == 1u64
+
+    // Snapshot data that is not a layout at all gives a flat layout too,
+    // rather than an empty window with the shells running invisibly.
+    let junk: Layout = restore("{not json", two)
+    assert junk.count() == 2u64
+    let none: Vec<u64> = Vec.new<u64>()
+    assert restore("", none).count() == 0u64
+}
+

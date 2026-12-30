@@ -261,3 +261,44 @@ test "a clock that runs backwards reads as an enormous sample until the window c
     assert s.max_frame_us() == 5000u64
     assert s.total_frames == WINDOW_LEN + 2u64
 }
+
+test "RingMetric records, averages and maxes over its own window" {
+    // The FrameStats tests above drive these through two rings at once. These
+    // drive one on its own, so a failure names the ring rather than the pair.
+    let m: RingMetric = RingMetric.new()
+    assert m.avg_ns() == 0u64
+    assert m.max_ns() == 0u64
+
+    m.record(10u64)
+    assert m.avg_ns() == 10u64
+    assert m.max_ns() == 10u64
+    assert m.last_ns == 10u64
+
+    m.record(30u64)
+    assert m.avg_ns() == 20u64
+    assert m.max_ns() == 30u64
+    assert m.last_ns == 30u64
+
+    // A smaller sample lowers the average and leaves the max alone.
+    m.record(2u64)
+    assert m.avg_ns() == 14u64
+    assert m.max_ns() == 30u64
+
+    // Exactly full, then one past: the oldest leaves and the count holds.
+    let full: RingMetric = RingMetric.new()
+    let i: u64 = 1u64
+    while i <= WINDOW_LEN {
+        full.record(i)
+        i += 1u64
+    }
+    assert full.count == WINDOW_LEN
+    assert full.max_ns() == WINDOW_LEN
+    full.record(1000u64)
+    assert full.count == WINDOW_LEN
+    assert full.max_ns() == 1000u64
+    // And the 1 that was evicted is gone from the average: the window now
+    // holds 2..64 plus 1000.
+    let expect: u64 = ((2u64 + WINDOW_LEN) * (WINDOW_LEN - 1u64) / 2u64 + 1000u64) / WINDOW_LEN
+    assert full.avg_ns() == expect
+}
+
