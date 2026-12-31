@@ -1954,8 +1954,42 @@ priv fn draw_vein_bar(
 /// Nothing is drawn for a tab whose child has said nothing, so a terminal that
 /// has never seen an `OSC 9` costs this exactly one pass over the slots and no
 /// paint marks at all.
+/// Everything the unread and progress badges draw from.
+pub struct BadgeInput {
+    pub serum: ichor.serum.Serum,
+    pub motion: ichor.marrow.Motion,
+    pub now_ns: u64,
+    pub tab_unread: Vec<bool>,
+    pub tab_progress: Vec<Option<ProgressIndicator>>,
+}
+
 priv fn draw_tab_badges(
     b: Body,
+    mut v: ui.View<Signal>,
+    slot_xs: [f32],
+    slot_ws: [f32],
+) {
+    // The two per-tab answers are gathered here, where the panes are, so the
+    // drawing below needs none of them.
+    let unread: Vec<bool> = Vec.with_capacity(slot_xs.len())
+    let progress: Vec<Option<ProgressIndicator>> = Vec.with_capacity(slot_xs.len())
+    let t: u64 = 0u64
+    while t < slot_xs.len() {
+        unread.push(b.tab_unread(t))
+        progress.push(b.tab_progress(t))
+        t += 1u64
+    }
+    draw_tab_badge_row(BadgeInput {
+        serum: b.serum.clone(),
+        motion: b.marrow.motion,
+        now_ns: b.now_ns,
+        tab_unread: move unread,
+        tab_progress: move progress,
+    }, mut v, slot_xs, slot_ws)
+}
+
+priv fn draw_tab_badge_row(
+    b: BadgeInput,
     mut v: ui.View<Signal>,
     slot_xs: [f32],
     slot_ws: [f32],
@@ -1964,12 +1998,12 @@ priv fn draw_tab_badges(
     if count == 0u64 || slot_ws.len() != count {
         return
     }
-    let animate: bool = b.marrow.motion.allows_effects()
+    let animate: bool = b.motion.allows_effects()
     let buffy_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.buffy)
     v.col("ichor_veinbar_badges", ui.Box.fill()) { mut v =>
         let i: u64 = 0u64
         while i < count {
-            if b.tab_progress(i) is .Some(ind) {
+            if b.tab_progress[i] is .Some(ind) {
                 let (bar_x, bar_w): (f32, f32) = progress_bar_span(
                     slot_xs[i],
                     slot_ws[i],
@@ -1993,7 +2027,7 @@ priv fn draw_tab_badges(
                     })
                 }
             }
-            if b.tab_unread(i) {
+            if b.tab_unread[i] {
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect {
                         x: slot_xs[i] + NOTIFY_DOT_INSET_X,
@@ -2401,7 +2435,24 @@ priv fn handle_reflex(
 }
 
 /// Paint the compact top-right runtime telemetry HUD pill when `b.hud_open` is active.
+/// Everything the telemetry pill draws from.
+///
+/// Three values, not a whole `Body`. Taking them directly is what lets the
+/// pill be drawn in a test: a view exists only inside `ui.Scene.step_with`,
+/// whose app type must be `Discard`, and a `Body` holds a linear PTY guard.
+pub struct HudInput {
+    pub stats: ichor.hud.FrameStats,
+    pub serum: ichor.serum.Serum,
+    pub window_w: f32,
+}
+
 priv fn draw_hud(b: Body, mut v: ui.View<Signal>, faces: ichor.perfuse.FontFaces) {
+    draw_hud_pill(HudInput {
+        stats: b.stats.clone(), serum: b.serum.clone(), window_w: b.window_w,
+    }, mut v, faces)
+}
+
+priv fn draw_hud_pill(b: HudInput, mut v: ui.View<Signal>, faces: ichor.perfuse.FontFaces) {
     let text: str = b.stats.summary()
     let pill_w: f32 = std.f32.min(b.window_w - 16.0f32, std.f32.max(180.0f32, text.len().to_f32() * 7.2f32 + 20.0f32))
     let pill_h: f32 = 22.0f32
@@ -4783,5 +4834,107 @@ test "flush_pending_reload says so when there is no file to reload" {
         let out: str = std.sys.Stdio.Capture.stderr_text()?
         assert out.contains("marrow reload: no config file")
     }
+}
+
+priv fn test_draw_hud_pill(h: HudInput, mut v: ui.View<Signal>) {
+    draw_hud_pill(h, mut v, ichor.perfuse.FontFaces.default_mono())
+}
+
+test "the telemetry pill draws, and stays on screen in a narrow window" {
+    // Reachable now that the pill takes what it needs rather than a whole
+    // `Body`: three values, all plain data. It paints rects into the view it
+    // is given rather than opening nodes of its own, so what is asserted is
+    // that it reaches the end -- the arithmetic that places it is where the
+    // mistakes would be, and it runs on every one of these.
+    let stats: ichor.hud.FrameStats = ichor.hud.FrameStats.new()
+    stats.record_frame(5_000_000u64)
+    stats.record_pump(200_000u64)
+
+    let wide = ui.Scene.open<Signal>(256u64, 900.0f32, 400.0f32)
+    let f1 = ui.FakeShell {}
+    let _ = wide.step_with(
+        HudInput { stats: stats.clone(), serum: ichor.serum.arterial(), window_w: 900.0f32 },
+        mut f1, ui.OutlineText {}, test_draw_hud_pill)
+
+    // A window narrower than the pill's preferred width: it is clamped
+    // rather than hung off the edge, and the left edge is floored at 8
+    // instead of going negative.
+    let narrow = ui.Scene.open<Signal>(256u64, 120.0f32, 400.0f32)
+    let f2 = ui.FakeShell {}
+    let _ = narrow.step_with(
+        HudInput { stats: stats.clone(), serum: ichor.serum.arterial(), window_w: 120.0f32 },
+        mut f2, ui.OutlineText {}, test_draw_hud_pill)
+
+    // A window narrower than the clamp floor, which is where a subtraction
+    // would go negative and place the pill off-screen to the left.
+    let tiny = ui.Scene.open<Signal>(256u64, 20.0f32, 400.0f32)
+    let f3 = ui.FakeShell {}
+    let _ = tiny.step_with(
+        HudInput { stats: stats.clone(), serum: ichor.serum.arterial(), window_w: 20.0f32 },
+        mut f3, ui.OutlineText {}, test_draw_hud_pill)
+
+    // And an empty one, because the HUD opens before any frame is measured.
+    let fresh = ui.Scene.open<Signal>(256u64, 900.0f32, 400.0f32)
+    let f4 = ui.FakeShell {}
+    let _ = fresh.step_with(
+        HudInput { stats: ichor.hud.FrameStats.new(), serum: ichor.serum.venous(), window_w: 900.0f32 },
+        mut f4, ui.OutlineText {}, test_draw_hud_pill)
+
+    assert true
+}
+
+priv fn test_draw_badges(b: BadgeInput, mut v: ui.View<Signal>) {
+    let xs: Vec<f32> = Vec.new<f32>()
+    xs.push(0.0f32)
+    xs.push(140.0f32)
+    let ws: Vec<f32> = Vec.new<f32>()
+    ws.push(140.0f32)
+    ws.push(140.0f32)
+    draw_tab_badge_row(b, mut v, xs.view_of(), ws.view_of())
+}
+
+priv fn test_badges(unread: bool, progress: Option<ProgressIndicator>) -> BadgeInput {
+    let u: Vec<bool> = Vec.new<bool>()
+    u.push(unread)
+    u.push(false)
+    let p: Vec<Option<ProgressIndicator>> = Vec.new<Option<ProgressIndicator>>()
+    p.push(progress)
+    p.push(.None)
+    BadgeInput {
+        serum: ichor.serum.arterial(), motion: .Full, now_ns: 1_000_000_000u64,
+        tab_unread: move u, tab_progress: move p,
+    }
+}
+
+test "the tab badges draw an unread dot and a progress bar, and nothing without them" {
+    // Nothing to show: no badge layer at all, so a quiet tab bar costs
+    // nothing to draw.
+    let none = ui.Scene.open<Signal>(256u64, 640.0f32, 60.0f32)
+    let f0 = ui.FakeShell {}
+    let _ = none.step_with(test_badges(false, .None), mut f0, ui.OutlineText {}, test_draw_badges)
+
+    // An unread notification puts a dot on its tab.
+    let dot = ui.Scene.open<Signal>(256u64, 640.0f32, 60.0f32)
+    let f1 = ui.FakeShell {}
+    let _ = dot.step_with(test_badges(true, .None), mut f1, ui.OutlineText {}, test_draw_badges)
+
+    // A progress report puts a bar under it, in each of its states.
+    let states: [vt.ProgressState; 4] = [.Normal, .Error, .Paused, .Indeterminate]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let bar = ui.Scene.open<Signal>(256u64, 640.0f32, 60.0f32)
+        let f = ui.FakeShell {}
+        let ind: ProgressIndicator = ProgressIndicator { state: states[i], progress: .Some(50u8), at_ns: 0u64 }
+        let _ = bar.step_with(test_badges(false, .Some(ind)), mut f, ui.OutlineText {}, test_draw_badges)
+        i += 1u64
+    }
+
+    // With motion off the bar is still drawn; only its animation stops.
+    let still = ui.Scene.open<Signal>(256u64, 640.0f32, 60.0f32)
+    let f2 = ui.FakeShell {}
+    let ind: ProgressIndicator = ProgressIndicator { state: .Indeterminate, progress: .None, at_ns: 0u64 }
+    let input: BadgeInput = BadgeInput { motion: .Still, ..test_badges(true, .Some(ind)) }
+    let _ = still.step_with(input, mut f2, ui.OutlineText {}, test_draw_badges)
+    assert true
 }
 

@@ -234,6 +234,27 @@ test "elide_width shortens to columns, not bytes, and marks what it dropped" {
 }
 
 
+
+/// Everything the confirmation panel draws from.
+///
+/// The panel used to take the whole `Body`, which meant it could not be drawn
+/// in a test: a view exists only inside `ui.Scene.step_with`, whose app type
+/// must be `Discard`, and a `Body` holds a linear PTY guard. It never needed
+/// one — these eight values are all it read — and taking them directly makes
+/// both the dependency and the test honest.
+pub struct PanelInput {
+    pub confirm: Confirm,
+    pub serum: ichor.serum.Serum,
+    pub motion: ichor.marrow.Motion,
+    pub now_ns: u64,
+    pub window_w: f32,
+    /// Height left for the panel once the vein bar has taken its share.
+    pub room: f32,
+    /// Label of the tab a `.Tab` question would close, or `""`.
+    pub tab_label: str,
+}
+
+
 namespace ichor.heart
 
 /// Stable ids of every vein a close of `intent` would take with it.
@@ -636,22 +657,38 @@ priv fn confirm_tab_label(b: Body) -> str {
 /// Draw the pending close confirmation over the terminal: a scrim in the
 /// serum's recessed chrome, then a panel in its own colours. Keyboard first —
 /// the hint line names the two keys — with buttons for the pointer.
+/// Gather what the panel needs from the body and draw it.
 priv fn draw_confirm(b: Body, mut v: ui.View<Signal>) {
     if !b.confirm.open { return }
+    draw_confirm_panel(ichor.confirm.PanelInput {
+        confirm: b.confirm,
+        serum: b.serum.clone(),
+        motion: b.marrow.motion,
+        now_ns: b.now_ns,
+        window_w: b.window_w,
+        room: b.window_h - b.vein_bar_height(),
+        tab_label: confirm_tab_label(b),
+    }, mut v)
+}
 
-    let fg_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.fg)
-    let buffy_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.buffy)
-    let venous_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.venous)
-    let deep_ui: ui.Color = ichor.perfuse.rgb_to_ui(b.serum.packed_deep)
+/// Draw the pending close confirmation over the terminal: a scrim in the
+/// serum's recessed chrome, then a panel in its own colours. Keyboard first --
+/// the hint line names the two keys -- with buttons for the pointer.
+priv fn draw_confirm_panel(p: ichor.confirm.PanelInput, mut v: ui.View<Signal>) {
+    if !p.confirm.open { return }
+
+    let fg_ui: ui.Color = ichor.perfuse.rgb_to_ui(p.serum.fg)
+    let buffy_ui: ui.Color = ichor.perfuse.rgb_to_ui(p.serum.buffy)
+    let venous_ui: ui.Color = ichor.perfuse.rgb_to_ui(p.serum.venous)
+    let deep_ui: ui.Color = ichor.perfuse.rgb_to_ui(p.serum.packed_deep)
     let hover_ui: ui.Color = ui.Color.mix_srgb(venous_ui, fg_ui, 0.18f32)
-    let alpha: f32 = b.confirm.alpha(b.now_ns, b.marrow.motion)
+    let alpha: f32 = p.confirm.alpha(p.now_ns, p.motion)
 
     // The window goes down to 240x160, where the roomy panel does not fit and a
     // question whose buttons are off the bottom is no question at all. Below
     // that the panel tightens up and drops the hint line, since the buttons say
     // the same thing and the keys keep working either way.
-    let room: f32 = b.window_h - b.vein_bar_height()
-    let compact: bool = room < ichor.confirm.COMPACT_HEIGHT
+    let compact: bool = p.room < ichor.confirm.COMPACT_HEIGHT
     let pad_x: f32 = if compact { 10.0f32 } else { 20.0f32 }
     let pad_y: f32 = if compact { 8.0f32 } else { 18.0f32 }
     let gap: f32 = if compact { 4.0f32 } else { 8.0f32 }
@@ -708,16 +745,16 @@ priv fn draw_confirm(b: Body, mut v: ui.View<Signal>) {
         v.col("center", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
             v.col("panel", ui.Box {
                 style: panel_style, w: .Hug, h: .Hug, gap,
-                max_w: std.f32.min(420.0f32, std.f32.max(120.0f32, b.window_w - 16.0f32)),
+                max_w: std.f32.min(420.0f32, std.f32.max(120.0f32, p.window_w - 16.0f32)),
             }) { mut v =>
-                v.text("title", b.confirm.title(confirm_tab_label(b)), title_style)
-                v.text("detail", b.confirm.detail(), detail_style)
-                let seq: u64 = b.confirm.seq
+                v.text("title", p.confirm.title(p.tab_label), title_style)
+                v.text("detail", p.confirm.detail(), detail_style)
+                let seq: u64 = p.confirm.seq
                 v.row_at("actions", seq, ui.Box { w: .Fill, h: .Hug, gap: 8.0f32, justify: .End, align: .Center }) { mut v =>
                     v.button_styled("cancel", "Cancel", cancel_style, Signal.CancelClose(seq))
-                    v.button_styled("confirm", b.confirm.verb(), confirm_style, Signal.ConfirmClose(seq))
+                    v.button_styled("confirm", p.confirm.verb(), confirm_style, Signal.ConfirmClose(seq))
                 }
-                if !compact { v.text("hint", b.confirm.hint(), hint_style) }
+                if !compact { v.text("hint", p.confirm.hint(), hint_style) }
             }
         }
     }
@@ -1056,10 +1093,76 @@ test "a pane exiting under an open question moves the question rather than stran
     }
 }
 
-// `draw_confirm` is not reachable from a test. It needs both a `Body` and a
-// `ui.View`, and the only way to get a view is inside `ui.Scene.step_with`,
-// whose app type must be `Discard` -- which `Body` is not, because a pane
-// holds a linear PTY guard. The panel's own geometry and text are covered
-// through `ichor.confirm` above, which is where the decisions are; what is
-// left here is the call that hands them to a view.
+priv fn test_panel(intent: ichor.confirm.Intent, busy: u64, room: f32) -> ichor.confirm.PanelInput {
+    ichor.confirm.PanelInput {
+        confirm: ichor.confirm.Confirm { open: true, intent, busy, opened_ns: 0u64, seq: 1u64 },
+        serum: ichor.serum.arterial(),
+        motion: .Still,
+        now_ns: 1_000_000_000u64,
+        window_w: 640.0f32,
+        room,
+        tab_label: "a tab",
+    }
+}
+
+priv fn test_draw_pane_panel(p: ichor.confirm.PanelInput, mut v: ui.View<Signal>) {
+    draw_confirm_panel(p, mut v)
+}
+
+test "the confirmation panel draws for every intent, and nothing when closed" {
+    // Now reachable: the panel takes what it needs rather than a whole
+    // `Body`, so it can be driven through a headless scene.
+    let shut: ichor.confirm.PanelInput = ichor.confirm.PanelInput {
+        confirm: ichor.confirm.Confirm {},
+        serum: ichor.serum.arterial(),
+        motion: .Still,
+        now_ns: 0u64,
+        window_w: 640.0f32,
+        room: 400.0f32,
+        tab_label: "",
+    }
+    let closed = ui.Scene.open<Signal>(256u64, 640.0f32, 400.0f32)
+    let f0 = ui.FakeShell {}
+    let _ = closed.step_with(shut, mut f0, ui.OutlineText {}, test_draw_pane_panel)
+    let empty: u64 = closed.node_count()
+
+    // A pane question draws a panel.
+    let pane = ui.Scene.open<Signal>(256u64, 640.0f32, 400.0f32)
+    let f1 = ui.FakeShell {}
+    let _ = pane.step_with(test_panel(.Pane(1u64), 1u64, 400.0f32), mut f1, ui.OutlineText {}, test_draw_pane_panel)
+    assert pane.node_count() > empty
+
+    // So do the other two intents.
+    let tab = ui.Scene.open<Signal>(256u64, 640.0f32, 400.0f32)
+    let f2 = ui.FakeShell {}
+    let _ = tab.step_with(test_panel(.Tab(1u64), 2u64, 400.0f32), mut f2, ui.OutlineText {}, test_draw_pane_panel)
+    assert tab.node_count() > empty
+
+    let win = ui.Scene.open<Signal>(256u64, 640.0f32, 400.0f32)
+    let f3 = ui.FakeShell {}
+    let _ = win.step_with(test_panel(.Window, 3u64, 400.0f32), mut f3, ui.OutlineText {}, test_draw_pane_panel)
+    assert win.node_count() > empty
+
+    // The compact layout, below the height the roomy panel needs. It drops
+    // the hint line, so it draws fewer nodes than the roomy one -- a
+    // question whose buttons are off the bottom is no question at all.
+    let roomy = ui.Scene.open<Signal>(256u64, 640.0f32, 400.0f32)
+    let f4 = ui.FakeShell {}
+    let _ = roomy.step_with(test_panel(.Pane(1u64), 1u64, ichor.confirm.COMPACT_HEIGHT + 50.0f32), mut f4, ui.OutlineText {}, test_draw_pane_panel)
+    let tight = ui.Scene.open<Signal>(256u64, 640.0f32, 400.0f32)
+    let f5 = ui.FakeShell {}
+    let _ = tight.step_with(test_panel(.Pane(1u64), 1u64, ichor.confirm.COMPACT_HEIGHT - 50.0f32), mut f5, ui.OutlineText {}, test_draw_pane_panel)
+    assert tight.node_count() < roomy.node_count()
+    assert tight.node_count() > empty
+
+    // And the smallest window the panel supports, where the buttons have
+    // the least room to stay on screen.
+    let smallest = ui.Scene.open<Signal>(256u64, 240.0f32, 160.0f32)
+    let f6 = ui.FakeShell {}
+    let narrow: ichor.confirm.PanelInput = ichor.confirm.PanelInput {
+        window_w: 240.0f32, room: 130.0f32, ..test_panel(.Window, 1u64, 130.0f32)
+    }
+    let _ = smallest.step_with(narrow, mut f6, ui.OutlineText {}, test_draw_pane_panel)
+    assert smallest.node_count() > 0u64
+}
 

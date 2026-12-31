@@ -455,19 +455,36 @@ changes.
 
 ### Cannot be reached from a test (15)
 
-**Needs a window.** `ichor.main`, `ichor.launch`, `ichor.quick.install`,
+**Needs a window.** `ui.WindowHost` is an `extern service` bound to C symbols,
+not a Blood service a test layer can stand in for, and implementing one would
+mean the raw FFI this package does not allow. `ui.FakeShell` is a headless
+*backend*, which the scene tests use, but it is not a host. So: `ichor.main`,
+`ichor.launch`, `ichor.quick.install`,
 `ichor.heart.run`, `step_runner_turn`, `sync_host_font_metrics`,
 `sync_host_images`, `flush_host_clipboard`, and the `ImageCache` window
 methods `release_all_window`, `flush_releases_window`, `sync_vein_window`.
 Each needs `ui.WindowHost`, and `ui` publishes no headless or fake host, so
 nothing can drive them where the suite runs.
 
-**Needs a `ui.View` and a `Body` at once.** `draw_confirm`, `draw_hud`,
-`draw_vein_bar`, `draw_tab_badges`, `draw_new_vein`. A view exists only inside
+**Needs a `ui.View` and a `Body` at once.** A view exists only inside
 `ui.Scene.step_with`, whose app type must be `Discard` — and `Body` is not,
-because a pane holds a linear PTY guard. The checker refuses it. The paint pass
-proper *is* covered this way, in `perfuse_paint.blood`, because it takes a view
-and a terminal rather than a view and a `Body`.
+because a pane holds a linear PTY guard. The checker refuses it.
+
+This turned out to be ichor's coupling rather than a `ui` limitation, and three
+of the five were fixed by removing it. The confirmation panel read seven values
+from the `Body`, the telemetry pill three and the tab badges five — none of
+them panes or PTYs — so each now takes a small plain-data input
+(`PanelInput`, `HudInput`, `BadgeInput`) and is drawn in a headless scene by a
+test. The thin function that gathers those values from the `Body` is what is
+left uncovered, and it is now field reads and nothing else.
+
+`draw_vein_bar` and `draw_new_vein` were not split. The first reaches into the
+layout and the notice, the second into the panes themselves to spawn a vein, so
+neither is the same small gather; splitting them would be a larger change than
+the testability is worth today.
+
+The paint pass proper *is* covered the same way, in `perfuse_paint.blood`,
+because it always took a view and a terminal rather than a view and a `Body`.
 
 `resolve_placement_anchor` is a third kind: reachable in principle, but calling
 it means building a `vt.KittyPlacement`, whose `Absolute` anchor carries a
