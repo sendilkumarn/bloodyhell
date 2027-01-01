@@ -81,6 +81,12 @@ stdenv.mkDerivation {
         runHook postInstall
       '';
 
+  # libwgpu_native.so loads libvulkan.so.1 via dlopen; autoPatchelfHook only adds
+  # runtimeDependencies to executables, so give the library its own RUNPATH entry.
+  postFixup = lib.optionalString stdenv.hostPlatform.isLinux ''
+    patchelf --add-rpath "${lib.makeLibraryPath [ vulkan-loader ]}" "$out/lib/libwgpu_native.so"
+  '';
+
   meta = with lib; {
     description = "A native, GPU-accelerated terminal emulator written in Blood";
     homepage = "https://github.com/sendilkumarn/ichor";
