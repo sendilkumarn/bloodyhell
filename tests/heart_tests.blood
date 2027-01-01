@@ -1912,7 +1912,18 @@ test "live marrow reload applies serum, hex color overrides, font size, and cust
         assert parsed.marrow.color_bg == .Some(vt.Rgb { r: 0x10u8, g: 0x20u8, b: 0x30u8 })
         assert parsed.marrow.color_cursor == .Some(vt.Rgb { r: 0xFFu8, g: 0x00u8, b: 0xAAu8 })
 
+        b.marrow.tmux_path = "/usr/bin/tmux"
+        b.marrow.tmux_socket = "ichor-work"
+        b.marrow.shell = "/bin/zsh"
+        b.marrow.shell_integration_dir = "/state/shell"
+        b.marrow.shell_orig_zdotdir = "/home/me/dotfiles"
+        b.marrow.shell_orig_xdg_data_dirs = "/opt/share"
+        b.marrow.save_session = true
         b.reload_marrow(move parsed.marrow)
+        assert b.marrow.tmux_socket == "ichor-work" && b.marrow.tmux_path == "/usr/bin/tmux"
+        assert b.marrow.shell_integration_dir == "/state/shell" && b.marrow.shell == "/bin/zsh"
+        assert b.marrow.shell_orig_zdotdir == "/home/me/dotfiles"
+        assert b.marrow.shell_orig_xdg_data_dirs == "/opt/share" && b.marrow.save_session
         assert b.font_size == 18.0f32
         assert b.serum.name == "plasma"
         assert b.serum.bg == vt.Rgb { r: 0x10u8, g: 0x20u8, b: 0x30u8 }

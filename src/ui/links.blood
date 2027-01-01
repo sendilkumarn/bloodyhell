@@ -40,6 +40,9 @@ pub fn col_span_of_byte_span(line: str, span: Span) -> (u64, u64) {
 /// True when `url` begins with a scheme we are willing to open, and has
 /// something after it.
 pub fn is_openable(url: str) -> bool {
+    for c in url.chars() {
+        if c < 32u32 || (c >= 127u32 && c <= 159u32) { return false }
+    }
     scheme_len_at(url, 0u64) > 0u64 && url.len() > scheme_len_at(url, 0u64)
 }
 
@@ -290,6 +293,8 @@ test "scheme_len_at reports the length of each openable scheme and nothing else"
 }
 
 test "is_openable needs a scheme and something after it" {
+    assert !is_openable("https://example.org/\nother")
+    assert !is_openable("https://example.org/\u{009b}")
     assert is_openable("http://a")
     assert is_openable("mailto:a@b")
     // A scheme with nothing behind it opens nothing useful and is refused.
@@ -568,19 +573,41 @@ priv fn open_link_at(mut b: Body, x: f32, y: f32) -> bool {
 /// is one argument, so a URL holding `;` or `$(…)` is a URL. The scheme was
 /// checked when the link was found and is checked again here, because this is
 /// the last place that can refuse it.
-priv fn flush_pending_open(mut b: Body) needs { std.sys.Process, std.sys.Stdio } {
+priv fn flush_pending_open(mut b: Body, mut openers: Vec<std.sys.IoChild>) needs { std.sys.Process, std.sys.Stdio } {
     let taken: Option<str> = move b.pending_open
     b.pending_open = .None
     let .Some(url) = move taken else { return }
     let .Some((program, arg)) = ichor.links.open_command(url) else { return }
     let cmd: std.sys.Command = std.sys.command(program)
     std.sys.arg(mut cmd, arg)
-    // A desktop opener answers in milliseconds; the budget is only so that one
-    // that does not cannot hold the frame.
-    std.sys.timeout(mut cmd, 2_000_000_000u64)
-    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if done.is_none() {
-        std.sys.Stdio.eprintln("ichor: could not open $url")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: false, reset_sigpipe: true, detached: true,
+    }
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(child) => openers.push(move child),
+        .Err(_) => { std.sys.Stdio.eprintln("ichor: could not start desktop opener") },
+    }
+}
+
+priv fn reap_openers(mut openers: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    let pending = std.mem.replace(mut openers, Vec.new<std.sys.IoChild>())
+    pending.drain_with() { move child =>
+        match try child.try_wait() {
+            .Ok(.None) => openers.push(move child),
+            .Ok(.Some(_)) => { let _ = try child.close_exit() },
+            .Err(_) => child.abort(),
+        }
+    }
+}
+
+priv fn release_openers(move openers: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    openers.drain_with() { move child =>
+        let detached = child.detach()
+        match move detached {
+            .Ok(_) => {},
+            .Err(e) => { let std.sys.IoDetachError { child: remaining, .. } = move e; remaining.abort() },
+        }
     }
 }
 
@@ -685,22 +712,24 @@ test "flush_pending_open consumes the staged link so one click opens once" {
         let m: ichor.marrow.Marrow = ichor.marrow.Marrow { shell: "/bin/cat", motion: .Still }
         let b: Body = Body.new(m, ichor.serum.arterial(), ichor.circulation.Origin {})?
 
+        let openers = Vec.new<std.sys.IoChild>()
+        defer release_openers(move openers)
         // Nothing staged: flushing is a no-op rather than an error.
         assert b.pending_open.is_none()
-        flush_pending_open(mut b)
+        flush_pending_open(mut b, mut openers)
         assert b.pending_open.is_none()
 
         // A staged link is taken, and taken exactly once. Were it left behind,
         // every later frame would open the browser again.
         b.pending_open = .Some("https://example.test/page")
-        flush_pending_open(mut b)
+        flush_pending_open(mut b, mut openers)
         assert b.pending_open.is_none()
-        flush_pending_open(mut b)
+        flush_pending_open(mut b, mut openers)
         assert b.pending_open.is_none()
 
         // A staged value with no openable scheme is dropped, not handed over.
         b.pending_open = .Some("file:///etc/passwd")
-        flush_pending_open(mut b)
+        flush_pending_open(mut b, mut openers)
         assert b.pending_open.is_none()
 
         b.clamp_all()

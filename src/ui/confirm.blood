@@ -43,11 +43,8 @@ pub enum Intent {
 ///   where the other sees.
 /// - **The alternate screen is active**, which a full-screen program such as
 ///   `vim`, `less` or `htop` switches to and a shell at its prompt never does.
-///   This is all there is to go on with no shell integration at all.
 ///
-/// Nothing else counts. ichor cannot see the process table from inside the
-/// emulator, so a pane on the primary screen with no shell integration is taken
-/// to be idle: it would rather close quietly than ask on every close.
+/// The window runner also checks the foreground process group before closing.
 pub fn work_to_lose(t: vt.Terminal, command_running: bool) -> bool {
     // A pane on the alternate screen is work whatever its marks say, and the
     // screen it is not on keeps whatever region it was left in: a `C` emitted
@@ -65,6 +62,7 @@ pub struct Confirm {
     pub intent: Intent = .Window,
     /// How many panes in the closing scope are running something. Never zero
     /// while `open`: with nothing to lose the close does not ask at all.
+    pub foreground: bool = false,
     pub busy: u64 = 0u64,
     /// `Body.now_ns` when the question went up, for the fade.
     pub opened_ns: u64 = 0u64,
@@ -330,7 +328,7 @@ priv fn Body.busy_pane_count(b: Body, intent: ichor.confirm.Intent) -> u64 {
 priv fn refresh_confirm_busy(mut b: Body) {
     if !b.confirm.open { return }
     let busy: u64 = b.busy_pane_count(b.confirm.intent)
-    if busy != b.confirm.busy {
+    if busy != b.confirm.busy && !b.confirm.foreground {
         b.confirm.busy = busy
         b.needs_redraw = true
     }
@@ -347,6 +345,18 @@ priv fn swallow_while_open(mut b: Body, mut cmds: ui.Cmds<Signal>) -> bool {
     if !b.confirm.open { return false }
     cmds.focus(terminal_view_id())
     true
+}
+
+// ps exposes the terminal foreground group on both macOS and Linux.
+// A missing or unreadable group cannot establish that closing is safe.
+priv fn foreground_job(pid: u32) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    for arg in ["-p", "$pid", "-o", "pgid=", "-o", "tpgid="] { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 100000000u64)
+    let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = move output else { return true }
+    let fields = std.text.split_whitespace(out.stdout)
+    fields.len() != 2u64 || fields[0] != fields[1]
 }
 
 /// Begin closing `intent`: put the question up when `confirm_on_close` is on and
@@ -369,6 +379,27 @@ priv fn request_close(
     let _ = b.pump_all(mut cmds)
     let target: ichor.confirm.Intent = resolve_intent(b, intent, was)
     let busy: u64 = if takes_work_with_it(b, target) { b.busy_pane_count(target) } else { 0u64 }
+    if b.windowed && b.marrow.confirm_on_close && takes_work_with_it(b, target) {
+        b.pending_close = .Some(target)
+        return
+    }
+    finish_close_request(mut b, target, busy, mut cmds)
+}
+
+priv fn check_foreground(mut b: Body, target: ichor.confirm.Intent, mut cmds: ui.Cmds<Signal>)
+    needs { std.sys.Process, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let busy = b.busy_pane_count(target)
+    for idx in close_scope(b, target) {
+        if b.vein_has_work(idx) { continue }
+        if b.panes[idx].vein.child_pid() is .Some(pid) {
+            if foreground_job(pid) { busy += 1u64 }
+        }
+    }
+    finish_close_request(mut b, target, busy, mut cmds)
+}
+
+priv fn finish_close_request(mut b: Body, target: ichor.confirm.Intent, busy: u64,
+    mut cmds: ui.Cmds<Signal>) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if !b.marrow.confirm_on_close || busy == 0u64 {
         b.confirm = ichor.confirm.Confirm {}
         apply_close(mut b, target, mut cmds)
@@ -379,6 +410,7 @@ priv fn request_close(
         open: true,
         intent: target,
         busy,
+        foreground: busy > b.busy_pane_count(target),
         opened_ns: b.now_ns,
         seq: b.next_confirm_seq,
     }
@@ -1166,3 +1198,24 @@ test "the confirmation panel draws for every intent, and nothing when closed" {
     assert smallest.node_count() > 0u64
 }
 
+
+test "a foreground job is detected without shell prompt integration" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let m = ichor.marrow.Marrow { shell: "/bin/sh", shell_integration: false }
+        let grid = vt.GridSize { rows: 24u64, cols: 80u64 }
+        let v = ichor.circulation.spawn_tab(m, grid, "/tmp", 1u64, false)?
+        defer { let _ = v.close() }
+        let pid = v.child_pid() ?? 0u32
+        assert pid > 0u32
+        let _ = v.pump_within(std.time.millis(250i64))
+        assert !foreground_job(pid)
+        let _ = v.write(b"sleep 5\r")
+        let tries = 0u64
+        while tries < 40u64 && !foreground_job(pid) {
+            std.time.sleep(std.time.millis(10i64))
+            tries += 1u64
+        }
+        assert foreground_job(pid)
+        let _ = v.write(b"\x03exit\r")
+    }
+}

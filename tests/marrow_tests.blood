@@ -291,7 +291,7 @@ test "the serums the README tabulates are exactly the serums the code ships" {
     assert ichor.serum.DEFAULT_SERUM_NAME == "arterial"
     assert Marrow.default().serum == ichor.serum.DEFAULT_SERUM_NAME
     // Every default the marrow table prints.
-    assert Marrow.default().font_family == "Menlo"
+    assert Marrow.default().font_family == (if std.os.target_os() == 0u8 { "monospace" } else { "Menlo" })
     assert Marrow.default().window_padding == 12.0f32
     assert Marrow.default().clipboard_write == DEFAULT_CLIPBOARD_WRITE
     assert DEFAULT_CLIPBOARD_WRITE.name() == "focused"

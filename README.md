@@ -136,13 +136,18 @@ Ichor reads a `key = value` file (`marrow`) from the first location present:
 2. `$XDG_CONFIG_HOME/ichor/marrow`
 3. `$HOME/.config/ichor/marrow`
 
-Unknown keys are collected as warnings rather than refused, so a marrow written
-for a newer build still boots. Reload live with **`Cmd+Shift+,`**.
+Ichor shows a configuration diagnostic in the window and logs details to stderr.
+An invalid `clipboard_write` value denies writes at startup. Reload with
+**`Cmd+Shift+,`**. Errors and warnings leave the running configuration intact.
+Restart to change the shell, shell integration, tmux backend or session saving.
+
+Without an explicit shell, Ichor tries `$SHELL`, the account’s login shell and
+finally `/bin/sh`. The default font is Menlo on macOS and monospace on Linux.
 
 ```ini
 # Appearance
 serum = arterial              # arterial | venous | plasma | oxide
-font_family = Menlo
+# font_family = Menlo
 # font_symbols = Cascadia Code NF   # family for powerline / Nerd Font glyphs
 font_size = 14
 window_padding = 12
@@ -176,6 +181,9 @@ shell_integration = true      # auto-inject OSC 133 + OSC 7 for zsh/bash/fish
 # Custom keybinding overrides (highest precedence)
 # bind = cmd+shift+r = reload_marrow
 ```
+
+Ichor saves enabled sessions every 30 seconds and on normal exit. If a snapshot
+is unreadable, Ichor leaves it untouched and disables saving for that run.
 
 Session recovery needs a plain interactive shell: leave `shell_args` empty or
 set it to `-l`, otherwise Ichor says so and opens an independent shell.
@@ -231,7 +239,7 @@ environment:
 
 exit codes:
   0  clean exit
-  1  failed to spawn the initial shell vein
+  1  invalid arguments or startup failure
   2  failed to open the native desktop window
 ```
 
@@ -431,8 +439,7 @@ Private-use glyphs (powerline, Nerd Fonts) need `font_symbols` set to a family
 that has them; there is no general per-glyph fallback, because `ui` exposes no
 way to ask whether a family covers a code point.
 
-`ichor` is tested at 444 tests with every source file covered; the functions a
-test cannot reach, and why, are listed in [KNOWN-ISSUES.md](KNOWN-ISSUES.md#10-what-is-not-covered-by-a-test-and-why).
+Run `blood test` for the current test count. Coverage limits are listed in [KNOWN-ISSUES.md](KNOWN-ISSUES.md#10-what-is-not-covered-by-a-test-and-why).
 
 `ichor` is an experimental project under active development. Use at your own
 risk.
