@@ -52,7 +52,6 @@ jobs:
           test -n "$icd"
           echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
           echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
-          echo "VK_LOADER_DEBUG=error" >> "$GITHUB_ENV"
       - name: Launch installed terminal
         run: |
           case ${{ matrix.format }} in
