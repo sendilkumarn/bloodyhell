@@ -222,6 +222,7 @@ pub struct Body {
     /// does not do.
     priv pending_open: Option<str> = .None,
     /// Openable link currently underlined under Cmd+hover, if any.
+    priv hover_url: Option<str> = .None,
     pub hovered_link: Option<ichor.links.LinkHover> = .None,
     /// Last pointer cursor pushed to the host window, so unchanged frames skip `set_cursor`.
     priv last_cursor: ui.PointerCursor = .Default,
@@ -242,6 +243,11 @@ pub struct Body {
     /// Resolved marrow config file path for live reload (`Cmd+Shift+,`).
     pub marrow_path: str = "",
     /// Set by `Reflex.ReloadMarrow` and flushed by the `run` loop.
+    pub session_writable: bool = true,
+    pub startup_warning: str = "",
+    priv closing: Vec<pty.Pty> = Vec.new<pty.Pty>(),
+    priv pending_close: Option<ichor.confirm.Intent> = .None,
+    priv windowed: bool = false,
     priv pending_reload: bool = false,
 }
 
@@ -275,21 +281,13 @@ pub fn Body.new(
     move body
 }
 
-priv fn snapshot(b: Body) -> ichor.circulation.Snapshot needs { std.sys.Process } {
+priv fn snapshot(b: Body) -> ichor.circulation.Snapshot {
     let tabs: Vec<ichor.circulation.Tab> = Vec.new<ichor.circulation.Tab>()
     let i: u64 = 0u64
     while i < b.panes.len() {
-        let cwd: str = ichor.circulation.local_directory(b.panes[i].cwd)
+        let cwd: str = b.origin.local_path(b.panes[i].cwd)
         if cwd.is_empty() { cwd = b.origin.start_directory("") }
-        let text: str = if !b.marrow.tmux_path.is_empty() {
-            let id: u64 = b.panes[i].id
-            let pane_args: [str; 5] = ["display-message", "-p", "-t", "=vein-$id:", "#{pane_current_path}"]
-            if ichor.circulation.query(b.marrow, pane_args) is .Some(path) {
-                cwd = ichor.circulation.tmux_directory(path, cwd)
-            }
-            let capture: [str; 6] = ["capture-pane", "-p", "-S", "-500", "-t", "=vein-$id:"]
-            if b.marrow.save_session { ichor.circulation.query(b.marrow, capture) ?? "" } else { "" }
-        } else if !b.marrow.save_session || b.panes[i].vein.terminal.is_alt_screen() {
+        let text: str = if !b.marrow.tmux_path.is_empty() || !b.marrow.save_session || b.panes[i].vein.terminal.is_alt_screen() {
             ""
         } else {
             b.panes[i].vein.terminal.format_plain(500u64)
@@ -301,6 +299,26 @@ priv fn snapshot(b: Body) -> ichor.circulation.Snapshot needs { std.sys.Process 
         version: 1u64, active: b.active_vein, tabs: move tabs,
         ids: b.pane_ids(), layout: b.layout.save(b.pane_ids()),
     }
+}
+
+// Only owned snapshot data crosses the worker boundary. A slow tmux socket
+// or filesystem must not hold up keyboard input or the next frame.
+priv fn write_snapshot(dir: str, m: ichor.marrow.Marrow, move snap: ichor.circulation.Snapshot)
+    needs { std.sys.Process, std.os.Libc, std.sys.Stdio } {
+    if !m.tmux_path.is_empty() {
+        for i in 0u64..snap.ids.len() {
+            let id = snap.ids[i]
+            let args: [str; 5] = ["display-message", "-p", "-t", "=vein-$id:", "#{pane_current_path}"]
+            let .Some(path) = ichor.circulation.query(m, args) else { return }
+            snap.tabs[i].cwd = ichor.circulation.tmux_directory(path, snap.tabs[i].cwd)
+            if m.save_session {
+                let capture: [str; 6] = ["capture-pane", "-p", "-S", "-500", "-t", "=vein-$id:"]
+                let .Some(text) = ichor.circulation.query(m, capture) else { return }
+                snap.tabs[i].text = move text
+            }
+        }
+    }
+    ichor.circulation.save(dir, snap)
 }
 
 pub fn restore(
@@ -342,7 +360,9 @@ pub fn restore(
     }
     let body: Body = Body.from_veins(move veins, m, ser)
     body.origin = origin.clone()
-    body.next_vein_id = ids[ids.len() - 1u64] + 1u64
+    for id in ids {
+        if id >= body.next_vein_id { body.next_vein_id = id + 1u64 }
+    }
     // The panes were built in the order the snapshot listed them, so the ids
     // and directories it carried belong to them one for one.
     for i in 0u64..body.panes.len() {
@@ -993,6 +1013,9 @@ pub fn Body.pump_all(
 
 /// Text of the notice currently worth showing, if any.
 pub fn Body.notice_text(b: Body) -> Option<str> {
+    if b.hovered_link.is_some() && b.hover_url is .Some(url) {
+        return .Some(ichor.confirm.elide_width(url, NOTIFY_MAX_WIDTH))
+    }
     let .Some(n) = b.notice else {
         return .None
     }
@@ -1084,7 +1107,8 @@ priv fn report_write(
 
 /// Consume `Body` and cleanly clamp every live vein's PTY.
 pub fn Body.clamp_all(move b: Body) needs { pty.PtySys, std.os.Libc } {
-    let Body { panes, .. } = move b
+    let Body { panes, closing, .. } = move b
+    closing.drain_with() { move child => let _ = child.close() }
     panes.drain_with() { move p =>
         let _ = p.vein.close()
     }
@@ -1400,7 +1424,9 @@ pub fn on(
             } else {
                 .None
             }
-            if next_hover != b.hovered_link {
+            let url: Option<str> = if next_hover.is_some() { link_at_point(b, x, y) } else { .None }
+            if next_hover != b.hovered_link || url != b.hover_url {
+                b.hover_url = move url
                 b.hovered_link = next_hover
                 b.needs_redraw = true
             }
@@ -1510,16 +1536,7 @@ priv fn flush_pending_stops(mut b: Body) needs { std.sys.Process, std.sys.Stdio 
     }
 }
 
-/// Run the windowed ichor desktop application via `ui.app.Runner`.
-/// Returns `0` on clean exit and `2` if the desktop window failed to open.
-pub fn run(
-    move body: Body,
-    session_dir: str,
-) -> u8 needs { std.sys.Fs, std.sys.Process, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    let r: ui.app.Runner<ui.app.Main, Signal> = ui.app.Runner.open<ui.app.Main, Signal>()
-    defer r.close()
-
-    let b: Body = move body
+priv fn register_fonts(mut r: ui.app.Runner<ui.app.Main, Signal>, b: Body) needs { ui.WindowHost } {
     let faces: ichor.perfuse.FontFaces = b.font_faces()
     if faces.regular == ichor.perfuse.FACE_TERM_REGULAR {
         r.font(ichor.perfuse.FACE_TERM_REGULAR, b.marrow.font_family, 0u8)
@@ -1531,9 +1548,27 @@ pub fn run(
         // boxes either way. `marrow` says so where the setting is documented.
         r.font(ichor.perfuse.FACE_TERM_SYMBOLS, b.marrow.font_symbols, 0u8)
     }
+}
+
+/// Run the windowed ichor desktop application via `ui.app.Runner`.
+/// Returns `0` on clean exit and `2` if the desktop window failed to open.
+pub fn run(
+    move body: Body,
+    session_dir: str,
+) -> u8 needs { std.sys.Threads, std.sys.Fs, std.sys.Process, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let r: ui.app.Runner<ui.app.Main, Signal> = ui.app.Runner.open<ui.app.Main, Signal>()
+    defer r.close()
+
+    let b: Body = move body
+    b.windowed = true
+    register_fonts(mut r, b)
 
     let opened: bool = false
     let exit_code: u8 = 0u8
+    let openers = Vec.new<std.sys.IoChild>()
+    let workers = Vec.new<std.sys.Thread<pty.ExitStatus>>()
+    let saves = Vec.new<std.sys.Thread<()>>()
+    let next_save: u64 = 0u64
     let next_activation_check = 0u64
 
     while !b.should_quit {
@@ -1543,6 +1578,20 @@ pub fn run(
             b.stats.record_frame(std.perf.now_ns().wrapping_sub(frame_t0))
         }
 
+        let pending = std.mem.replace(mut b.closing, Vec.new<pty.Pty>())
+        pending.drain_with() { move child =>
+            match std.sys.Thread.spawn(move child, { move p => p.close() }) {
+                .Ok(worker) => workers.push(move worker),
+                .Err(err) => { let _ = err.arg.close() },
+            }
+        }
+        let count = workers.len()
+        while count > 0u64 {
+            count -= 1u64
+            if workers[count].is_finished() {
+                match try workers.remove(count) { .Ok(worker) => { let _ = worker.join() }, .Err(_) => {} }
+            }
+        }
         flush_pending_stops(mut b)
 
         if !opened {
@@ -1552,6 +1601,7 @@ pub fn run(
             }
             if r.is_open(ui.app.MAIN) {
                 opened = true
+                if !b.startup_warning.is_empty() { notify(mut b, b.startup_warning.clone()) }
                 if b.quick {
                     let _ = r.with_window(ui.app.MAIN) { mut win => ichor.quick.install(mut win) }
                 }
@@ -1560,6 +1610,23 @@ pub fn run(
 
         if !keep_going || b.should_quit {
             break
+        }
+
+        if opened && b.session_writable && !session_dir.is_empty() && b.now_ns >= next_save {
+            if !saves.is_empty() && saves[0].is_finished() {
+                match try saves.pop() { .Ok(done) => done.join(), .Err(_) => {} }
+            }
+            if next_save != 0u64 && saves.is_empty() {
+                let data = (session_dir.clone(), b.marrow.clone(), snapshot(b))
+                match std.sys.Thread.spawn(move data, { move item =>
+                    let (dir, m, snap) = move item
+                    write_snapshot(dir, m, move snap)
+                }) {
+                    .Ok(job) => { saves.push(move job) },
+                    .Err(_) => { notify(mut b, "could not start session save") },
+                }
+            }
+            next_save = b.now_ns + 30000000000u64
         }
 
         if opened && !session_dir.is_empty() && !b.workspace.is_empty() {
@@ -1591,12 +1658,18 @@ pub fn run(
         sync_host_images(mut r, mut b)
 
         // Hand any link the user clicked to the desktop.
-        flush_pending_open(mut b)
+        if !openers.is_empty() { reap_openers(mut openers) }
+        flush_pending_open(mut b, mut openers)
 
         // Live-reload marrow config if requested via Cmd+Shift+,.
         if b.pending_reload {
             b.pending_reload = false
+            let family = b.marrow.font_family.clone()
+            let symbols = b.marrow.font_symbols.clone()
             flush_pending_reload(mut b)
+            if family != b.marrow.font_family || symbols != b.marrow.font_symbols {
+                register_fonts(mut r, b)
+            }
         }
 
         // Sync host mouse pointer cursor (link hover hand or OSC 22 shape).
@@ -1620,9 +1693,12 @@ pub fn run(
         }
     }
 
-    if opened && !session_dir.is_empty() {
-        ichor.circulation.save(session_dir, snapshot(b))
+    saves.drain_with() { move job => job.join() }
+    if opened && b.session_writable && !session_dir.is_empty() {
+        write_snapshot(session_dir, b.marrow, snapshot(b))
     }
+    release_openers(move openers)
+    workers.drain_with() { move worker => let _ = worker.join() }
     b.clamp_all()
     exit_code
 }
@@ -1630,7 +1706,7 @@ pub fn run(
 priv fn step_runner_turn(
     mut r: ui.app.Runner<ui.app.Main, Signal>,
     mut b: Body,
-) -> bool needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+) -> bool needs { std.sys.Process, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if r.should_exit() {
         return false
     }
@@ -1725,6 +1801,10 @@ priv fn step_runner_turn(
                 if !(msg is .Pump) || !pumped {
                     if msg is .Pump { pumped = true }
                     on(mut b, move msg, mut sink)
+                    if b.pending_close is .Some(target) {
+                        b.pending_close = .None
+                        check_foreground(mut b, target, mut sink)
+                    }
                 }
                 pump = r.end_on_any(slot, move sink)
             },
@@ -2484,10 +2564,22 @@ pub fn Body.reload_marrow(mut b: Body, move next: ichor.marrow.Marrow) needs { p
     let layout_changed: bool = next.font_size != b.marrow.font_size
         || next.window_padding != b.marrow.window_padding
         || next.font_family != b.marrow.font_family
+        || next.font_symbols != b.marrow.font_symbols
     b.bindings = ichor.pulse.bindings_for_marrow(next)
     b.font_size = next.font_size
     b.serum = move eff_ser
     b.palette = next_pal.clone()
+    // A window owns one session backend and one anchored launch command.
+    // Replacing either would redirect pending closes or invalidate staged hooks.
+    next.tmux_path = b.marrow.tmux_path.clone()
+    next.tmux_socket = b.marrow.tmux_socket.clone()
+    next.save_session = b.marrow.save_session
+    next.shell = b.marrow.shell.clone()
+    next.shell_args = b.marrow.shell_args.clone()
+    next.shell_integration = b.marrow.shell_integration
+    next.shell_integration_dir = b.marrow.shell_integration_dir.clone()
+    next.shell_orig_zdotdir = b.marrow.shell_orig_zdotdir.clone()
+    next.shell_orig_xdg_data_dirs = b.marrow.shell_orig_xdg_data_dirs.clone()
     b.marrow = move next
     for i in 0u64..b.panes.len() {
         b.panes[i].vein.terminal.set_palette(next_pal.clone())
@@ -2519,6 +2611,15 @@ priv fn flush_pending_reload(mut b: Body) needs { std.sys.Fs, std.sys.Stdio, pty
     if !res.errors.is_empty() {
         let first = res.errors[0]
         notify(mut b, "marrow error line ${first.line}: ${first.detail}")
+        return
+    }
+    if !res.warnings.is_empty() {
+        let first = res.warnings[0]
+        notify(mut b, "marrow line ${first.line}: ${first.message}")
+        return
+    }
+    if ichor.serum.lookup(res.marrow.serum).is_none() {
+        notify(mut b, "marrow: unknown serum")
         return
     }
     b.reload_marrow(move res.marrow)
@@ -2574,7 +2675,11 @@ priv fn clamp_vein_at(
         let pane: Pane = b.panes.remove(idx)?
         if explicit && !b.marrow.tmux_path.is_empty() { b.pending_stops.push(pane.id) }
         b.image_cache.evict_vein(pane.id)
-        let _ = pane.vein.close()
+        if b.windowed {
+            if pane.vein.into_child() is .Some(child) { b.closing.push(move child) }
+        } else {
+            let _ = pane.vein.close()
+        }
     } catch {
         std.NotFound => {
             std.sys.Stdio.eprintln("ichor: failed to clamp vein $idx: pane index out of bounds")

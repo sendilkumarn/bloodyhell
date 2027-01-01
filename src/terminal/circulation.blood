@@ -21,6 +21,7 @@ pub struct Snapshot {
 /// when nothing better is known.
 @derive(Eq, Show)
 pub struct Origin {
+    pub hostname: str = "",
     /// The directory ichor itself was started in, or `""` when unknown.
     pub launch_dir: str = "",
     /// `$HOME`, or `""` when unset.
@@ -58,7 +59,7 @@ priv fn usable_start(path: str) -> bool {
 /// which is only reached when ichor knows nothing at all.
 pub fn Origin.start_directory(o: Origin, known: str) -> str {
     if o.inherit_only { return "" }
-    let k: str = local_directory(known)
+    let k: str = o.local_path(known)
     if usable_start(k) { return k }
     if usable_start(o.launch_dir) { return o.launch_dir.clone() }
     if usable_start(o.home) { return o.home.clone() }
@@ -72,7 +73,7 @@ pub fn Origin.start_directory(o: Origin, known: str) -> str {
 pub fn Origin.openable_start_directory(o: Origin, known: str) -> str
     needs { std.os.Libc } {
     if o.inherit_only { return "" }
-    let k: str = local_directory(known)
+    let k: str = o.local_path(known)
     if usable_start(k) && is_open_dir(k) { return k }
     if usable_start(o.launch_dir) && is_open_dir(o.launch_dir) { return o.launch_dir.clone() }
     if usable_start(o.home) && is_open_dir(o.home) { return o.home.clone() }
@@ -221,8 +222,16 @@ priv fn trimmed_relative(word: str) -> str {
 }
 
 pub fn local_directory(raw: str) -> str {
+    let origin = Origin {}
+    origin.local_path(raw)
+}
+
+pub fn Origin.local_path(o: Origin, raw: str) -> str {
     if raw.starts_with("/") && !raw.contains("\x00") { return raw.clone() }
-    let path: str = if raw.starts_with("file://localhost/") {
+    let prefix = "file://${o.hostname}/"
+    let path: str = if !o.hostname.is_empty() && raw.starts_with(prefix) {
+        raw[prefix.len() - 1u64..raw.len()].clone()
+    } else if raw.starts_with("file://localhost/") {
         raw[16..raw.len()].clone()
     } else if raw.starts_with("file:///") {
         raw[7..raw.len()].clone()
@@ -265,6 +274,9 @@ test "snapshot round trip preserves Unicode and restores inert text" {
     assert term.row_text(1u64).contains("λ")
     assert local_directory("file://localhost/tmp/some%20dir") == "/tmp/some dir"
     assert local_directory("file:///tmp") == "/tmp"
+    let origin = Origin { hostname: "laptop" }
+    assert origin.local_path("file://laptop/tmp/a%20b%25%23") == "/tmp/a b%#"
+    assert origin.local_path("file://laptop.example/tmp").is_empty()
     assert local_directory("file://remote/tmp").is_empty()
     assert local_directory("file:///tmp%00bad").is_empty()
 }
@@ -293,6 +305,11 @@ pub fn acquire(dir: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno
 }
 
 pub fn load(dir: str) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Stdio } {
+    let writable = true
+    load_checked(dir, mut writable)
+}
+
+pub fn load_checked(dir: str, mut writable: bool) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Stdio } {
     try {
         let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/session.json", MAX_BYTES)?
         let snap: Snapshot = std.json.decode_bytes<Snapshot>(data.view_of())?
@@ -302,10 +319,12 @@ pub fn load(dir: str) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("ichor: unsupported or invalid session snapshot")
     } catch {
         std.sys.IoError { kind, .. } => {
-            if !(kind is .NotFound) { std.sys.Stdio.eprintln("ichor: cannot read session ($kind)") }
+            if kind is .NotFound { return .None }
+            std.sys.Stdio.eprintln("ichor: cannot read session ($kind)")
         },
         std.json.Bad { .. } => { std.sys.Stdio.eprintln("ichor: invalid session JSON") },
     }
+    writable = false
     .None
 }
 
@@ -340,10 +359,32 @@ pub fn query(m: ichor.marrow.Marrow, args: [str]) -> Option<str> needs { std.sys
 }
 
 pub fn live_ids(m: ichor.marrow.Marrow) -> Vec<u64> needs { std.sys.Process } {
+    discover(m) ?? Vec.new<u64>()
+}
+
+pub fn discover(m: ichor.marrow.Marrow) -> Option<Vec<u64>> needs { std.sys.Process } {
     let ids: Vec<u64> = Vec.new<u64>()
-    if m.tmux_path.is_empty() { return ids }
+    if m.tmux_path.is_empty() { return .Some(ids) }
     let args: [str; 3] = ["list-sessions", "-F", "#{session_name}"]
-    if query(m, args) is .Some(names) {
+    let cmd = std.sys.command(m.tmux_path)
+    std.sys.arg(mut cmd, "-L")
+    std.sys.arg(mut cmd, m.tmux_socket)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 1500000000u64)
+    let names: str = try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout.clone()
+    } catch {
+        std.sys.Nonzero { output } => {
+            if !output.timed_out && (output.stderr.starts_with("no server running on ")
+                || (output.stderr.starts_with("error connecting to ") && output.stderr.contains("No such file or directory"))) {
+                return .Some(ids)
+            }
+            return .None
+        },
+        std.sys.IoError { .. } => { return .None },
+    }
+    if !names.is_empty() {
         for name in names.lines() {
             if name.starts_with("vein-") {
                 let id: u64 = std.num.parse_u64(name[5..name.len()]) ?? 0u64
@@ -352,7 +393,16 @@ pub fn live_ids(m: ichor.marrow.Marrow) -> Vec<u64> needs { std.sys.Process } {
         }
     }
     ids.sort_u64()
-    ids
+    .Some(ids)
+}
+
+/// Only reuse layout indices for an exact permutation of live sessions.
+pub fn order_live(mut live: Vec<u64>, saved: Option<Snapshot>) {
+    if saved is .Some(s) && s.ids.len() == s.tabs.len() && s.ids.len() == live.len() {
+        let sorted = s.ids.clone()
+        sorted.sort_u64()
+        if sorted == live { live = s.ids.clone() }
+    }
 }
 
 /// Match surviving shells by id. Layout indices require an exact match,
@@ -401,8 +451,17 @@ priv fn tmux_client_args(m: ichor.marrow.Marrow, id: u64, attach: bool) -> Vec<s
         // Multiple arguments force tmux to exec argv directly.
         args.push("/usr/bin/env")
         args.push("--")
+        let opts = pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16))
+        let child_args = ichor.shell_integration.apply_to_spawn(
+            m, mut opts, m.shell_orig_zdotdir, m.shell_orig_xdg_data_dirs)
+        if opts.env is .Overlay { set, .. } {
+            for pair in set {
+                let (key, value) = pair
+                args.push("$key=$value")
+            }
+        }
         args.push(m.shell.clone())
-        for arg in m.shell_args { args.push(arg.clone()) }
+        for arg in child_args { args.push(arg.clone()) }
     }
     args
 }
@@ -462,6 +521,16 @@ test "tmux reattaches to the same shell after its PTY client closes" {
             == "-L ichor-args -f /dev/null attach-session -t =vein-7"
         assert std.text.join(tmux_client_args(args_m, 7u64, false), " ")
             == "-L ichor-args -f /dev/null new-session -s vein-7 /usr/bin/env -- /bin/sh"
+
+        let login = args_m.clone()
+        login.shell = "/bin/bash"
+        login.shell_integration_dir = "/state/shell"
+        assert tmux_client_args(login, 7u64, false).contains("--rcfile")
+        login.shell_args.push("-l")
+        let login_args = tmux_client_args(login, 7u64, false)
+        assert login_args.contains("-l") && !login_args.contains("--rcfile")
+        assert login_args.contains("ICHOR_LOGIN_RC=/state/shell/bash/ichor.bashrc")
+        assert !tmux_client_args(login, 7u64, true).contains("-l")
 
         let .Some(bin) = move configured else { return }
         let pid: u32 = std.os.current_pid()

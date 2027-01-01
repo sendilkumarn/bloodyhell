@@ -191,6 +191,8 @@ test "Cmd+hover tracks link column span and sets Pointer cursor, while OSC 22 dr
         })
         assert b.effective_cursor() == .Pointer
 
+        assert b.notice_text() == .Some("https://example.test/ok")
+
         // Moving off the URL clears hover and restores default cursor.
         on(mut b, .PointerMove { x: off_x, y, mods: ui.Mods { cmd: true } }, mut cmds)
         assert b.hovered_link.is_none()

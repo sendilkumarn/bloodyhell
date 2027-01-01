@@ -40,7 +40,7 @@ runs:
         export DEBIAN_FRONTEND=noninteractive
         $sudo apt-get update -qq
         $sudo apt-get install -y --no-install-recommends \
-          clang lld tmux binutils libwayland-dev libxkbcommon-dev libxcb1-dev \
+          clang lld tmux procps fish zsh binutils libwayland-dev libxkbcommon-dev libxcb1-dev \
           libxcb-randr0-dev libharfbuzz-dev libfontconfig1-dev libfreetype-dev \
           libdbus-1-dev desktop-file-utils file unzip patchelf
 

@@ -176,7 +176,7 @@ pub struct Marrow {
 
 /// Build a `Marrow` populated with all defaults.
 pub fn Marrow.default() -> Marrow {
-    Marrow {}
+    if std.os.target_os() == 0u8 { Marrow { font_family: "monospace" } } else { Marrow {} }
 }
 
 /// Kind of syntax or value error encountered while parsing a marrow file.
@@ -242,7 +242,7 @@ pub fn parse(input: str) -> ParseResult {
 ///
 /// Every line is applied independently. A line that is malformed, names a key
 /// with an unusable value, or cannot be unquoted is skipped with a `ParseError`
-/// in the result; the setting it names keeps the value it had in `base`.
+/// in the result. Invalid clipboard permissions deny writes.
 pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
     let m: Marrow = move base
     let warnings: Vec<MarrowWarning> = Vec.new<MarrowWarning>()
@@ -288,6 +288,7 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
             NotFound => .None,
         }
         let .Some(pair) = move split else {
+            if normalize_key(trimmed).starts_with("clipboard") { m.clipboard_write = .Deny }
             errors.push(ParseError {
                 line: line_no,
                 key: "",
@@ -410,7 +411,7 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
             || norm_key == "transfusion_write" {
             match try setting_clipboard_write(val_raw, line_no, key_raw) {
                 .Ok(v) => { m.clipboard_write = v },
-                .Err(e) => { errors.push(e) },
+                .Err(e) => { m.clipboard_write = .Deny; errors.push(e) },
             }
         } else if norm_key == "bind" {
             match try setting_bind_override(val_raw, line_no, key_raw) {
@@ -443,6 +444,9 @@ pub fn parse_over(move base: Marrow, input: str) -> ParseResult {
                 .Err(e) => { errors.push(e) },
             }
         } else {
+            if norm_key.starts_with("clipboard") || norm_key.starts_with("osc52") {
+                m.clipboard_write = .Deny
+            }
             warnings.push(MarrowWarning {
                 line: line_no,
                 key: key_raw.clone(),
@@ -914,9 +918,7 @@ priv fn parse_clipboard_write(s: str, line: u64, key: str) -> ClipboardWrite fai
     let lower: str = std.text.ascii_lower_str(s).replace("-", "_")
     // `false` and `true` are accepted because the setting reads like a switch
     // and someone will write one. They land on the safe side and the permissive
-    // side respectively, rather than being rejected — a rejected line keeps the
-    // policy it already had, which is the wrong answer to a person who plainly
-    // meant to turn the thing off.
+    // side respectively. Unrecognized permissions deny writes.
     if lower == "deny" || lower == "never" || lower == "off" || lower == "false" || lower == "none" {
         .Deny
     } else if lower == "focused" || lower == "focused_only" || lower == "active" {
@@ -930,7 +932,7 @@ priv fn parse_clipboard_write(s: str, line: u64, key: str) -> ClipboardWrite fai
 
 test "marrow defaults" {
     let m: Marrow = Marrow.default()
-    assert m.font_family == "Menlo"
+    assert m.font_family == (if std.os.target_os() == 0u8 { "monospace" } else { "Menlo" })
     assert m.font_size == 14.0f32
     assert m.serum == "arterial"
     assert m.clot_lines == 10000u64
@@ -1014,16 +1016,15 @@ test "clipboard_write accepts every documented value, alias, and key spelling" {
     }
 }
 
-test "an unreadable clipboard_write keeps the policy it had" {
-    // A typo must not quietly open the clipboard up: the line is rejected and
-    // the setting keeps the value it already had, like every other setting.
+test "an unreadable clipboard_write fails closed" {
+    // A typo must not quietly open the clipboard up.
     let r: ParseResult = parse("clipboard_write = yes-please\nserum = oxide\n")
     assert r.errors.len() == 1u64
     assert r.errors[0].line == 1u64
     assert r.errors[0].key == "clipboard_write"
     assert r.errors[0].kind == .InvalidValue
     assert r.errors[0].detail == "expected clipboard_write (deny, focused, allow)"
-    assert r.marrow.clipboard_write == DEFAULT_CLIPBOARD_WRITE
+    assert r.marrow.clipboard_write == .Deny
     // The rest of the file still applies.
     assert r.marrow.serum == "oxide"
 
@@ -1036,7 +1037,7 @@ test "an unreadable clipboard_write keeps the policy it had" {
     // An empty value is a value error, not an accidental `Allow`.
     let empty: ParseResult = parse("clipboard_write =\n")
     assert empty.errors.len() == 1u64
-    assert empty.marrow.clipboard_write == DEFAULT_CLIPBOARD_WRITE
+    assert empty.marrow.clipboard_write == .Deny
 }
 
 test "parse empty and comment-only marrow yields defaults" {

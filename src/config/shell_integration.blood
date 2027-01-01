@@ -74,17 +74,118 @@ pub fn zsh_zshenv_script() -> str {
 /// Zsh `.zshrc` shim: restore ZDOTDIR, source user's `.zshrc`, and register
 /// OSC 133 (A/C/D) + OSC 7 precmd/preexec hooks.
 pub fn zsh_zshrc_script() -> str {
-    "# ichor shell integration shim (zshrc)\nif [[ -n \"$${ICHOR_ORIG_ZDOTDIR:-}\" ]]; then\n  export ZDOTDIR=\"$$ICHOR_ORIG_ZDOTDIR\"\n  unset ICHOR_ORIG_ZDOTDIR\nelse\n  unset ZDOTDIR\nfi\n_ichor_user_zdot=\"$${ZDOTDIR:-$$HOME}\"\n[[ -f \"$$_ichor_user_zdot/.zshrc\" ]] && builtin source \"$$_ichor_user_zdot/.zshrc\"\nunset _ichor_user_zdot\nif [[ -z \"$${_ICHOR_SHELL_INTEGRATION:-}\" ]]; then\n  _ICHOR_SHELL_INTEGRATION=1\n  _ichor_precmd() {\n    local ec=$$?\n    if [[ -n \"$${_ichor_cmd_running:-}\" ]]; then\n      builtin printf '\\e]133;D;%d\\a' \"$$ec\"\n      _ichor_cmd_running=\n    fi\n    builtin printf '\\e]7;file://%s%s\\a' \"$${HOST:-localhost}\" \"$$PWD\"\n    builtin printf '\\e]133;A\\a'\n  }\n  _ichor_preexec() {\n    _ichor_cmd_running=1\n    builtin printf '\\e]133;C\\a'\n  }\n  autoload -Uz add-zsh-hook\n  add-zsh-hook precmd _ichor_precmd\n  add-zsh-hook preexec _ichor_preexec\nfi\n"
+    "# ichor shell integration shim (zshrc)
+if [[ -n \"$${ICHOR_ORIG_ZDOTDIR:-}\" ]]; then
+  export ZDOTDIR=\"$$ICHOR_ORIG_ZDOTDIR\"
+  unset ICHOR_ORIG_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+_ichor_user_zdot=\"$${ZDOTDIR:-$$HOME}\"
+[[ -f \"$$_ichor_user_zdot/.zshrc\" ]] && builtin source \"$$_ichor_user_zdot/.zshrc\"
+unset _ichor_user_zdot
+if [[ -z \"$${_ICHOR_SHELL_INTEGRATION:-}\" ]]; then
+  _ICHOR_SHELL_INTEGRATION=1
+  _ichor_precmd() {
+    local ec=$$?
+    if [[ -n \"$${_ichor_cmd_running:-}\" ]]; then
+      builtin printf '\\e]133;D;%d\\a' \"$$ec\"
+      _ichor_cmd_running=
+    fi
+    emulate -L zsh
+    unsetopt multibyte
+    local LC_ALL=C i ch byte
+    builtin printf '\\e]7;file://'
+    for ((i=0; i<$${#PWD}; i++)); do
+      ch=$$PWD[i+1]
+      case \"$$ch\" in
+        [a-zA-Z0-9._~/-]) builtin printf '%s' \"$$ch\" ;;
+        *) builtin printf -v byte '%d' \"'$$ch\"; builtin printf '%%%02X' \"$$((byte & 255))\" ;;
+      esac
+    done
+    builtin printf '\\a\\e]133;A\\a'
+  }
+  _ichor_preexec() {
+    _ichor_cmd_running=1
+    builtin printf '\\e]133;C\\a'
+  }
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd _ichor_precmd
+  add-zsh-hook preexec _ichor_preexec
+fi
+"
 }
 
 /// Bash `--rcfile` shim: source user's `.bashrc` and register OSC 133 + OSC 7.
 pub fn bash_rc_script() -> str {
-    "# ichor shell integration shim (bash)\n[[ -f /etc/bash.bashrc ]] && source /etc/bash.bashrc\n[[ -f \"$${HOME}/.bashrc\" ]] && source \"$${HOME}/.bashrc\"\nif [[ -z \"$${_ICHOR_SHELL_INTEGRATION:-}\" ]]; then\n  _ICHOR_SHELL_INTEGRATION=1\n  _ichor_cmd_running=\n  _ichor_preexec() {\n    [[ -n \"$${COMP_LINE:-}\" ]] && return\n    [[ \"$$BASH_COMMAND\" == \"$$PROMPT_COMMAND\"* ]] && return\n    if [[ -z \"$$_ichor_cmd_running\" ]]; then\n      _ichor_cmd_running=1\n      printf '\\e]133;C\\a'\n    fi\n  }\n  _ichor_precmd() {\n    local ec=$$?\n    if [[ -n \"$$_ichor_cmd_running\" ]]; then\n      printf '\\e]133;D;%d\\a' \"$$ec\"\n      _ichor_cmd_running=\n    fi\n    printf '\\e]7;file://%s%s\\a' \"$${HOSTNAME:-localhost}\" \"$$PWD\"\n    printf '\\e]133;A\\a'\n  }\n  trap '_ichor_preexec' DEBUG\n  PROMPT_COMMAND=\"_ichor_precmd$${PROMPT_COMMAND:+; $$PROMPT_COMMAND}\"\nfi\n"
+    "# ichor shell integration shim (bash)
+if [[ -n $${ICHOR_LOGIN_RC:-} ]]; then
+  unset ICHOR_LOGIN_RC PROMPT_COMMAND
+else
+  [[ -f /etc/bash.bashrc ]] && source /etc/bash.bashrc
+  [[ -f \"$${HOME}/.bashrc\" ]] && source \"$${HOME}/.bashrc\"
+fi
+if [[ -z \"$${_ICHOR_SHELL_INTEGRATION:-}\" ]]; then
+  _ICHOR_SHELL_INTEGRATION=1
+  _ichor_cmd_running=
+  _ichor_preexec() {
+    [[ -n \"$${COMP_LINE:-}\" ]] && return
+    [[ \"$$BASH_COMMAND\" == _ichor_precmd || \"$$BASH_COMMAND\" == _ichor_ready ]] && return
+    [[ $${_ichor_in_prompt:-} ]] && return
+    if [[ -z \"$$_ichor_cmd_running\" ]]; then
+      _ichor_cmd_running=1
+      printf '\\e]133;C\\a'
+    fi
+  }
+  _ichor_precmd() {
+    local ec=$$?
+    _ichor_in_prompt=1
+    if [[ -n \"$$_ichor_cmd_running\" ]]; then
+      printf '\\e]133;D;%d\\a' \"$$ec\"
+      _ichor_cmd_running=
+    fi
+    local LC_ALL=C i ch byte
+    builtin printf '\\e]7;file://'
+    for ((i=0; i<$${#PWD}; i++)); do
+      ch=$${PWD:i:1}
+      case \"$$ch\" in
+        [a-zA-Z0-9._~/-]) builtin printf '%s' \"$$ch\" ;;
+        *) builtin printf -v byte '%d' \"'$$ch\"; builtin printf '%%%02X' \"$$((byte & 255))\" ;;
+      esac
+    done
+    builtin printf '\\a\\e]133;A\\a'
+    return \"$$ec\"
+  }
+  _ichor_ready() { _ichor_in_prompt=; }
+  _ichor_in_prompt=1
+  if [[ $$(declare -p PROMPT_COMMAND 2>/dev/null) == \"declare -a \"* ]]; then
+    PROMPT_COMMAND=(_ichor_precmd \"$${PROMPT_COMMAND[@]}\" _ichor_ready)
+  else
+    PROMPT_COMMAND=\"_ichor_precmd; $${PROMPT_COMMAND:+$$PROMPT_COMMAND
+}_ichor_ready\"
+  fi
+  if [[ -z $$(trap -p DEBUG) ]]; then
+    trap '_ichor_preexec' DEBUG
+  fi
+fi
+"
 }
 
 /// Fish `vendor_conf.d` shim: emit OSC 133 (A/C/D) + OSC 7 via fish events.
 pub fn fish_conf_script() -> str {
-    "# ichor shell integration shim (fish)\nstatus is-interactive; or exit\nfunction _ichor_prompt --on-event fish_prompt\n  printf '\\e]7;file://%s%s\\a' (hostname) \"$$PWD\"\n  printf '\\e]133;A\\a'\nend\nfunction _ichor_preexec --on-event fish_preexec\n  printf '\\e]133;C\\a'\nend\nfunction _ichor_postexec --on-event fish_postexec\n  printf '\\e]133;D;%d\\a' $$status\nend\n"
+    "# ichor shell integration shim (fish)
+status is-interactive; or return
+function _ichor_prompt --on-event fish_prompt
+  printf '\\e]7;file://%s\\a' (string escape --style=url -- \"$$PWD\" | string replace -ai '%2F' '/')
+  printf '\\e]133;A\\a'
+end
+function _ichor_preexec --on-event fish_preexec
+  printf '\\e]133;C\\a'
+end
+function _ichor_postexec --on-event fish_postexec
+  printf '\\e]133;D;%d\\a' $$status
+end
+"
 }
 
 /// Stage the embedded shell integration shims into `base_dir` for `kind`.
@@ -97,6 +198,9 @@ pub fn stage_for_kind(base_dir: str, kind: ShellKind) -> bool needs { std.sys.Fs
                 let dir: str = "$base_dir/zsh"
                 std.sys.Fs.make_dir_all(dir)?
                 std.sys.Fs.write("$dir/.zshenv", std.bytes.of_str(zsh_zshenv_script()))?
+                std.sys.Fs.write("$dir/.zprofile", std.bytes.of_str(
+                    "[[ ! -f \"$${ICHOR_ORIG_ZDOTDIR:-$$HOME}/.zprofile\" ]] || builtin source \"$${ICHOR_ORIG_ZDOTDIR:-$$HOME}/.zprofile\"\n"
+                ))?
                 std.sys.Fs.write("$dir/.zshrc", std.bytes.of_str(zsh_zshrc_script()))?
                 .Some(true)
             },
@@ -187,6 +291,12 @@ pub fn apply_to_spawn(
                 if a == "--rcfile" || a == "--init-file" {
                     return args
                 }
+            }
+            // Login bash ignores --rcfile. Bootstrap once after login profiles.
+            if args.contains("-l") || args.contains("--login") {
+                push_env(mut opts, "ICHOR_LOGIN_RC", "$base/bash/ichor.bashrc")
+                push_env(mut opts, "PROMPT_COMMAND", "source \"$$ICHOR_LOGIN_RC\"; _ichor_precmd; _ichor_ready")
+                return args
             }
             let out: Vec<str> = Vec.with_capacity<str>(args.len() + 2u64)
             out.push("--rcfile")
@@ -444,3 +554,37 @@ test "push_env adds to an overlay and turns an inherited environment into one" {
     }
 }
 
+
+test "staged shims encode the same UTF-8 working directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let dir = tmp.join("a % #λ")?
+        std.sys.Fs.make_dir_all(dir)?
+        for kind in [ShellKind.Bash, ShellKind.Zsh, ShellKind.Fish] {
+            let program = match kind {
+                .Bash => "/bin/bash",
+                .Zsh => "/bin/zsh",
+                .Fish => "/usr/bin/fish",
+            }
+            if !(std.os.exists(program)?) { continue }
+            assert stage_for_kind(root, kind)
+            let cmd = std.sys.command("/usr/bin/env")
+            for arg in ["-i", "HOME=$root", "PATH=/usr/bin:/bin", "TERM=xterm", program] {
+                std.sys.arg(mut cmd, arg)
+            }
+            let script = match kind {
+                .Bash => "source bash/ichor.bashrc && cd 'a % #λ' && _ichor_precmd",
+                .Zsh => "source zsh/.zshrc && cd 'a % #λ' && _ichor_precmd",
+                .Fish => "source fish/vendor_conf.d/ichor.fish; cd 'a % #λ'; _ichor_prompt",
+            }
+            if kind == .Fish { std.sys.arg(mut cmd, "-i") }
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, "cd ~; $script")
+            std.sys.timeout(mut cmd, 3000000000u64)
+            let out = std.sys.Process.run(cmd)?
+            assert out.stdout.contains("/a%20%25%20%23%CE%BB\x07")
+        }
+    }
+}

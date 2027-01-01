@@ -13,6 +13,9 @@ test "snapshot loader rejects partial JSON, unsupported versions and impossible 
         let dir: str = tmp.path()
         let file: str = tmp.join("session.json")?
         std.sys.write_text(file, "{")?
+        let writable = true
+        assert load_checked(dir, mut writable).is_none()
+        assert !writable
         assert load(dir).is_none()
         let snap: Snapshot = example_snapshot()
         snap.version = 2u64
@@ -366,4 +369,29 @@ test "tmux directory reports preserve whitespace and fall back on missing paths"
     assert tmux_directory("/tmp/project\n\n", "/old") == "/tmp/project\n"
     assert tmux_directory("", "/old") == "/old"
     assert tmux_directory("relative\n", "/old") == "/old"
+}
+
+test "tmux recovery reuses saved order only for an exact permutation" {
+    let snap = example_snapshot()
+    snap.tabs.push(Tab { cwd: "/tmp/b", text: "" })
+    snap.ids.push(9u64)
+    snap.ids.push(2u64)
+    snap.layout = "split"
+    let live = Vec.new<u64>()
+    live.push(2u64)
+    live.push(9u64)
+    let saved: Option<Snapshot> = .Some(move snap)
+    order_live(mut live, saved)
+    assert live[0] == 9u64 && live[1] == 2u64
+    assert live_snapshot(live, saved).layout == "split"
+    live[0] = 1u64
+    order_live(mut live, saved)
+    assert live[0] == 1u64
+}
+
+test "failed tmux enumeration cannot authorize creating new sessions" {
+    provide { std.sys.Host } {
+        assert discover(ichor.marrow.Marrow { tmux_path: "/usr/bin/false" }).is_none()
+        assert discover(ichor.marrow.Marrow { tmux_path: "/not/installed" }).is_none()
+    }
 }

@@ -568,6 +568,17 @@ pub fn Vein.occlusion(v: Vein) -> Option<Occlusion> {
     v.occluded_by
 }
 
+/// Transfer the PTY to a close worker, releasing the terminal immediately.
+pub fn Vein.into_child(move v: Vein) -> Option<pty.Pty> {
+    let Vein { pty: child, .. } = move v
+    move child
+}
+
+pub fn Vein.child_pid(v: Vein) -> Option<u32> {
+    if v.pty is .Some(p) { return .Some(p.process_id().raw()) }
+    .None
+}
+
 /// Pollable OS handle for the PTY master if attached.
 pub fn Vein.wait_handle(v: Vein) -> Option<pty.WaitHandle> {
     match v.pty {
