@@ -43,6 +43,7 @@ jobs:
         run: |
           sudo apt-get install -y nix-bin
           sudo env NIX_REMOTE=local nix --extra-experimental-features 'nix-command flakes' build --no-write-lock-file ./packaging/nix
+          vk_loader=$(sudo env NIX_REMOTE=local nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --inputs-from ./packaging/nix nixpkgs#vulkan-loader)
           mesa_out=$(sudo env NIX_REMOTE=local nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --inputs-from ./packaging/nix nixpkgs#mesa)
           icd=$(find "$mesa_out" -name 'lvp_icd*.json' -print -quit)
           if [ -z "$icd" ]; then
@@ -50,12 +51,11 @@ jobs:
             icd=$(find "$mesa_out" -name 'lvp_icd*.json' -print -quit)
           fi
           test -n "$icd"
-          cat "$icd"
-          readelf -d ./result/lib/libwgpu_native.so | grep -E 'NEEDED|RUNPATH|RPATH'
           echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
           echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$mesa_out/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$vk_loader/lib:$mesa_out/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
           echo "VK_LOADER_DEBUG=warn,error" >> "$GITHUB_ENV"
+
       - name: Launch installed terminal
         run: |
           case ${{ matrix.format }} in
@@ -65,7 +65,7 @@ jobs:
           esac
           "${app[@]}" --version
           # shellcheck disable=SC2016
-          timeout 60 dbus-run-session -- xvfb-run -a bash -euc '
+          timeout 60 xvfb-run -a dbus-run-session -- bash -euc '
             "$@" &
             pid=$!
             trap "kill $pid 2>/dev/null || true" EXIT
