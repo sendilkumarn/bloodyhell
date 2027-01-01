@@ -51,10 +51,12 @@ jobs:
             icd=$(find "$mesa_out" -name 'lvp_icd*.json' -print -quit)
           fi
           test -n "$icd"
-          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
-          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$vk_loader/lib:$mesa_out/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          echo "VK_LOADER_DEBUG=warn,error" >> "$GITHUB_ENV"
+          {
+            echo "VK_DRIVER_FILES=$icd"
+            echo "VK_ICD_FILENAMES=$icd"
+            echo "LD_LIBRARY_PATH=$vk_loader/lib:$mesa_out/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            echo "VK_LOADER_DEBUG=warn,error"
+          } >> "$GITHUB_ENV"
 
       - name: Launch installed terminal
         run: |
