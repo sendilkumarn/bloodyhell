@@ -18,6 +18,10 @@
 #
 # The floor tracks the Ubuntu release the Linux artifacts are built in, which
 # the workflows name; raise both together.
+#
+# Every line goes to stderr, as in the other packaging scripts: dist.sh runs
+# appimage.sh with stdout redirected, and a check nobody can see passing is
+# not much of a check.
 set -eu
 
 ICHOR_GLIBC_FLOOR_DEFAULT=2.35
@@ -91,11 +95,11 @@ if [ "$checked" -eq 0 ]; then
     exit 1
 fi
 if [ -z "$worst" ]; then
-    echo "glibc-floor: $checked files checked, none reference glibc at all"
+    echo "glibc-floor: $checked files checked, none reference glibc at all" >&2
     exit 0
 fi
 
-echo "glibc-floor: $checked files checked; highest is GLIBC_$worst, from $worst_file"
+echo "glibc-floor: $checked files checked; highest is GLIBC_$worst, from $worst_file" >&2
 
 status=0
 if [ "$(printf '%s\n%s\n' "$worst" "$floor" | sort -V | tail -1)" != "$floor" ]; then
@@ -115,5 +119,5 @@ if [ -n "$relr" ]; then
     status=1
 fi
 
-[ "$status" -eq 0 ] && echo "glibc-floor: ok, at or below GLIBC_$floor"
+[ "$status" -eq 0 ] && echo "glibc-floor: ok, at or below GLIBC_$floor" >&2
 exit "$status"
