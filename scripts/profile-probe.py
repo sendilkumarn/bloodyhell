@@ -57,7 +57,9 @@ if set -q NESTED
     echo nested >> "$HOME/events"
 else
     function fish_prompt
-        if test "$XDG_DATA_DIRS" = "/usr/local/share:/usr/share"
+        # System vendor_conf.d entries (such as Ubuntu's snapd) may append to XDG_DATA_DIRS
+        # after ichor restores the original value.
+        if string match -q "/usr/local/share:/usr/share*" -- "$XDG_DATA_DIRS"; and not string match -q "*$XDG_STATE_HOME*" -- "$XDG_DATA_DIRS"; and not set -q ICHOR_ORIG_XDG_DATA_DIRS
             echo ok >> "$HOME/events"
         else
             echo "bad-xdg:$XDG_DATA_DIRS" >> "$HOME/events"
