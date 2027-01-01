@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2 - 2027-01-01
+
+- fix: build the Linux renderer in, and refuse a build without one (#74)
+
+
 ## 0.1.1 - 2027-01-01
 
 Everything from pull requests #13 to #70. One of these matters more than the
