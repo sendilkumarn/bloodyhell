@@ -25,6 +25,12 @@ runs:
     - name: Install Linux build and test dependencies
       if: runner.os == 'Linux' && inputs.deps == 'true'
       shell: bash
+      env:
+        # Only used where the distribution's own Clang is too old for Blood,
+        # which today means the ubuntu:22.04 container the release artifacts
+        # are built in. Any version from 16 up will do; this one is pinned so
+        # every such build uses the same compiler.
+        LLVM_VERSION: '18'
       run: |
         set -euo pipefail
         # A container job already runs as root and carries no sudo; a hosted
@@ -37,6 +43,41 @@ runs:
           clang lld tmux binutils libwayland-dev libxkbcommon-dev libxcb1-dev \
           libxcb-randr0-dev libharfbuzz-dev libfontconfig1-dev libfreetype-dev \
           libdbus-1-dev desktop-file-utils file
+
+        # Blood's backend emits opaque-pointer LLVM IR and refuses a Clang
+        # below 16. The Linux artifacts are built on the oldest Ubuntu LTS in
+        # standard support, for its glibc, and that release ships Clang 14 —
+        # so the old base gets a newer toolchain on top, which is the
+        # combination AppImage's own best practices call for. A hosted
+        # runner's Clang is already new enough and is left alone.
+        clang_major=0
+        if command -v clang >/dev/null 2>&1; then
+          clang_major=$(clang --version | sed -n '1s/.*version \([0-9][0-9]*\).*/\1/p')
+          [ -n "$clang_major" ] || clang_major=0
+        fi
+        if [ "$clang_major" -lt 16 ]; then
+          echo "Clang $clang_major is below 16; installing LLVM $LLVM_VERSION"
+          $sudo apt-get install -y --no-install-recommends gnupg
+          codename=$(. /etc/os-release && printf '%s' "$VERSION_CODENAME")
+          curl --fail --silent --show-error --location --retry 3 \
+            https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | $sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg]" \
+            "http://apt.llvm.org/$codename/" \
+            "llvm-toolchain-$codename-$LLVM_VERSION main" \
+            | $sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          $sudo apt-get update -qq
+          $sudo apt-get install -y --no-install-recommends \
+            "clang-$LLVM_VERSION" "lld-$LLVM_VERSION"
+          # The verify step below insists that clang resolve to /usr/bin/clang,
+          # so replace the symlinks there rather than putting LLVM's own bin
+          # directory ahead of /usr/bin on PATH.
+          for tool in clang clang++ lld ld.lld; do
+            $sudo ln -sf "/usr/bin/$tool-$LLVM_VERSION" "/usr/bin/$tool"
+          done
+        fi
+        clang --version
+        ld.lld --version
 
     - name: Install Blood
       id: install
