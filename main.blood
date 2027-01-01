@@ -2,7 +2,7 @@ namespace ichor
 
 /// Ichor's released version. `scripts/lib.sh` refuses to package a tree where
 /// this and `package.blood`'s `version` disagree, so bump the two together.
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 /// One screen of usage, printed by `--help`.
 priv const USAGE: str = "ichor $VERSION \u{2014} a terminal emulator written in Blood
