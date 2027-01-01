@@ -282,6 +282,20 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          # gh clones over https and leaves the remote with no credential
+          # helper, so `git push` below asks for a username on a terminal that
+          # is not there:
+          #
+          #   fatal: could not read Username for 'https://github.com':
+          #   No such device or address
+          #
+          # actions/checkout does not cover this — the tap is a different
+          # repository, cloned here rather than checked out — so git has to be
+          # told to use the token gh is already authenticated with. Every
+          # release since 0.1.1 got as far as committing the formula and then
+          # failed on the push.
+          gh auth setup-git
+
           branch="ichor-$version"
           git checkout -b "$branch"
           mkdir -p Formula
