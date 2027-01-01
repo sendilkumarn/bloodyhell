@@ -70,6 +70,10 @@ class Ichor < Formula
       bin.install_symlink prefix/"Ichor.app/Contents/MacOS/ichor"
     else
       bin.install "ichor"
+      # The renderer, without which ichor does not start at all: its rpath
+      # names \$ORIGIN/../lib, which from bin/ is this lib/. Dropping it here
+      # is how a Homebrew install ends up with a binary that cannot even load.
+      lib.install "lib/libwgpu_native.so"
       pkgshare.install "ichor-icon.png", "DEPENDENCIES.txt"
       (share/"applications").install "ichor.desktop"
     end
@@ -89,10 +93,17 @@ class Ichor < Formula
       EOS
     else
       <<~EOS
-        Ichor links the host's windowing and text libraries. On Debian or
-        Ubuntu:
+        Ichor links the host's windowing and text libraries, and draws
+        through Vulkan. On Debian or Ubuntu:
           sudo apt install libwayland-client0 libxkbcommon0 libxcb1 \\\\
-            libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6 libdbus-1-3
+            libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6 \\\\
+            libdbus-1-3 libvulkan1 mesa-vulkan-drivers
+
+        A Vulkan driver is required, not optional: the renderer asks for a
+        Vulkan adapter and nothing else, and without one Ichor reports
+          ui wgpu: no Vulkan graphics adapter
+        and exits. mesa-vulkan-drivers covers Intel and AMD, and llvmpipe for
+        software rendering.
 
         #{opt_pkgshare}/DEPENDENCIES.txt lists what this build actually links.
       EOS
@@ -100,6 +111,10 @@ class Ichor < Formula
   end
 
   test do
+    # --version cannot tell whether this build has a renderer — it answers
+    # perfectly well without one, which is how 0.1.0 and 0.1.1 shipped. It
+    # does prove the shared library resolves, since ichor will not load at all
+    # if libwgpu_native.so is missing or out of the rpath's reach.
     assert_match "ichor #{version}", shell_output("#{bin}/ichor --version")
     assert_match "usage: ichor", shell_output("#{bin}/ichor --help")
   end
