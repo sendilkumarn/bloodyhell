@@ -142,9 +142,18 @@ mark() { printf 'RESTORED-%s\n' 'TRANSCRIPT'; }
                     and "RESTORED-TRANSCRIPT" in tabs[0]["text"])
 
         wait_for("single-pane checkpoint with transcript", checkpoint, 65)
+    # The AppImage launcher can exit before the X server retires the old
+    # window. Wait before a new process can reuse the same X resource ID.
+    wait_for("old X window to disappear",
+             lambda: all(w.id != win.id for w in screen.root.query_tree().children))
     # The first process was terminated without a normal save on exit.
     with launch(binary, home, screen) as (_, proc):
         wait_for("recovered shell", lambda: lines("startups") == [str(home), str(target), str(target)])
+        # .bashrc logs a startup before readline is ready. Exercise the
+        # restored PTY first so EOF cannot race shell initialization.
+        command("record")
+        wait_for("responsive restored shell", lambda: len(lines("sizes")) == 3)
+        time.sleep(.35)
         xdo("key", "--delay", "100", "ctrl+d")
         if proc.wait(timeout=12) != 0:
             raise RuntimeError("Control-D did not exit cleanly")

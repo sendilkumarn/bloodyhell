@@ -7,6 +7,8 @@ launch command. New panes follow local working directories, including paths
 with spaces, percent signs and Unicode.
 
 - Use the user's shell by default and check foreground jobs before closing.
+- On Linux, Super+D opens a split and Ctrl+D reaches the shell. Load fish
+  integration from its vendor directory and restore the original data path.
 - Restore tmux layouts by session ID, checkpoint sessions every 30 seconds
   and leave unreadable snapshots untouched.
 - Show configuration diagnostics in the window, reload font faces and reject
