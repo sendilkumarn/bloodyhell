@@ -40,11 +40,15 @@ unless the rehearsal is run.
 
 ## What gets built
 
-| Runner | Platform | Artifacts |
-|---|---|---|
-| `macos-26` | `macos-arm64` | `.dmg`, `.zip` |
-| `ubuntu-24.04` | `linux-x86_64` | `.tar.gz`, `.AppImage` |
-| `ubuntu-24.04-arm` | `linux-arm64` | `.tar.gz`, `.AppImage` |
+| Runner | Build base | Platform | Artifacts |
+|---|---|---|---|
+| `macos-26` | the runner | `macos-arm64` | `.dmg`, `.zip` |
+| `ubuntu-24.04` | `ubuntu:22.04` container | `linux-x86_64` | `.tar.gz`, `.AppImage` |
+| `ubuntu-24.04-arm` | `ubuntu:22.04` container | `linux-arm64` | `.tar.gz`, `.AppImage` |
+
+The Linux artifacts are built inside a container of the oldest Ubuntu LTS still
+in standard support, not on the runner's own 24.04. See [the glibc
+floor](#the-glibc-floor) for why, and for when to raise it.
 
 GitHub's macOS arm64 runners are capacity constrained, and a job can fail
 without ever starting: *"The job was not acquired by Runner of type hosted even
@@ -132,7 +136,7 @@ at the matching tag. Commit the manifest, CI pin and lockfile together.
 
 | Workflow | When | Guards |
 |---|---|---|
-| `Test Ichor` | every change | check, test, and the Linux tarball and AppImage |
+| `Test Ichor` | every change | check, test, and the Linux tarball and AppImage packaged on the same old base as a release |
 | `Lint CI` | every change | actionlint over the workflows, shellcheck over the scripts |
 | `macOS packaging check` | Sundays 05:00 UTC, or on demand | `bundle.sh`, `codesign`, `hdiutil`, and the zip's single-root layout |
 | Dependabot | Sundays | pinned action SHAs |
@@ -172,6 +176,7 @@ store them, which is why its permissions are wider than `contents: write`.
 | `scripts/bundle.sh` | builds and ad-hoc signs `Ichor.app` |
 | `scripts/dmg.sh` | wraps the bundle in a drag-to-install disk image |
 | `scripts/appimage.sh` | builds the Linux AppImage with a pinned `appimagetool` |
+| `scripts/glibc-floor.sh` | refuses a build that asks the host for too new a glibc |
 | `scripts/dist.sh` | every artifact for the host platform, plus checksums |
 | `scripts/homebrew-formula.sh` | renders the formula from a published `SHA256SUMS.txt` |
 | `scripts/release-notes.sh` | writes the release body |
@@ -191,3 +196,48 @@ bundles only the direct dependencies that are safe to carry, such as
 `libxkbcommon` and `libdbus-1`. What the AppImage buys is one executable file,
 a desktop entry and an icon — not portability across distributions with no
 graphics stack.
+
+It is named `Ichor-<version>-<arch>.AppImage` while every other artifact is
+named `ichor-<version>-<platform>`, and the difference is deliberate. The
+[appimage.github.io](https://appimage.github.io) catalog tests the name: an
+AppImage must not carry `linux` in it, since they all are for Linux, and an
+all-lowercase name marks a command line tool — one whose desktop file sets
+`Terminal=true`, which Ichor's does not. Renaming it back breaks the catalog
+entry.
+
+## The glibc floor
+
+Ichor's Linux binaries are built inside a container of the oldest Ubuntu LTS
+release still in standard support, currently `ubuntu:22.04` (glibc 2.35), named
+in `ichor.yml` and `release.yml`.
+
+This is not a preference. A dynamically linked binary can only ask for the
+glibc it was linked against, and glibc is forward- but not backward-compatible:
+a binary built on 24.04 references `GLIBC_2.38` and refuses to start anywhere
+older, whatever the AppImage bundles, because `libc` itself has to come from
+the host. The catalog tests on that oldest LTS and a 24.04 build dies there
+before it opens a window. Bundling the C library with its loader would work
+too, but not for an AppImage that takes `libwayland`, `libGL` and the rest of
+the graphics stack from the host: those would then be loaded against two
+different `libc`s.
+
+A container rather than the `ubuntu-22.04` runner label, which GitHub
+[retires on 2027-04-17](https://github.com/actions/runner-images/issues/14254),
+with brownouts from March; the image stays pullable long after.
+
+`scripts/glibc-floor.sh` enforces this. `scripts/appimage.sh` runs it over the
+AppDir before packaging — on every build, in CI and locally alike — and it
+fails if any file references a glibc above the floor or carries
+`GLIBC_ABI_DT_RELR`. So a build base that drifts upward is caught there rather
+than by a user whose terminal will not open. Given a finished `.AppImage`
+instead of an AppDir it unpacks it and checks that, which is how to check one
+that has already been released. Its floor is a default in the script; raise it
+with the image.
+
+**When 22.04 leaves standard support (April 2027), raise the image to the next
+LTS**, so the floor keeps tracking what the catalog tests on rather than
+sinking below it. Nothing bumps it for you: Dependabot's `github-actions`
+ecosystem reads `uses:`, not `container.image`. It is named by tag rather than
+digest on purpose — what the build depends on is the Ubuntu series, and the tag
+is what keeps it on that series' latest patched build, exactly as the unpinned
+`apt-get install` in `setup-blood` does for everything else it needs.

@@ -55,8 +55,33 @@ jobs:
   package:
     name: Package (Linux x86_64)
     runs-on: ubuntu-24.04
+    # Packaged in the oldest Ubuntu LTS still in standard support rather than
+    # on the runner's own 24.04. A binary's glibc floor is the glibc it was
+    # linked against, and appimage.github.io tests AppImages on that oldest
+    # LTS: a 24.04 build asks it for GLIBC_2.38, which it does not have, and
+    # dies before it opens a window. A container, not the `ubuntu-22.04` runner
+    # label, because GitHub retires that label on 2027-04-17 while the image
+    # stays pullable. Raise this to the next LTS once 22.04 leaves standard
+    # support (April 2027), so the floor follows what the catalog tests on.
+    #
+    # A tag, not a digest, unlike every action pin here: what this depends on
+    # is the Ubuntu series, and the tag is how you stay on its latest patched
+    # build. The apt packages installed into it are unpinned for the same
+    # reason. Dependabot would not bump a digest here in any case — its
+    # github-actions ecosystem reads `uses:`, not `container.image`.
+    container: ubuntu:22.04
     timeout-minutes: 30
     steps:
+      # A bare Ubuntu image carries no git, and without one actions/checkout
+      # quietly falls back to a source tarball: no .git, and no dependency
+      # fetch that needs it. setup-blood installs the rest.
+      - name: Install git so actions/checkout can clone
+        run: |
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates curl git
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

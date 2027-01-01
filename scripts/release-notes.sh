@@ -51,9 +51,9 @@ Or take an artifact below. On Linux, mark the AppImage executable first
 | macOS (Apple silicon) | \`Ichor-$version-macos-arm64.dmg\` | drag to Applications |
 | macOS (Apple silicon) | \`ichor-$version-macos-arm64.zip\` | the app bundle and docs |
 | Linux x86_64 | \`ichor-$version-linux-x86_64.tar.gz\` | binary, uses the host's libraries |
-| Linux x86_64 | \`ichor-$version-linux-x86_64.AppImage\` | one file, desktop entry included |
+| Linux x86_64 | \`Ichor-$version-x86_64.AppImage\` | one file, desktop entry included |
 | Linux arm64 | \`ichor-$version-linux-arm64.tar.gz\` | binary, uses the host's libraries |
-| Linux arm64 | \`ichor-$version-linux-arm64.AppImage\` | one file, desktop entry included |
+| Linux arm64 | \`Ichor-$version-arm64.AppImage\` | one file, desktop entry included |
 
 There is no Intel Mac build. Blood publishes no \`macos-x86_64\` toolchain and
 \`blood build --target\` offers no such triple, so one cannot be produced from
