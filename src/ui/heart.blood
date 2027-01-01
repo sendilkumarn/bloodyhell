@@ -245,20 +245,21 @@ pub struct Body {
     priv pending_reload: bool = false,
 }
 
+/// The tab bar occupies space even before the first window resize.
+priv fn initial_grid(m: ichor.marrow.Marrow) -> vt.GridSize {
+    ichor.perfuse.derive_grid_size_with_chrome(
+        DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, m.window_padding,
+        VEIN_BAR_HEIGHT, ichor.perfuse.fallback_cell_metrics(m.font_size),
+    )
+}
+
 /// Construct initial organism state and draw the first terminal vein.
 pub fn Body.new(
     marrow: ichor.marrow.Marrow,
     serum: ichor.serum.Serum,
     origin: ichor.circulation.Origin,
 ) -> Body needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let font_size: f32 = marrow.font_size
-    let metrics: ichor.perfuse.CellMetrics = ichor.perfuse.fallback_cell_metrics(font_size)
-    let grid: vt.GridSize = ichor.perfuse.derive_grid_size(
-        DEFAULT_WINDOW_WIDTH,
-        DEFAULT_WINDOW_HEIGHT,
-        marrow.window_padding,
-        metrics,
-    )
+    let grid = initial_grid(marrow)
     // Remember where the shell was actually started, not where we hoped: a
     // snapshot taken before any OSC 7 report would otherwise save a directory
     // the shell was never in.
@@ -284,7 +285,7 @@ priv fn snapshot(b: Body) -> ichor.circulation.Snapshot needs { std.sys.Process 
             let id: u64 = b.panes[i].id
             let pane_args: [str; 5] = ["display-message", "-p", "-t", "=vein-$id:", "#{pane_current_path}"]
             if ichor.circulation.query(b.marrow, pane_args) is .Some(path) {
-                cwd = ichor.circulation.local_directory(path.trim())
+                cwd = ichor.circulation.tmux_directory(path, cwd)
             }
             let capture: [str; 6] = ["capture-pane", "-p", "-S", "-500", "-t", "=vein-$id:"]
             if b.marrow.save_session { ichor.circulation.query(b.marrow, capture) ?? "" } else { "" }
@@ -309,11 +310,7 @@ pub fn restore(
     live: [u64],
     origin: ichor.circulation.Origin,
 ) -> Body needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    let grid: vt.GridSize = ichor.perfuse.derive_grid_size_with_chrome(
-        DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, m.window_padding,
-        if saved.tabs.len() > 1u64 { VEIN_BAR_HEIGHT } else { 0.0f32 },
-        ichor.perfuse.fallback_cell_metrics(m.font_size),
-    )
+    let grid = initial_grid(m)
     let veins: Vec<ichor.vein.Vein> = Vec.new<ichor.vein.Vein>()
     let ids: Vec<u64> = Vec.new<u64>()
     let dirs: Vec<str> = Vec.new<str>()
@@ -469,7 +466,7 @@ pub fn Body.vein_title(b: Body, idx: u64) -> str {
     "Vein $num"
 }
 
-/// Height currently occupied by the vein bar (0 when 0 or 1 vein is active).
+/// Height reserved for the vein bar, including single-pane windows.
 pub fn Body.vein_bar_height(b: Body) -> f32 {
     VEIN_BAR_HEIGHT
 }
@@ -633,7 +630,7 @@ pub fn Body.has_active_bleed(b: Body) -> bool {
     if !b.marrow.motion.allows_effects() { return false }
     let tab = active_tab(b)
     for i in 0u64..b.panes.len() {
-        if b.panes[i].cache.has_active_bleed() && b.layout.tab(b.panes[i].id) == tab { return true }
+        if b.panes[i].cache.has_active_bleed() && b.layout.visible(tab, b.panes[i].id) { return true }
     }
     false
 }
@@ -669,7 +666,7 @@ pub fn Body.effective_cursor(b: Body) -> ui.PointerCursor {
 priv fn Body.has_running_kitty_animations(b: Body) -> bool {
     let tab = active_tab(b)
     for i in 0u64..b.panes.len() {
-        if b.layout.tab(b.panes[i].id) == tab
+        if b.layout.visible(tab, b.panes[i].id)
             && ichor.perfuse.has_running_kitty_animations(b.panes[i].vein.terminal)
         {
             return true
@@ -682,7 +679,7 @@ priv fn Body.has_running_kitty_animations(b: Body) -> bool {
 /// image playback) currently needs frame ticks.
 /// Always `false` when `marrow.motion == .Still`.
 pub fn Body.has_active_motion(b: Body) -> bool {
-    if b.marrow.motion.is_still() {
+    if !b.quick_visible || b.marrow.motion.is_still() {
         return false
     }
     if b.has_running_kitty_animations() {
@@ -711,7 +708,7 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
     if now_ns > b.now_ns {
         b.now_ns = now_ns
     }
-    if b.marrow.motion.is_still() {
+    if !b.quick_visible || b.marrow.motion.is_still() {
         return false
     }
 
@@ -719,7 +716,7 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
 
     let active_t = active_tab(b)
     for i in 0u64..b.panes.len() {
-        if b.layout.tab(b.panes[i].id) == active_t {
+        if b.layout.visible(active_t, b.panes[i].id) {
             if b.image_cache.advance_animations(b.panes[i].id, mut b.panes[i].vein.terminal, b.now_ns) {
                 changed = true
             }
@@ -765,7 +762,7 @@ pub fn Body.advance_motion(mut b: Body, now_ns: u64) -> bool {
         }
         let tab = active_tab(b)
         for i in 0u64..b.panes.len() {
-            if b.panes[i].cache.prune_bleed(b.now_ns) && b.layout.tab(b.panes[i].id) == tab { changed = true }
+            if b.layout.visible(tab, b.panes[i].id) && b.panes[i].cache.prune_bleed(b.now_ns) { changed = true }
         }
     }
 
@@ -810,8 +807,7 @@ priv fn append_vein(
     let prev_pos: f32 = b.clamp_position()
     let had_multiple: bool = b.panes.len() > 0u64
     let cache: ichor.perfuse.PerfusionCache = ichor.perfuse.PerfusionCache.new()
-    let pal: vt.Palette = v.terminal.palette.clone()
-    let _ = cache.sync_and_clear(mut v.terminal, pal, b.now_ns, b.marrow.motion.allows_effects())
+    let _ = cache.sync_live(mut v.terminal, b.now_ns, b.marrow.motion.allows_effects())
 
     let vid: u64 = b.next_vein_id
     b.next_vein_id += 1u64
@@ -874,6 +870,9 @@ pub fn Body.pump_all(
     }
 
     let drained: u64 = 0u64
+    // Share a soft five-millisecond read budget across the batch. Remaining
+    // readable descriptors wake the next turn without waiting for a timer.
+    let deadline = std.perf.now_ns() + 5_000_000u64
     while i < b.panes.len() {
         // Queued input before new output: the child is most likely to have room
         // right after it has read, and this is the cadence the PTY wakes us on.
@@ -883,12 +882,18 @@ pub fn Body.pump_all(
         }
         report_write(mut b, "input", flushed)
 
-        let n: u64 = b.panes[i].vein.pump()
+        // Divide the remaining time among unvisited panes. Quiet panes
+        // give their unused time to the next one.
+        let now = std.perf.now_ns()
+        let until = if now < deadline { now + (deadline - now) / (b.panes.len() - i) } else { deadline }
+        let (n, symptoms) = b.panes[i].vein.pump_batch(until)
         if n > 0u64 {
             any_bytes = true
+            if b.quick_visible && b.layout.visible(active_tab(b), b.panes[i].id) {
+                any_visual = true
+            }
         }
 
-        let symptoms: Vec<ichor.vein.Symptom> = b.panes[i].vein.drain()
         // `drain` answers the child's own queries. A refused reply leaves the
         // program that asked waiting, so say so rather than let it look like a
         // hang with no cause.
@@ -966,25 +971,6 @@ pub fn Body.pump_all(
             continue
         }
 
-        if i < b.panes.len() {
-            let pal: vt.Palette = b.panes[i].vein.terminal.palette.clone()
-            if b.panes[i].cache.sync_and_clear(
-                mut b.panes[i].vein.terminal,
-                pal,
-                b.now_ns,
-                b.marrow.motion.allows_effects(),
-            ) {
-                if i == b.active_vein || b.layout.tab(b.panes[i].id) == active_tab(b) {
-                    any_visual = true
-                }
-            }
-        }
-        if i == b.active_vein && i < b.panes.len() {
-            if b.image_cache.vein_needs_sync(b.panes[i].id, b.panes[i].vein.terminal) {
-                any_visual = true
-            }
-        }
-
         i += 1u64
     }
 
@@ -998,7 +984,8 @@ pub fn Body.pump_all(
         cmds.focus(terminal_view_id())
     }
 
-    if any_bytes || any_visual {
+    if sync_visible_caches(mut b) { any_visual = true }
+    if any_visual {
         b.needs_redraw = true
     }
     any_bytes || any_visual
@@ -1298,7 +1285,10 @@ pub fn on(
         .ToggleQuick => {
             if b.quick {
                 b.quick_visible = !b.quick_visible
-                if b.quick_visible { cmds.focus(terminal_view_id()) }
+                if b.quick_visible {
+                    let _ = sync_visible_caches(mut b)
+                    cmds.focus(terminal_view_id())
+                }
                 b.needs_redraw = true
             }
         },
@@ -1581,6 +1571,7 @@ pub fn run(
                 next_activation_check = b.now_ns + 150000000u64
                 if ichor.workspace.take_focus(session_dir) {
                     b.quick_visible = true
+                    let _ = sync_visible_caches(mut b)
                     b.needs_focus = true
                     b.needs_redraw = true
                     let _ = r.with_window(ui.app.MAIN) { mut win => win.set_visible(true) }
@@ -1646,6 +1637,9 @@ priv fn step_runner_turn(
     let clean: bool = false
     defer { if !clean { r.abort_turn() } }
 
+    // A single poll can report several ready descriptors and a timer.
+    // Each Pump drains every pane, so service that batch once.
+    let pumped = false
     let shell_retries: u8 = 0u8
     let shell_mode: u8 = 1u8
     let probe_slot: u64 = 0u64
@@ -1698,6 +1692,7 @@ priv fn step_runner_turn(
                 }
                 r.reconcile_wakes()
                 r.begin_post_route()
+                pumped = false
                 pump = r.poll_and_begin_route()
             },
             .Draw { slot } => {
@@ -1727,7 +1722,10 @@ priv fn step_runner_turn(
                     b.now_ns = host_ns
                 }
                 let sink: ui.Cmds<Signal> = r.begin_on_any(slot)
-                on(mut b, move msg, mut sink)
+                if !(msg is .Pump) || !pumped {
+                    if msg is .Pump { pumped = true }
+                    on(mut b, move msg, mut sink)
+                }
                 pump = r.end_on_any(slot, move sink)
             },
             .ShellChange { slot, info } => {
@@ -2493,13 +2491,7 @@ pub fn Body.reload_marrow(mut b: Body, move next: ichor.marrow.Marrow) needs { p
     b.marrow = move next
     for i in 0u64..b.panes.len() {
         b.panes[i].vein.terminal.set_palette(next_pal.clone())
-        let pal: vt.Palette = b.panes[i].vein.terminal.palette.clone()
-        let _ = b.panes[i].cache.sync_and_clear(
-            mut b.panes[i].vein.terminal,
-            pal,
-            b.now_ns,
-            b.marrow.motion.allows_effects(),
-        )
+        let _ = sync_pane_cache(mut b, i)
     }
     if layout_changed {
         b.metrics = ichor.perfuse.fallback_cell_metrics(b.font_size)
@@ -2617,7 +2609,7 @@ priv fn clamp_vein_at(
     if was_split {
         resize_all_veins(mut b)
     } else {
-        sync_active_cache(mut b)
+        let _ = sync_visible_caches(mut b)
     }
     b.needs_redraw = true
     cmds.focus(terminal_view_id())
@@ -2658,13 +2650,7 @@ priv fn resize_all_veins(mut b: Body) needs { pty.PtySys } {
             }
             b.panes[i].vein.resize_with_pixels(grid.rows, grid.cols, px)
             if i < b.panes.len() {
-                let pal: vt.Palette = b.panes[i].vein.terminal.palette.clone()
-                let _ = b.panes[i].cache.sync_and_clear(
-                    mut b.panes[i].vein.terminal,
-                    pal,
-                    b.now_ns,
-                    b.marrow.motion.allows_effects(),
-                )
+                let _ = sync_pane_cache(mut b, i)
             }
         }
     }
@@ -2697,21 +2683,34 @@ priv fn switch_active_vein(
     b.selecting = false
     b.pointer.reset()
     let _ = mark_tab_seen(mut b)
-    sync_active_cache(mut b)
+    let _ = sync_visible_caches(mut b)
     b.needs_redraw = true
     cmds.focus(terminal_view_id())
 }
 
+priv fn sync_pane_cache(mut b: Body, i: u64) -> bool {
+    b.panes[i].cache.sync_live(
+        mut b.panes[i].vein.terminal, b.now_ns, b.marrow.motion.allows_effects(),
+    )
+}
+
 priv fn sync_active_cache(mut b: Body) {
-    if b.active_vein < b.panes.len() {
-        let pal: vt.Palette = b.panes[b.active_vein].vein.terminal.palette.clone()
-        let _ = b.panes[b.active_vein].cache.sync_and_clear(
-            mut b.panes[b.active_vein].vein.terminal,
-            pal,
-            b.now_ns,
-            b.marrow.motion.allows_effects(),
-        )
+    if b.active_vein < b.panes.len() { let _ = sync_pane_cache(mut b, b.active_vein) }
+}
+
+/// Hidden terminals keep their dirty bits until their next reveal. A tab can
+/// contain multiple visible panes, including ones without keyboard focus.
+priv fn sync_visible_caches(mut b: Body) -> bool {
+    if !b.quick_visible { return false }
+    let tab = active_tab(b)
+    let changed = false
+    for i in 0u64..b.panes.len() {
+        if !b.layout.visible(tab, b.panes[i].id) { continue }
+        if sync_pane_cache(mut b, i) || b.image_cache.vein_needs_sync(b.panes[i].id, b.panes[i].vein.terminal) {
+            changed = true
+        }
     }
+    changed
 }
 
 priv fn handle_focus_change(mut b: Body, focused: bool) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
@@ -3288,11 +3287,13 @@ priv fn sync_host_images(
     if !r.is_open(ui.app.MAIN) {
         return
     }
+    let tab = active_tab(b)
     let any_work: bool = b.image_cache.has_pending_releases()
     if !any_work {
         let i: u64 = 0u64
         while i < b.panes.len() {
-            if b.image_cache.vein_needs_sync(b.panes[i].id, b.panes[i].vein.terminal) {
+            if b.quick_visible && b.layout.visible(tab, b.panes[i].id)
+                && b.image_cache.vein_needs_sync(b.panes[i].id, b.panes[i].vein.terminal) {
                 any_work = true
                 break
             }
@@ -3309,7 +3310,8 @@ priv fn sync_host_images(
         }
         let i: u64 = 0u64
         while i < b.panes.len() {
-            if b.image_cache.vein_needs_sync(b.panes[i].id, b.panes[i].vein.terminal) {
+            if b.quick_visible && b.layout.visible(tab, b.panes[i].id)
+                && b.image_cache.vein_needs_sync(b.panes[i].id, b.panes[i].vein.terminal) {
                 b.image_cache.sync_vein_window(b.panes[i].id, b.panes[i].vein.terminal, mut win)
             }
             i += 1u64

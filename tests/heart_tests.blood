@@ -1925,3 +1925,70 @@ test "live marrow reload applies serum, hex color overrides, font size, and cust
         b.clamp_all()
     }
 }
+
+test "fresh and restored single shells fit below the tab bar before any resize" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let m = ichor.marrow.Marrow { shell: "/bin/cat" }
+        let ser = ichor.serum.arterial()
+        let origin = ichor.circulation.Origin {}
+        let fresh = Body.new(m, ser, origin)?
+        assert fresh.panes[0].vein.terminal.size() == fresh.grid_size()
+        let saved = snapshot(fresh)
+        fresh.clamp_all()
+        let live = Vec.new<u64>()
+        let back = restore(m, ser, saved, live.view_of(), origin)?
+        assert back.panes[0].vein.terminal.size() == back.grid_size()
+        back.clamp_all()
+    }
+}
+
+test "hidden output defers row building until the tab or quick window returns" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let b = two_pane_body(.Full)
+        let cmds = ui.Cmds.new<Signal>()
+        let rev = b.panes[1].cache.frame_rev
+        b.needs_redraw = false
+        b.panes[1].vein.terminal.feed_str("background")
+        on(mut b, .Pump, mut cmds)
+        assert !b.needs_redraw
+        assert b.panes[1].cache.frame_rev == rev
+        assert b.panes[1].vein.terminal.has_dirty()
+        on(mut b, .SwitchVein(1u64), mut cmds)
+        assert b.panes[1].cache.row_runs[0].runs[0].text == "background"
+        assert !b.panes[1].vein.terminal.has_dirty()
+        b.quick = true
+        on(mut b, .ToggleQuick, mut cmds)
+        assert !b.has_active_motion()
+        b.panes[1].vein.terminal.feed_str("!")
+        on(mut b, .Pump, mut cmds)
+        assert b.panes[1].vein.terminal.has_dirty()
+        on(mut b, .ToggleQuick, mut cmds)
+        assert b.panes[1].cache.row_runs[0].runs[0].text == "background!"
+        b.clamp_all()
+    }
+}
+
+test "all visible split caches follow tab switches and zoom" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Stdio.Capture } {
+        let b = two_pane_body(.Still)
+        let cmds = ui.Cmds.new<Signal>()
+        let child = ichor.vein.Vein.new(vt.Terminal.new(4u64, 20u64), .None)
+        append_vein(mut b, move child, .Some(true))
+        on(mut b, .SwitchVein(1u64), mut cmds)
+        b.panes[0].vein.terminal.feed_str("left")
+        b.panes[2].vein.terminal.feed_str("right")
+        on(mut b, .Pump, mut cmds)
+        assert b.panes[0].vein.terminal.has_dirty() && b.panes[2].vein.terminal.has_dirty()
+        on(mut b, .SwitchVein(2u64), mut cmds)
+        assert b.panes[0].cache.row_runs[0].runs[0].text == "left"
+        assert b.panes[2].cache.row_runs[0].runs[0].text == "right"
+        b.layout.toggle(b.panes[2].id)
+        b.panes[0].vein.terminal.feed_str("!")
+        on(mut b, .Pump, mut cmds)
+        assert b.panes[0].vein.terminal.has_dirty()
+        b.layout.toggle(b.panes[2].id)
+        on(mut b, .Pump, mut cmds)
+        assert b.panes[0].cache.row_runs[0].runs[0].text == "left!"
+        b.clamp_all()
+    }
+}

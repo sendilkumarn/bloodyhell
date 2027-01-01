@@ -247,17 +247,7 @@ priv fn launch(mut m: ichor.marrow.Marrow, ser: ichor.serum.Serum, dir: str, nam
     } else { .None }
     let body_res: Result<ichor.heart.Body, std.sys.IoError> = try {
         if !live.is_empty() {
-            let tabs: Vec<ichor.circulation.Tab> = Vec.new<ichor.circulation.Tab>()
-            for id in live {
-                tabs.push(ichor.circulation.Tab { cwd: "", text: "" })
-            }
-            let active: u64 = 0u64
-            let layout: str = ""
-            if saved is .Some(s) && s.ids == live && s.active < tabs.len() {
-                active = s.active
-                layout = s.layout.clone()
-            }
-            let current: ichor.circulation.Snapshot = ichor.circulation.Snapshot { version: 1u64, active, layout: move layout, tabs: move tabs }
+            let current = ichor.circulation.live_snapshot(live, saved)
             ichor.heart.restore(m, ser, current, live.view_of(), origin)?
         } else if (m.save_session || !name.is_empty()) && saved is .Some(previous) {
             ichor.heart.restore(m, ser, previous, live.view_of(), origin)?

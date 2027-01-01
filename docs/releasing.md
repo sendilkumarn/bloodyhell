@@ -121,11 +121,12 @@ personal tap stays the route for a while regardless.
 version and all three checksums together:
 
 ```sh
-curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.28/SHA256SUMS.txt
+curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.30/SHA256SUMS.txt
 ```
 
-Then run `blood pkg update`, because Blood's own packages lock to the matching
-tag, and commit `package.lock` with it.
+Run `blood toolchain use 0.0.30` with the target version to update the local
+pin in `package.blood`. Then run `blood pkg update` to refresh Blood's packages
+at the matching tag. Commit the manifest, CI pin and lockfile together.
 
 ## What guards the pipeline
 

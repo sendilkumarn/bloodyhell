@@ -355,6 +355,28 @@ pub fn live_ids(m: ichor.marrow.Marrow) -> Vec<u64> needs { std.sys.Process } {
     ids
 }
 
+/// Match surviving shells by id. Layout indices require an exact match,
+/// but a directory and focus can follow a shell when its neighbours change.
+/// Live shells redraw their own history, so never replay saved text here.
+pub fn live_snapshot(live: Vec<u64>, saved: Option<Snapshot>) -> Snapshot {
+    let tabs = Vec.new<Tab>()
+    for id in live { tabs.push(Tab { cwd: "", text: "" }) }
+    let current = Snapshot { version: 1u64, active: 0u64, tabs: move tabs }
+    if saved is .Some(s) && s.ids.len() == s.tabs.len() && s.active < s.tabs.len() {
+        if s.ids == live { current.layout = s.layout.clone() }
+        for i in 0u64..live.len() {
+            for j in 0u64..s.ids.len() {
+                if live[i] == s.ids[j] {
+                    current.tabs[i].cwd = s.tabs[j].cwd.clone()
+                    if j == s.active { current.active = i }
+                    break
+                }
+            }
+        }
+    }
+    current
+}
+
 /// The tmux client argv for vein `id`: either a fresh `new-session` carrying the
 /// configured shell, or an `attach-session` onto the session that shell is
 /// already running in.
@@ -650,3 +672,11 @@ test "ensure_private creates a private directory and refuses a shared one" {
     }
 }
 
+
+/// Remove only the newline appended by display-message. Spaces and any
+/// earlier newlines belong to the directory name.
+pub fn tmux_directory(output: str, fallback: str) -> str {
+    let end = if output.ends_with("\n") { output.len() - 1u64 } else { output.len() }
+    let path = local_directory(output[0..end].clone())
+    if path.is_empty() { fallback.clone() } else { path }
+}
