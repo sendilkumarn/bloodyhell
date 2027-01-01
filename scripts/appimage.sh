@@ -99,6 +99,11 @@ exec "$here/usr/bin/ichor" "$@"
 APPRUN
 chmod +x "$appdir/AppRun"
 
+# Before packaging, not after: an AppImage that asks the host for a glibc newer
+# than the oldest Ubuntu LTS in standard support does not start on
+# appimage.github.io's test system, and nothing else in the build would say so.
+"$root/scripts/glibc-floor.sh" "$appdir"
+
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/ichor-packaging
 mkdir -p "$cache"
 tool="$cache/appimagetool-$APPIMAGETOOL_VERSION-$tool_arch.AppImage"

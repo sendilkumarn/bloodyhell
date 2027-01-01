@@ -103,13 +103,5 @@ jobs:
           ICHOR_BUILD_FLAGS: --frozen
         run: ./scripts/dist.sh
 
-      # The old base above is only worth having if something checks it held.
-      - name: Check the AppImage's glibc floor
-        run: |
-          set -euo pipefail
-          . ./scripts/lib.sh
-          version=$(ichor_version .)
-          ./scripts/glibc-floor.sh "dist/Ichor-$version-x86_64.AppImage"
-
       - name: Show what was built
         run: cat dist/SHA256SUMS-linux-x86_64.txt
