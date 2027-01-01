@@ -1250,7 +1250,10 @@ pub fn draw(b: Body, mut v: ui.View<Signal>) {
             draw_confirm(b, mut v)
         }
         if b.quick { v.key(ichor.quick.key(), ui.Mods {}, Signal.ToggleQuick) }
-        v.on_input(|move ev| input_event_to_reply(move ev))
+        v.on_input(|move ev| {
+            ev.mods = terminal_modifiers(ev.mods)
+            input_event_to_reply(move ev)
+        })
     }
 }
 
@@ -2120,6 +2123,27 @@ priv fn draw_tab_badge_row(
             i += 1u64
         }
     }
+}
+
+// The Linux host reports Control as the primary desktop shortcut (bit 0)
+// and the logo key as bit 3. ui.engine.mac_mods names those cmd and ctrl.
+// Translate once, before both shortcuts and VT encoding see the event.
+priv fn terminal_modifiers(mods: ui.Mods) -> ui.Mods {
+    if std.os.target() is .Linux {
+        return ui.Mods { cmd: mods.ctrl, ctrl: mods.cmd, shift: mods.shift, opt: mods.opt }
+    }
+    mods
+}
+
+test "physical Control reaches the shell and the desktop shortcut splits" {
+    let linux = std.os.target() is .Linux
+    let ctrl = terminal_modifiers(ui.engine.mac_mods(if linux { 1u32 } else { 8u32 }))
+    let cmd = terminal_modifiers(ui.engine.mac_mods(if linux { 8u32 } else { 1u32 }))
+    let bindings = ichor.pulse.default_bindings()
+    let d: ui.KeyIn = .Char { ch: 100u32 }
+    assert ctrl.ctrl && !ctrl.cmd
+    assert ichor.pulse.match_binding(bindings.view_of(), d, ctrl).is_none()
+    assert ichor.pulse.match_binding(bindings.view_of(), d, cmd) == .Some(.Split(true))
 }
 
 priv fn input_event_to_reply(move ev: ui.InputEvent) -> ui.Reply<Signal> {

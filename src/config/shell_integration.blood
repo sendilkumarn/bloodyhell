@@ -174,16 +174,27 @@ fi
 /// Fish `vendor_conf.d` shim: emit OSC 133 (A/C/D) + OSC 7 via fish events.
 pub fn fish_conf_script() -> str {
     "# ichor shell integration shim (fish)
-status is-interactive; or return
-function _ichor_prompt --on-event fish_prompt
-  printf '\\e]7;file://%s\\a' (string escape --style=url -- \"$$PWD\" | string replace -ai '%2F' '/')
-  printf '\\e]133;A\\a'
+# Fish has already found the vendor directory. Do not pass it on to
+# the user config, nested shells or commands started from this shell.
+if set -q ICHOR_ORIG_XDG_DATA_DIRS
+  if test -n \"$$ICHOR_ORIG_XDG_DATA_DIRS\"
+    set -gx XDG_DATA_DIRS $$ICHOR_ORIG_XDG_DATA_DIRS
+  else
+    set -e XDG_DATA_DIRS
+  end
+  set -e ICHOR_ORIG_XDG_DATA_DIRS
 end
-function _ichor_preexec --on-event fish_preexec
-  printf '\\e]133;C\\a'
-end
-function _ichor_postexec --on-event fish_postexec
-  printf '\\e]133;D;%d\\a' $$status
+if status is-interactive
+  function _ichor_prompt --on-event fish_prompt
+    printf '\\e]7;file://%s\\a' (string escape --style=url -- \"$$PWD\" | string replace -ai '%2F' '/')
+    printf '\\e]133;A\\a'
+  end
+  function _ichor_preexec --on-event fish_preexec
+    printf '\\e]133;C\\a'
+  end
+  function _ichor_postexec --on-event fish_postexec
+    printf '\\e]133;D;%d\\a' $$status
+  end
 end
 "
 }
@@ -305,10 +316,12 @@ pub fn apply_to_spawn(
             out
         },
         .Fish => {
+            // fish appends /fish/vendor_conf.d to each XDG data root.
+            push_env(mut opts, "ICHOR_ORIG_XDG_DATA_DIRS", orig_xdg_data_dirs)
             let joined: str = if orig_xdg_data_dirs.is_empty() {
-                "$base/fish:/usr/local/share:/usr/share"
+                "$base:/usr/local/share:/usr/share"
             } else {
-                "$base/fish:$orig_xdg_data_dirs"
+                "$base:$orig_xdg_data_dirs"
             }
             push_env(mut opts, "XDG_DATA_DIRS", joined)
             args
@@ -382,7 +395,7 @@ test "apply_to_spawn injects ZDOTDIR, --rcfile, and XDG_DATA_DIRS and honours sh
     if optf.env is .Overlay { set, .. } {
         for kv in set {
             let (k, v) = kv
-            if k == "XDG_DATA_DIRS" && v == "$base/fish:/usr/share" { saw_xdg = true }
+            if k == "XDG_DATA_DIRS" && v == "$base:/usr/share" { saw_xdg = true }
         }
     }
     assert saw_xdg
@@ -497,8 +510,8 @@ test "every shim emits the OSC 133 lifecycle and an OSC 7 directory report" {
     assert fish.contains("--on-event fish_prompt")
     assert fish.contains("--on-event fish_preexec")
     assert fish.contains("--on-event fish_postexec")
-    // Fish has no interactive guard variable; it leaves instead.
-    assert fish.contains("status is-interactive")
+    // Register hooks only for interactive fish sessions.
+    assert fish.contains("if status is-interactive")
 }
 
 test "stage_if_enabled follows XDG_STATE_HOME, then HOME, and stages nothing without either" {
