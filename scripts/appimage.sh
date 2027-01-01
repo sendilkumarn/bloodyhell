@@ -94,7 +94,15 @@ cat > "$appdir/AppRun" <<'APPRUN'
 #!/bin/sh
 here=$(dirname "$(readlink -f "$0")")
 export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export XDG_DATA_DIRS="$here/usr/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+# The spec's default when XDG_DATA_DIRS is unset is /usr/local/share:/usr/share,
+# and prepending to an unset variable replaces that default rather than adding
+# to it. The Vulkan loader finds its drivers through this: an ICD manifest
+# lives in /usr/share/vulkan/icd.d, and the loader reads XDG_DATA_DIRS instead
+# of the default when it is set. Dropping it therefore hid every driver on the
+# host and Ichor exited with "no Vulkan graphics adapter" — on exactly the
+# minimal sessions, and sandboxes like the catalog's, where the variable is
+# unset.
+export XDG_DATA_DIRS="$here/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 exec "$here/usr/bin/ichor" "$@"
 APPRUN
 chmod +x "$appdir/AppRun"

@@ -43,8 +43,8 @@ chmod +x "$image_abs"
 work=$(mktemp -d)
 display=:99
 cleanup() {
-    [ -n "${app_pid:-}" ] && kill "$app_pid" 2>/dev/null || true
-    [ -n "${xvfb_pid:-}" ] && kill "$xvfb_pid" 2>/dev/null || true
+    if [ -n "${app_pid:-}" ]; then kill "$app_pid" 2>/dev/null || true; fi
+    if [ -n "${xvfb_pid:-}" ]; then kill "$xvfb_pid" 2>/dev/null || true; fi
     rm -rf "$work"
 }
 trap cleanup EXIT HUP INT TERM
