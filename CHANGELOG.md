@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.4 - 2027-01-01
+
+Reloading a theme now preserves the named tmux socket, shell hooks and
+launch command. New panes follow local working directories, including paths
+with spaces, percent signs and Unicode.
+
+- Use the user's shell by default and check foreground jobs before closing.
+- Restore tmux layouts by session ID, checkpoint sessions every 30 seconds
+  and leave unreadable snapshots untouched.
+- Show configuration diagnostics in the window, reload font faces and reject
+  malformed clipboard permissions.
+- Keep bundled library paths out of AppImage child shells. Verify the renderer
+  during installation and include its MIT notice.
+- Require platform tests and a packaged window check before publishing.
+
 ## 0.1.3 - 2027-01-01
 
 **Linux: the window opens in a plain session too.** 0.1.2 built the renderer

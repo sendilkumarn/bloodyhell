@@ -373,8 +373,11 @@ files. Ichor makes three deliberate, tested refusals:
    - Only `http://`, `https://`, `mailto:`, and `ftp://` are opened, passed as a
      single direct argument to `/usr/bin/open` or `xdg-open` with no shell.
 
-Saved Circulation transcripts hold display text only: PTY input is never
-persisted, and a saved escape sequence is never interpreted on the next launch.
+**Saved transcripts can contain secrets.** With `save_session = true`, displayed
+text can include echoed commands, tokens and remote output. Ichor does not
+record the input stream or execute saved escape sequences. Leave transcript
+saving off on sensitive systems. See [SECURITY.md](SECURITY.md) for storage
+locations, clipboard guidance and private reporting.
 
 ---
 
