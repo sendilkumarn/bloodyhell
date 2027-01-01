@@ -165,6 +165,16 @@ jobs:
             exit 1
           }
 
+      # A release that ships an AppImage nothing can start is worse than a
+      # failed release, and the only symptom is at the user's end.
+      - name: Check the AppImage's glibc floor
+        if: startsWith(matrix.platform, 'linux')
+        run: |
+          set -euo pipefail
+          platform="${{ matrix.platform }}"
+          ./scripts/glibc-floor.sh \
+            "dist/Ichor-${{ needs.resolve.outputs.version }}-${platform#linux-}.AppImage"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ichor-${{ matrix.platform }}

@@ -135,7 +135,7 @@ tag, and commit `package.lock` with it.
 
 | Workflow | When | Guards |
 |---|---|---|
-| `Test Ichor` | every change | check, test, and the Linux tarball and AppImage, packaged on the same old base as a release |
+| `Test Ichor` | every change | check, test, the Linux tarball and AppImage packaged on the same old base as a release, and the AppImage's glibc floor |
 | `Lint CI` | every change | actionlint over the workflows, shellcheck over the scripts |
 | `macOS packaging check` | Sundays 05:00 UTC, or on demand | `bundle.sh`, `codesign`, `hdiutil`, and the zip's single-root layout |
 | Dependabot | Sundays | pinned action SHAs |
@@ -175,6 +175,7 @@ store them, which is why its permissions are wider than `contents: write`.
 | `scripts/bundle.sh` | builds and ad-hoc signs `Ichor.app` |
 | `scripts/dmg.sh` | wraps the bundle in a drag-to-install disk image |
 | `scripts/appimage.sh` | builds the Linux AppImage with a pinned `appimagetool` |
+| `scripts/glibc-floor.sh` | refuses an AppImage that asks the host for too new a glibc |
 | `scripts/dist.sh` | every artifact for the host platform, plus checksums |
 | `scripts/homebrew-formula.sh` | renders the formula from a published `SHA256SUMS.txt` |
 | `scripts/release-notes.sh` | writes the release body |
@@ -222,6 +223,13 @@ different `libc`s.
 A container rather than the `ubuntu-22.04` runner label, which GitHub
 [retires on 2027-04-17](https://github.com/actions/runner-images/issues/14254),
 with brownouts from March; the image stays pullable long after.
+
+`scripts/glibc-floor.sh` enforces this. It extracts a built AppImage, reads the
+glibc version references of every file in it, and fails if any is above the
+floor or carries `GLIBC_ABI_DT_RELR`. Both release builds and every `Test
+Ichor` run call it, so a build base that drifts upward is caught here rather
+than by a user whose terminal will not open. Its floor is a default in the
+script; raise it with the image.
 
 **When 22.04 leaves standard support (April 2027), raise the image to the next
 LTS**, so the floor keeps tracking what the catalog tests on rather than
