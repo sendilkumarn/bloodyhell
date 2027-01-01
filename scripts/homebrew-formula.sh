@@ -74,6 +74,7 @@ class Ichor < Formula
       # names \$ORIGIN/../lib, which from bin/ is this lib/. Dropping it here
       # is how a Homebrew install ends up with a binary that cannot even load.
       lib.install "lib/libwgpu_native.so"
+      doc.install "LICENSE.wgpu-native" if File.exist?("LICENSE.wgpu-native")
       pkgshare.install "ichor-icon.png", "DEPENDENCIES.txt"
       (share/"applications").install "ichor.desktop"
     end

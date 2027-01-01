@@ -56,7 +56,7 @@ linux-*)
 
     cp ichor "$payload/ichor"
     chmod +x "$payload/ichor"
-    cp LICENSE README.md "$payload/"
+    cp LICENSE packaging/LICENSE.wgpu-native README.md "$payload/"
 
     # The renderer travels with the binary so the tarball runs where it is
     # unpacked. Without it ichor answers --version and then exits 2 without a

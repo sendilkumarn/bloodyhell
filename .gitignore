@@ -12,3 +12,6 @@
 
 # Agent worktrees and local Claude Code state
 .claude/
+
+# Finder metadata
+.DS_Store

@@ -14,8 +14,7 @@ nix develop ./packaging/nix
 
 ## Building / installing the release package
 
-Update the SRI `hash` entries in `packaging/nix/default.nix` for the target
-release tag, then build or run directly:
+The derivation pins the release and its SHA-256 checksums. Build or run directly with
 
 ```sh
 nix build ./packaging/nix
@@ -24,7 +23,7 @@ nix run ./packaging/nix -- --version
 
 ## Notes
 
-- On Linux, `autoPatchelfHook` and `makeWrapper` bind the Wayland, XCB,
+- On Linux, `autoPatchelfHook` locates the bundled wgpu-native renderer and the Wayland, XCB,
   libxkbcommon, HarfBuzz, Fontconfig, FreeType, and D-Bus runtime libraries.
 - On Apple silicon macOS, the derivation installs `Ichor.app` under
   `$out/Applications` and symlinks `$out/bin/ichor`.
