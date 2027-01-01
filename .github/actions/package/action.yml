@@ -29,6 +29,17 @@ runs:
       shell: bash
       run: blood check --frozen
 
+    - name: Run uncached tests on the target architecture
+      shell: bash
+      env:
+        BLOOD_NO_VERDICT_CACHE: "1"
+      run: |
+        if command -v tmux >/dev/null; then
+          ICHOR_TEST_TMUX=$(command -v tmux)
+          export ICHOR_TEST_TMUX
+        fi
+        blood test --frozen
+
     - name: Build the release artifacts
       shell: bash
       env:
