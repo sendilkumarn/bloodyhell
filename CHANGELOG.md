@@ -2,7 +2,44 @@
 
 ## 0.1.2 - 2027-01-01
 
-- fix: build the Linux renderer in, and refuse a build without one (#74)
+**Linux: the window actually opens.** Every Linux build before this one,
+0.1.0 and 0.1.1 included, shipped a binary that could not draw one.
+
+### Fixed
+
+- The Linux binaries are built with a renderer. `pkg/ui` draws through
+  wgpu-native and links it only when its headers are on the include path —
+  otherwise it compiles the renderer out and the build still succeeds. Nothing
+  installed wgpu-native, so every Linux release shipped a binary that started,
+  answered `--version`, ran every test, and then exited 2 the moment it tried
+  to open a window, saying only `ui linux: built without the wgpu-native v29
+  renderer`. 0.1.0's glibc crash happened earlier in startup and hid it; fixing
+  that in 0.1.1 is what brought it into view.
+- Nothing had been checking, which is the more useful half of this. Three
+  checks now refuse a renderer-less Linux build, and they ask the artifact
+  rather than the build log: one on every build, one on the AppImage's AppDir,
+  one on the tarball. The release's own check used to confirm only `ichor
+  --version`, which answers perfectly well without a renderer — that check
+  passed for 0.1.1.
+
+### Distribution
+
+- `libwgpu_native.so` ships beside the binary, in `lib/` in the tarball and
+  `usr/lib/` in the AppImage, and the executables are pointed at it, so neither
+  artifact needs `LD_LIBRARY_PATH`. The AppImage grows by about 9 MB.
+- **Linux now needs a Vulkan driver at runtime**, because the renderer asks for
+  a Vulkan adapter and nothing else. On Debian and Ubuntu that is `libvulkan1`
+  with `mesa-vulkan-drivers`, which covers Intel, AMD and llvmpipe for software
+  rendering. Without one Ichor reports `ui wgpu: no Vulkan graphics adapter`
+  and exits.
+- Linux builds use Clang 19, `pkg/ui`'s stated minimum, rather than 18.
+
+### Inside
+
+- Building for Linux from source takes one extra step,
+  `scripts/install-wgpu-native.sh`, described in the README and in
+  [docs/releasing.md](docs/releasing.md#the-renderer) along with why it installs
+  into a system prefix rather than a private one.
 
 
 ## 0.1.1 - 2027-01-01
