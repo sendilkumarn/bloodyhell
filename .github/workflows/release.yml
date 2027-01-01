@@ -131,6 +131,14 @@ jobs:
           apt-get update -qq
           apt-get install -y --no-install-recommends ca-certificates curl git
 
+          # actions/checkout marks the workspace safe in a *temporary* global
+          # config — it overrides HOME first — so the setting is gone by the
+          # next step. The workspace is owned by the runner's uid while this
+          # container runs as root, so without this every later git command
+          # sees no repository: `git diff` quietly falls back to --no-index
+          # and prints its usage instead of a diff.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
