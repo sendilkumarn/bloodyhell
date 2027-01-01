@@ -43,6 +43,8 @@ jobs:
         run: |
           sudo apt-get install -y nix-bin
           sudo env NIX_REMOTE=local nix --extra-experimental-features 'nix-command flakes' build --no-write-lock-file ./packaging/nix
+          mesa_out=$(sudo env NIX_REMOTE=local nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --inputs-from ./packaging/nix nixpkgs#mesa)
+          echo "VK_DRIVER_FILES=$mesa_out/share/vulkan/icd.d/lvp_icd.x86_64.json" >> "$GITHUB_ENV"
       - name: Launch installed terminal
         run: |
           case ${{ matrix.format }} in
