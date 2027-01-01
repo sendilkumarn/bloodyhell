@@ -57,7 +57,11 @@ if set -q NESTED
     echo nested >> "$HOME/events"
 else
     function fish_prompt
-        test "$XDG_DATA_DIRS" = "/usr/local/share:/usr/share"; and echo ok >> "$HOME/events"
+        if test "$XDG_DATA_DIRS" = "/usr/local/share:/usr/share"
+            echo ok >> "$HOME/events"
+        else
+            echo "bad-xdg:$XDG_DATA_DIRS" >> "$HOME/events"
+        end
         functions -q _ichor_prompt; and echo integrated >> "$HOME/events"
         env NESTED=1 fish -ic true
         exit

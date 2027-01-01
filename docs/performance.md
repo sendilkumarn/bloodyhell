@@ -17,6 +17,49 @@ seven measured batches. A cursor report after each batch confirms that the
 terminal processed the preceding bytes. The script restores the screen and
 TTY settings on exit.
 
+### 2027-01-01 release candidate
+
+On macOS 27.4 arm64, I ran the command above three times per terminal at
+103 × 31 with Menlo 14. I used the packaged ZIP from the v0.1.4 candidate
+(`40fdcec`) and Ghostty 1.4.0 with default config files and window restoration
+disabled. Each entry is the median of three runs.
+
+| Metric | Ichor | Ghostty |
+|---|---:|---:|
+| Plain output, MB/s | 28.19 | 238.05 |
+| Styled output, MB/s | 34.23 | 157.87 |
+| Wide and combining text, MB/s | 24.06 | 177.05 |
+| Cursor query p95, ms | 0.036 | 0.093 |
+| Elapsed time, seconds | 3.12 | 1.14 |
+| CPU time, seconds | 1.21 | 1.13 |
+| Peak RSS, MiB | 92.3 | 124.5 |
+
+The launcher measured elapsed time from process start through exit and
+collected user plus system time and peak RSS with `getrusage(RUSAGE_CHILDREN)`
+in a fresh Python process per run. These figures include startup and the
+benchmark workload. Plain throughput ranged from 27.09 to 35.63 MB/s in
+Ichor and 232.40 to 275.59 MB/s in Ghostty. The median gap was 8.4×.
+The earlier single run below is too small to establish a trend.
+
+In a separate two-second macOS `sample` trace, 736 of 1,032 main-thread
+samples were in frame presentation, including 713 in `CAMetalLayer nextDrawable`.
+Sampling counts time blocked as well as time on CPU. In memory, `blood bench`
+measured plain VT feed at 1,616.5 MB/s, one-line cache updates at 7.96 µs
+and plain viewport coalescing at 180 µs. The next experiment should measure
+bytes drained per presented frame and missed frame deadlines under sustained
+output while checking input latency.
+
+### Synthetic input latency
+
+On Ubuntu 22.04 ARM64 under Colima with software Vulkan, the AppImage
+from `12e60d8` measured **88.53 ms p95** over 40 XTest keys. Run
+`xvfb-run -a python3 scripts/behavior-probe.py /path/to/Ichor.AppImage`
+on a private display. The test measures from injection through PTY echo by
+a raw-mode helper to a changed pixel in Xvfb with motion disabled. Physical
+keyboard, compositor and panel latency remain unmeasured.
+
+### Historical comparison
+
 The following run used macOS 27.4 on arm64, Menlo 14, 103 columns and 31 rows.
 Both Ichor builds used Blood 0.0.28 with `--release`. Ghostty 1.4.0 ran with
 default config files disabled and window state restoration off. Check the
