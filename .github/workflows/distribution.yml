@@ -1,0 +1,64 @@
+name: Clean Linux installs
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - packaging/**
+      - .github/workflows/distribution.yml
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [flatpak, snap, nix]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdotool mesa-vulkan-drivers fonts-dejavu-core
+      - name: Install Flatpak
+        if: matrix.format == 'flatpak'
+        run: |
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak-builder --user --install --install-deps-from=flathub --force-clean build-flatpak packaging/flatpak/*.yml
+      - name: Install Snap
+        if: matrix.format == 'snap'
+        working-directory: packaging/snap
+        run: |
+          sudo snap install snapcraft --classic
+          sudo /snap/bin/snapcraft pack --destructive-mode
+          sudo snap install --dangerous --classic ./ichor_*.snap
+      - name: Install Nix package
+        if: matrix.format == 'nix'
+        run: |
+          sudo apt-get install -y nix-bin
+          nix --extra-experimental-features 'nix-command flakes' build --no-write-lock-file ./packaging/nix
+      - name: Launch installed terminal
+        run: |
+          case ${{ matrix.format }} in
+            flatpak) app=(flatpak run --user io.github.sendilkumarn.ichor) ;;
+            snap) app=(/snap/bin/ichor) ;;
+            nix) app=(./result/bin/ichor) ;;
+          esac
+          "${app[@]}" --version
+          timeout 60 dbus-run-session -- xvfb-run -a bash -euc '
+            "$@" &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            window=$(timeout 30 xdotool search --sync --onlyvisible --name "." | head -1)
+            xdotool windowfocus --sync "$window"
+            sleep 2
+            xdotool type --delay 40 "exit"
+            xdotool key Return
+            wait "$pid"
+          ' bash "${app[@]}"
