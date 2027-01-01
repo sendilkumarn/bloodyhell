@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.1.3 - 2027-01-01
+
+**Linux: the window opens in a plain session too.** 0.1.2 built the renderer
+in, and then the AppImage hid it from itself.
+
+### Fixed
+
+- The AppImage no longer hides the host's Vulkan drivers. `AppRun` prepended
+  its own directory to `XDG_DATA_DIRS`, which *replaces* the default
+  `/usr/local/share:/usr/share` when the variable is unset rather than adding
+  to it. The Vulkan loader finds drivers through that variable — an ICD
+  manifest lives in `/usr/share/vulkan/icd.d` — so on any session that does not
+  set it, Ichor reported `no Vulkan graphics adapter` and exited without a
+  window, on a machine with a perfectly good driver installed. A desktop
+  session sets `XDG_DATA_DIRS`, which is why this survived 0.1.2: it works
+  where it is tested by hand and fails in minimal sessions and sandboxes.
+- The Homebrew formula installs the renderer. It installed the binary and
+  nothing from `lib/`, so a `brew install` of 0.1.2 would have produced a
+  binary that could not load at all. The tarball's rpath now covers both
+  shapes it gets unpacked into — beside `lib/`, and Homebrew's `bin/` with
+  `lib/` one level up — so the formula rewrites nothing.
+- The Homebrew caveats say a Vulkan driver is required, with the error Ichor
+  prints without one.
+
+### Inside
+
+- CI opens a window. `scripts/window-probe.sh` runs the real AppImage under a
+  virtual X server with a software Vulkan driver, waits for a window the way
+  [appimage.github.io](https://appimage.github.io)'s own test does, and
+  screenshots it. **It found the `AppRun` bug above on its first run** — the
+  same two lines the catalog reported, hours apart.
+- CI installs the artifacts the way a user does:
+  `scripts/install-probe.sh` unpacks them in a bare container holding only the
+  apt packages the README names, and runs the tarball, the Homebrew layout and
+  the AppImage. It reproduced the formula bug above against a real artifact.
+  Installing only the documented list means the documentation is tested too.
+- `scripts/appimage-lint.sh` applies the catalog's own name and AppDir rules
+  locally, so its verdict is no longer the first we hear of a problem.
+- The release build and the rehearsal that runs on every change share one
+  definition. They were separate copies kept in step by hand, and two releases
+  in a row failed on a step the rehearsal did not have.
+
 ## 0.1.2 - 2027-01-01
 
 **Linux: the window actually opens.** Every Linux build before this one,
