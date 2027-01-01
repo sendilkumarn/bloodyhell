@@ -136,7 +136,7 @@ at the matching tag. Commit the manifest, CI pin and lockfile together.
 
 | Workflow | When | Guards |
 |---|---|---|
-| `Test Ichor` | every change | check, test, and the Linux tarball and AppImage packaged on the same old base as a release |
+| `Test Ichor` | every change | check, test, the Linux tarball and AppImage packaged on the same old base as a release, then installed and opened |
 | `Lint CI` | every change | actionlint over the workflows, shellcheck over the scripts |
 | `macOS packaging check` | Sundays 05:00 UTC, or on demand | `bundle.sh`, `codesign`, `hdiutil`, and the zip's single-root layout |
 | Dependabot | Sundays | pinned action SHAs |
@@ -177,6 +177,9 @@ store them, which is why its permissions are wider than `contents: write`.
 | `scripts/dmg.sh` | wraps the bundle in a drag-to-install disk image |
 | `scripts/appimage.sh` | builds the Linux AppImage with a pinned `appimagetool` |
 | `scripts/install-wgpu-native.sh` | installs the pinned wgpu-native the Linux renderer needs |
+| `scripts/appimage-lint.sh` | applies appimage.github.io's name and AppDir rules locally |
+| `scripts/install-probe.sh` | installs the artifacts the way a user does and runs them |
+| `scripts/window-probe.sh` | runs the AppImage under Xvfb and fails unless a window appears |
 | `scripts/glibc-floor.sh` | refuses a build that asks the host for too new a glibc |
 | `scripts/dist.sh` | every artifact for the host platform, plus checksums |
 | `scripts/homebrew-formula.sh` | renders the formula from a published `SHA256SUMS.txt` |
@@ -311,3 +314,28 @@ Vulkan adapter and nothing else. Without one it reports `ui wgpu: no Vulkan
 graphics adapter` and exits. On Debian and Ubuntu that is `libvulkan1` plus the
 driver for the GPU (`mesa-vulkan-drivers` covers Intel and AMD, and llvmpipe
 for software rendering).
+
+## What actually gets tested, and by what
+
+Every bug that reached a user in 0.1.0 and 0.1.1 was the same shape: a green
+build log and a broken artifact. The glibc floor, the AppImage's name, the
+missing renderer, the formula that would have dropped it — none were visible
+from the build, and all were visible in the thing that shipped. So the checks
+read the artifact.
+
+| Check | Asks | Catches |
+|---|---|---|
+| `ichor_require_renderer` | is the renderer linked? | a build with no `libwgpu_native` in `NEEDED` |
+| `scripts/glibc-floor.sh` | what glibc does it demand? | a build on too new a base |
+| `scripts/appimage-lint.sh` | does the catalog's test pass? | the name and desktop rules, locally |
+| `scripts/install-probe.sh` | do the files land where the executable looks? | a dropped library, an rpath that is right only on the build machine |
+| `scripts/window-probe.sh` | does a window open? | everything else, including what no static check can see |
+
+Only the last one answers the question a user asks, and it is the one that was
+missing. `ichor --version`, which is all the release used to check, answers
+perfectly well from a binary that cannot draw.
+
+The rehearsal and the release share one definition —
+`.github/actions/package` — because twice in a row a release failed on a step
+`ichor.yml` did not have, both times because the two were separate copies kept
+in step by hand.

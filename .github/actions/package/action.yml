@@ -1,0 +1,59 @@
+name: Build the release artifacts
+description: >-
+  The one definition of how Ichor's release artifacts are built and checked,
+  used by release.yml and by the package job of ichor.yml that rehearses it.
+  Two releases in a row failed on a step the rehearsal did not have — a
+  `git diff` and a `set -o pipefail` — because the two jobs were separate
+  copies kept in step by hand. They are not copies any more.
+
+inputs:
+  version:
+    description: >-
+      The version these artifacts must report. The release passes the version
+      being released; the rehearsal passes the version in the tree, which is
+      the same cross-check against a different source of truth.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare locked dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        blood pkg fetch
+        git diff --exit-code -- package.lock
+        blood load . --frozen
+
+    - name: Check
+      shell: bash
+      run: blood check --frozen
+
+    - name: Build the release artifacts
+      shell: bash
+      env:
+        ICHOR_BUILD_FLAGS: --frozen
+      run: ./scripts/dist.sh
+
+    - name: Confirm the binary reports the version, and can draw
+      shell: bash
+      run: |
+        set -euo pipefail
+        expected="ichor ${{ inputs.version }}"
+        if [ "$RUNNER_OS" = macOS ]; then
+          got=$(./Ichor.app/Contents/MacOS/ichor --version)
+        else
+          got=$(./ichor --version)
+        fi
+        [ "$got" = "$expected" ] || {
+          echo "::error::binary says '$got', expected '$expected'"
+          exit 1
+        }
+
+        # --version answers perfectly well without a renderer, so on its own it
+        # is no evidence that this binary can open a window. That is why 0.1.1
+        # shipped: this check passed.
+        if [ "$RUNNER_OS" != macOS ]; then
+          . ./scripts/lib.sh
+          ichor_require_renderer ./ichor
+        fi
