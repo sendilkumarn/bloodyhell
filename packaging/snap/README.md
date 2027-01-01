@@ -14,5 +14,5 @@ sudo snap install --classic --dangerous ichor_*.snap
 
 - Uses `confinement: classic` (standard for terminal emulators) so shells and
   host developer tools run unrestricted.
-- Downloads and SHA-256 verifies the exact Blood toolchain pinned in
-  `.github/blood-toolchain.env`, then builds with `--frozen`.
+- Verifies the pinned Linux release archive with SHA-256 and installs its
+  executable and wgpu-native shared library together.

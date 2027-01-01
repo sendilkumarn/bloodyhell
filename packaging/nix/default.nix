@@ -3,7 +3,8 @@
   stdenv,
   fetchurl,
   autoPatchelfHook,
-  makeWrapper,
+  unzip,
+  vulkan-loader,
   wayland,
   libxkbcommon,
   xorg,
@@ -14,21 +15,20 @@
 }:
 
 let
-  version = "0.1.0";
+  version = "0.1.3";
 
   sources = {
     x86_64-linux = {
       url = "https://github.com/sendilkumarn/ichor/releases/download/v${version}/ichor-${version}-linux-x86_64.tar.gz";
-      # Run `nix-prefetch-url` or replace with the SRI hash for a release build.
-      hash = lib.fakeHash;
+      hash = "sha256-Z3j/i0kfJxRdyHtVbXaKF8Iu5Q9FMqHCd+EDTq4yR7c=";
     };
     aarch64-linux = {
       url = "https://github.com/sendilkumarn/ichor/releases/download/v${version}/ichor-${version}-linux-arm64.tar.gz";
-      hash = lib.fakeHash;
+      hash = "sha256-1I6VUP9QVj7u6sGFzOE24RXEPZm32ieMlGHD81qjbwQ=";
     };
     aarch64-darwin = {
       url = "https://github.com/sendilkumarn/ichor/releases/download/v${version}/ichor-${version}-macos-arm64.zip";
-      hash = lib.fakeHash;
+      hash = "sha256-nY4JVIIbYmSpV9pU6xc0vjqXN9ETZyzRkIvwXtbQcns=";
     };
   };
 
@@ -55,12 +55,12 @@ stdenv.mkDerivation {
   };
 
   nativeBuildInputs =
-    [ makeWrapper ]
+    lib.optionals stdenv.hostPlatform.isDarwin [ unzip ]
     ++ lib.optionals stdenv.hostPlatform.isLinux [ autoPatchelfHook ];
 
   buildInputs = lib.optionals stdenv.hostPlatform.isLinux linuxRuntimeLibs;
 
-  sourceRoot = ".";
+  runtimeDependencies = lib.optionals stdenv.hostPlatform.isLinux [ vulkan-loader ];
 
   installPhase =
     if stdenv.hostPlatform.isDarwin then
@@ -74,10 +74,10 @@ stdenv.mkDerivation {
     else
       ''
         runHook preInstall
-        bin="$(find . -maxdepth 2 -type f -name ichor | head -n 1)"
-        install -Dm755 "$bin" "$out/bin/ichor"
-        wrapProgram "$out/bin/ichor" \
-          --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath linuxRuntimeLibs}"
+        install -Dm755 ichor "$out/bin/ichor"
+        install -Dm755 lib/libwgpu_native.so "$out/lib/libwgpu_native.so"
+        install -Dm644 ${./LICENSE.wgpu-native} "$out/share/licenses/ichor/LICENSE.wgpu-native"
+        addAutoPatchelfSearchPath "$out/lib"
         runHook postInstall
       '';
 

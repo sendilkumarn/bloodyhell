@@ -1,16 +1,13 @@
 # Flatpak packaging for Ichor
 
-Build and install Ichor as a Flatpak from a built Linux binary (`./ichor`):
+Build and install Ichor as a Flatpak from the checksum-pinned Linux release and its bundled wgpu-native renderer:
 
 ```sh
-# 1. Build the native ichor binary at the repository root
-./build.sh build --frozen
-
-# 2. Build and install the Flatpak locally
+# Build and install from the repository root
 flatpak-builder --user --install --force-clean \
   build-flatpak packaging/flatpak/io.github.sendilkumarn.ichor.yml
 
-# 3. Run it
+# Run it
 flatpak run io.github.sendilkumarn.ichor
 ```
 

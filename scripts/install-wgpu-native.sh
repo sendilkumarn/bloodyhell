@@ -54,13 +54,6 @@ if [ "$(id -u)" -ne 0 ]; then
     sudo=sudo
 fi
 
-if [ -f "$prefix/include/webgpu/webgpu.h" ] && \
-   [ -f "$prefix/include/webgpu/wgpu.h" ] && \
-   [ -f "$prefix/lib/libwgpu_native.so" ]; then
-    echo "install-wgpu-native: already installed in $prefix" >&2
-    exit 0
-fi
-
 command -v unzip >/dev/null 2>&1 || {
     echo "install-wgpu-native: unzip is not on PATH" >&2
     exit 1
@@ -85,6 +78,12 @@ for file in include/webgpu/webgpu.h include/webgpu/wgpu.h lib/libwgpu_native.so;
         exit 1
     }
 done
+if cmp -s "$work/include/webgpu/webgpu.h" "$prefix/include/webgpu/webgpu.h" &&
+   cmp -s "$work/include/webgpu/wgpu.h" "$prefix/include/webgpu/wgpu.h" &&
+   cmp -s "$work/lib/libwgpu_native.so" "$prefix/lib/libwgpu_native.so"; then
+    echo "install-wgpu-native: verified $WGPU_VERSION in $prefix" >&2
+    exit 0
+fi
 $sudo mkdir -p "$prefix/include/webgpu" "$prefix/lib"
 $sudo cp "$work/include/webgpu/webgpu.h" "$work/include/webgpu/wgpu.h" \
     "$prefix/include/webgpu/"

@@ -93,7 +93,6 @@ cp packaging/ichor.desktop "$appdir/usr/share/applications/ichor.desktop"
 cat > "$appdir/AppRun" <<'APPRUN'
 #!/bin/sh
 here=$(dirname "$(readlink -f "$0")")
-export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # The spec's default when XDG_DATA_DIRS is unset is /usr/local/share:/usr/share,
 # and prepending to an unset variable replaces that default rather than adding
 # to it. The Vulkan loader finds its drivers through this: an ICD manifest
@@ -117,9 +116,8 @@ if [ ! -f "$appdir/usr/lib/libwgpu_native.so" ]; then
     echo "appimage: start, answer --version, and exit 2 without a window" >&2
     exit 1
 fi
-# AppRun puts usr/lib on LD_LIBRARY_PATH already; this makes the executable
-# find the renderer on its own as well, so extracting the AppImage and running
-# usr/bin/ichor directly works too.
+# Resolve bundled libraries without changing the environment of child shells.
+cp packaging/LICENSE.wgpu-native "$appdir/usr/share/"
 # shellcheck disable=SC2016 # $ORIGIN is for the loader, not the shell
 ichor_set_rpath "$appdir/usr/bin/ichor" '$ORIGIN/../lib'
 

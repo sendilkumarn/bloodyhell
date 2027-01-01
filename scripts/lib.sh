@@ -129,8 +129,7 @@ ichor_require_renderer() {
 
     echo "lib: $1 was built without pkg/ui's wgpu-native renderer" >&2
     echo "lib: it would answer --version and then exit 2 without a window" >&2
-    echo "lib: run scripts/install-wgpu-native.sh, then build with" >&2
-    echo "lib: BLOOD_CC=\$PWD/scripts/wgpu-clang (docs/releasing.md)" >&2
+    echo "lib: run scripts/install-wgpu-native.sh and rebuild with Clang 19 or newer" >&2
     return 1
 }
 
