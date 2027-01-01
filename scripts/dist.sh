@@ -65,9 +65,13 @@ linux-*)
     #
     # The build links it from /usr/lib and records no rpath, which is right for
     # the build machine and useless on anyone else's, so the copy in the
-    # tarball is repointed at its sibling lib/. patchelf rather than a link
-    # flag: Blood allows -Wl,-rpath only for system directories and refuses
-    # $ORIGIN outright, so this cannot be asked of the linker.
+    # tarball is repointed. Two entries, because the tarball is unpacked into
+    # two different shapes: as it ships, `ichor` sits beside `lib/`; Homebrew
+    # installs the binary into `bin/` and the library into `lib/`, one level
+    # up. One rpath list covers both and keeps the formula from having to
+    # rewrite anything. patchelf rather than a link flag: Blood allows
+    # -Wl,-rpath only for system directories and refuses $ORIGIN outright, so
+    # this cannot be asked of the linker.
     wgpu=$(ldd ichor | awk '$1 ~ /^libwgpu_native/ { print $3 }' | head -1)
     if [ -z "$wgpu" ] || [ ! -f "$wgpu" ]; then
         echo "dist: cannot resolve libwgpu_native.so from the binary" >&2
@@ -76,7 +80,7 @@ linux-*)
     mkdir -p "$payload/lib"
     cp -L "$wgpu" "$payload/lib/"
     # shellcheck disable=SC2016 # $ORIGIN is for the loader, not the shell
-    ichor_set_rpath "$payload/ichor" '$ORIGIN/lib'
+    ichor_set_rpath "$payload/ichor" '$ORIGIN/lib:$ORIGIN/../lib'
     cp docs/images/ichor-icon.png "$payload/ichor-icon.png"
     cp packaging/ichor.desktop "$payload/ichor.desktop"
 
