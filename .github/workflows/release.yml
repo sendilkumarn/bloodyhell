@@ -101,6 +101,13 @@ jobs:
     # reason. Dependabot would not bump a digest here in any case — its
     # github-actions ecosystem reads `uses:`, not `container.image`.
     container: ${{ matrix.container }}
+    defaults:
+      run:
+        # A container job's default shell is `sh`, not the `bash` a hosted
+        # runner gets — and dash has no `set -o pipefail`, so a step written
+        # for bash fails with "Illegal option -o pipefail" rather than running.
+        # Declare it, so the same step text means the same thing on every leg.
+        shell: bash
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -124,6 +131,9 @@ jobs:
       # diff below, and no dependency fetch that needs it. setup-blood
       # installs the rest.
       - name: Install git so actions/checkout can clone
+        # POSIX sh: this is the one step that runs before anything is
+        # installed, so it must not assume the image carries bash.
+        shell: sh
         if: matrix.container != ''
         run: |
           set -eu
