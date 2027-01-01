@@ -1,12 +1,27 @@
 #!/bin/sh
 # Install the wgpu-native release pkg/ui's Linux renderer is built against.
 #
-#   ./scripts/install-wgpu-native.sh            -> $HOME/.local/wgpu-native
-#   ./scripts/install-wgpu-native.sh /opt/wgpu
+#   ./scripts/install-wgpu-native.sh          -> /usr (sudo unless already root)
+#   ./scripts/install-wgpu-native.sh /usr/local
 #
 # pkg/ui wants wgpu-native v29 specifically: it compiles against that ABI and
 # nothing else. Pinned by version and by checksum, like every other
 # third-party binary this repository fetches.
+#
+# Into a *system* prefix, deliberately, and not a private one. pkg/ui decides
+# whether to compile its renderer with
+#
+#     __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
+#
+# exactly as it does for the Wayland, XCB and Fontconfig headers, which come
+# from /usr/include too. Pointing a private prefix at it with BLOOD_CC -I, as
+# pkg/ui's README describes for work inside its own repository, does not work
+# for a package that merely depends on it: Blood's store sandbox reads the
+# files each external package's C sources open and refuses any outside that
+# package's root --
+#
+#     refused external package `ui`: `.../wgpu-native/include/webgpu/webgpu.h`
+#     is outside package root `.../pkgs/<hash>`
 #
 # Linux only. macOS renders through Metal and needs none of this.
 set -eu
@@ -25,7 +40,19 @@ case "$platform" in
     *) echo "install-wgpu-native: Linux only, not $platform" >&2; exit 1 ;;
 esac
 
-prefix=${1:-${ICHOR_WGPU_PREFIX:-$HOME/.local/wgpu-native}}
+prefix=${1:-${ICHOR_WGPU_PREFIX:-/usr}}
+
+# A container job is already root and carries no sudo; a developer's machine
+# is neither.
+sudo=
+if [ "$(id -u)" -ne 0 ]; then
+    command -v sudo >/dev/null 2>&1 || {
+        echo "install-wgpu-native: $prefix needs root, and sudo is not on PATH" >&2
+        echo "install-wgpu-native: pass a prefix you can write to instead" >&2
+        exit 1
+    }
+    sudo=sudo
+fi
 
 if [ -f "$prefix/include/webgpu/webgpu.h" ] && \
    [ -f "$prefix/include/webgpu/wgpu.h" ] && \
@@ -58,8 +85,9 @@ for file in include/webgpu/webgpu.h include/webgpu/wgpu.h lib/libwgpu_native.so;
         exit 1
     }
 done
-mkdir -p "$prefix/include/webgpu" "$prefix/lib"
-cp "$work/include/webgpu/webgpu.h" "$work/include/webgpu/wgpu.h" "$prefix/include/webgpu/"
-cp "$work/lib/libwgpu_native.so" "$prefix/lib/"
+$sudo mkdir -p "$prefix/include/webgpu" "$prefix/lib"
+$sudo cp "$work/include/webgpu/webgpu.h" "$work/include/webgpu/wgpu.h" \
+    "$prefix/include/webgpu/"
+$sudo cp "$work/lib/libwgpu_native.so" "$prefix/lib/"
 
 echo "install-wgpu-native: wgpu-native $WGPU_VERSION in $prefix" >&2

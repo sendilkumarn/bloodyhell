@@ -109,6 +109,11 @@ if [ ! -f "$appdir/usr/lib/libwgpu_native.so" ]; then
     echo "appimage: start, answer --version, and exit 2 without a window" >&2
     exit 1
 fi
+# AppRun puts usr/lib on LD_LIBRARY_PATH already; this makes the executable
+# find the renderer on its own as well, so extracting the AppImage and running
+# usr/bin/ichor directly works too.
+# shellcheck disable=SC2016 # $ORIGIN is for the loader, not the shell
+ichor_set_rpath "$appdir/usr/bin/ichor" '$ORIGIN/../lib'
 
 # Before packaging, not after: an AppImage that asks the host for a glibc newer
 # than the oldest Ubuntu LTS in standard support does not start on

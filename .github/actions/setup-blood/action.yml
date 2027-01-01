@@ -42,7 +42,7 @@ runs:
         $sudo apt-get install -y --no-install-recommends \
           clang lld tmux binutils libwayland-dev libxkbcommon-dev libxcb1-dev \
           libxcb-randr0-dev libharfbuzz-dev libfontconfig1-dev libfreetype-dev \
-          libdbus-1-dev desktop-file-utils file unzip
+          libdbus-1-dev desktop-file-utils file unzip patchelf
 
         # Blood's backend emits opaque-pointer LLVM IR and refuses a Clang
         # below 16; pkg/ui asks for 19 or newer on Linux, so 19 is the floor
@@ -127,17 +127,16 @@ runs:
     # succeeds either way. Without this step every Linux build produces a
     # binary that answers --version and then exits 2 without a window — which
     # is what every Linux release up to 0.1.1 shipped.
-    - name: Install wgpu-native and point the build at it
+    - name: Install wgpu-native
       if: runner.os == 'Linux' && inputs.deps == 'true'
       shell: bash
       run: |
         set -euo pipefail
+        # Into /usr, next to the Wayland and XCB headers, because that is where
+        # pkg/ui's __has_include looks. A private prefix reached through
+        # BLOOD_CC -I is refused by Blood's store sandbox for a package that
+        # only depends on ui; the script says why at length.
         "$GITHUB_WORKSPACE/scripts/install-wgpu-native.sh"
-        # Blood clears CPATH when compiling native packages, so the include and
-        # library paths have to arrive on the command line: BLOOD_CC names the
-        # wrapper that adds them, and -DUI_LINUX_HAS_WGPU=1 with it, which
-        # turns missing headers from a silent downgrade into a build error.
-        echo "BLOOD_CC=$GITHUB_WORKSPACE/scripts/wgpu-clang" >> "$GITHUB_ENV"
 
     - name: Verify the toolchain
       shell: bash

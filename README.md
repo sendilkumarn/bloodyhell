@@ -312,9 +312,14 @@ answers `--version` and exits 2 instead of opening a window. Clang 19 or newer
 is required too:
 
 ```sh
-./scripts/install-wgpu-native.sh               # -> ~/.local/wgpu-native
-BLOOD_CC=$PWD/scripts/wgpu-clang ./build.sh build --frozen
+sudo ./scripts/install-wgpu-native.sh     # -> /usr, beside the Wayland headers
+./build.sh build --frozen
 ```
+
+It goes into a system prefix because that is where `pkg/ui`'s `__has_include`
+looks, the same as for the Wayland and XCB headers; a private prefix reached
+with `BLOOD_CC -I` is refused by Blood's store sandbox for a package that only
+depends on `ui`.
 
 `scripts/lib.sh` refuses to package a Linux binary without a renderer, so
 `scripts/dist.sh` will tell you if this step was missed. See

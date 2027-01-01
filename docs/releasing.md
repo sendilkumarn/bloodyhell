@@ -177,7 +177,6 @@ store them, which is why its permissions are wider than `contents: write`.
 | `scripts/dmg.sh` | wraps the bundle in a drag-to-install disk image |
 | `scripts/appimage.sh` | builds the Linux AppImage with a pinned `appimagetool` |
 | `scripts/install-wgpu-native.sh` | installs the pinned wgpu-native the Linux renderer needs |
-| `scripts/wgpu-clang` | the `BLOOD_CC` wrapper that compiles the renderer in |
 | `scripts/glibc-floor.sh` | refuses a build that asks the host for too new a glibc |
 | `scripts/dist.sh` | every artifact for the host platform, plus checksums |
 | `scripts/homebrew-formula.sh` | renders the formula from a published `SHA256SUMS.txt` |
@@ -266,19 +265,28 @@ caught it: the release confirmed `ichor --version`, which answers fine without
 a renderer, and the catalog's first report was a glibc crash that happened
 earlier and hid it.
 
-So the build installs wgpu-native and points Clang at it:
+So the build installs wgpu-native first:
 
 ```sh
-./scripts/install-wgpu-native.sh                      # -> ~/.local/wgpu-native
-BLOOD_CC=$PWD/scripts/wgpu-clang ./scripts/dist.sh
+sudo ./scripts/install-wgpu-native.sh     # -> /usr, beside the Wayland headers
+./scripts/dist.sh
 ```
 
-Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages, so
-the include and library paths cannot arrive through the environment — hence the
-wrapper, which also passes `-DUI_LINUX_HAS_WGPU=1`. That define is what turns a
-missing header from a silent downgrade into a build error. `setup-blood` does
-both for every Linux job, so the rehearsal and the release build alike carry a
-renderer.
+**Into a system prefix, which is not a detail.** `pkg/ui` decides whether to
+compile its renderer with `__has_include(<webgpu/webgpu.h>)`, exactly as it
+does for the Wayland, XCB and Fontconfig headers that come from `/usr/include`.
+Its README describes reaching a private prefix with a `BLOOD_CC` Clang wrapper
+and `-I`; that works inside `pkg/ui`'s own repository but not for a package
+that merely depends on it, because Blood's store sandbox reads the files each
+external package's C sources open and refuses any outside that package's root:
+
+```
+refused external package `ui`: `.../wgpu-native/include/webgpu/webgpu.h`
+is outside package root `.../pkgs/<hash>`
+```
+
+`setup-blood` installs it for every Linux job, so the rehearsal and the release
+build alike carry a renderer.
 
 Three things now refuse a renderer-less Linux build, at the artifact rather
 than the build log:
@@ -290,8 +298,13 @@ than the build log:
 | `scripts/dist.sh` | a tarball whose `lib/` the library cannot be resolved for |
 
 The library ships next to the binary — `lib/libwgpu_native.so` in the tarball,
-`usr/lib/` in the AppImage — and is found through the `$ORIGIN`-relative rpaths
-`scripts/wgpu-clang` sets, so neither artifact needs `LD_LIBRARY_PATH`.
+`usr/lib/` in the AppImage — and the shipped copies of the executable are
+repointed at it with `ichor_set_rpath`, so neither artifact needs
+`LD_LIBRARY_PATH`. That uses `patchelf` rather than a link flag because Blood
+accepts `-Wl,-rpath` only for system directories and refuses `$ORIGIN` on Linux
+outright, so the linker cannot be asked for it. The build itself links the
+renderer from `/usr/lib` and records no rpath, which is correct for the build
+machine and useless on anyone else's.
 
 **At runtime this needs a Vulkan driver**, because the renderer requests a
 Vulkan adapter and nothing else. Without one it reports `ui wgpu: no Vulkan

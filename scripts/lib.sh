@@ -134,6 +134,30 @@ ichor_require_renderer() {
     return 1
 }
 
+# Point a shipped Linux binary at the copy of libwgpu_native.so that travels
+# beside it. The build links the renderer from /usr/lib and records no rpath,
+# which is correct on the build machine and useless anywhere else.
+#
+#   ichor_set_rpath dist/payload/ichor '$ORIGIN/lib'
+#
+# patchelf rather than a link flag, because Blood accepts -Wl,-rpath only for
+# system directories (/usr/lib, /usr/local/lib, /opt/homebrew/lib) and refuses
+# $ORIGIN on Linux outright, so the linker cannot be asked for this.
+ichor_set_rpath() {
+    command -v patchelf >/dev/null 2>&1 || {
+        echo "lib: patchelf is not on PATH; cannot point $1 at its own lib/" >&2
+        return 1
+    }
+    patchelf --set-rpath "$2" "$1"
+    # patchelf writes DT_RUNPATH, which the loader consults after
+    # LD_LIBRARY_PATH rather than before it, so an AppRun or a user can still
+    # override the bundled library.
+    if ! patchelf --print-rpath "$1" | grep -qF "$2"; then
+        echo "lib: setting the rpath of $1 to $2 did not take" >&2
+        return 1
+    fi
+}
+
 # Homebrew addresses a tap by its repository name minus the `homebrew-` prefix:
 # sendilkumarn/homebrew-tap is installed from as sendilkumarn/tap.
 ichor_tap_ref() {
