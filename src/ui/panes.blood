@@ -506,3 +506,13 @@ test "parent finds the split a leaf hangs from" {
     assert parent(nodes, 4u64) == 2u64
     assert parent(nodes, 0u64) == 0u64
 }
+
+/// Check membership without constructing a frame or searching unrelated tabs.
+pub fn Layout.visible(l: Layout, tab: u64, id: u64) -> bool {
+    if tab >= l.count() || id == 0u64 { return false }
+    if l.tabs[tab].zoom { return l.tabs[tab].selected == id }
+    for n in l.tabs[tab].nodes {
+        if n.id == id { return true }
+    }
+    false
+}

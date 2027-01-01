@@ -165,6 +165,8 @@ pub struct Vein {
     priv exit_emitted: bool,
     priv eof: bool,
     priv read_failures: u64,
+    /// A read budget ended before the PTY could report that it was empty.
+    priv read_yielded: bool = false,
     priv occluded_by: Option<Occlusion>,
 }
 
@@ -662,8 +664,8 @@ priv fn next_failure_count(kind: std.sys.IoKind, consecutive_failures: u64) -> u
 /// Non-blocking pump: read whatever bytes are currently available from the PTY
 /// and feed them into `v.terminal`, returning total bytes moved.
 /// Never traps on EOF, a dead child, or a closed PTY.
-pub fn Vein.pump(mut v: Vein) -> u64 needs { pty.PtySys, std.os.Libc } {
-    v.pump_within(std.time.millis(DEFAULT_PUMP_TIMEOUT_MS))
+pub fn Vein.pump(mut v: Vein, deadline_ns: u64 = 0u64) -> u64 needs { pty.PtySys, std.os.Libc } {
+    v.pump_within(std.time.millis(DEFAULT_PUMP_TIMEOUT_MS), deadline_ns)
 }
 
 /// Wait at most `timeout` for the first chunk of PTY output, then drain any
@@ -672,10 +674,14 @@ pub fn Vein.pump(mut v: Vein) -> u64 needs { pty.PtySys, std.os.Libc } {
 /// A read that fails goes through `read_verdict` instead of being taken for EOF,
 /// so a transient failure costs this pump its bytes rather than costing the pane
 /// the rest of its output; `Vein.occlusion` reports whatever did end a vein.
+/// A shared UI deadline limits additional reads. Always attempt the first
+/// chunk so that busy neighbours cannot starve this child or hide its EOF.
 pub fn Vein.pump_within(
     mut v: Vein,
     timeout: std.time.Duration,
+    deadline_ns: u64 = 0u64,
 ) -> u64 needs { pty.PtySys, std.os.Libc } {
+    v.read_yielded = false
     let opt_pty: Option<pty.Pty> = move v.pty
     let .Some(p) = opt_pty else {
         v.pty = .None
@@ -685,7 +691,7 @@ pub fn Vein.pump_within(
     let total: u64 = 0u64
     if !v.eof {
         let step_timeout: std.time.Duration = timeout
-        while total < MAX_PUMP_BYTES {
+        loop {
             v.read_buf.clear()
             let outcome: ReadStep = try {
                 let n: u64 = p.read_within(mut v.read_buf, step_timeout)?
@@ -705,7 +711,15 @@ pub fn Vein.pump_within(
                     // The child is plainly alive, so whatever failed before it
                     // was transient and the run of failures starts over.
                     v.read_failures = 0u64
-                    step_timeout = std.time.nanos(0u64)
+                    if total >= MAX_PUMP_BYTES || (deadline_ns != 0u64 && std.perf.now_ns() >= deadline_ns) {
+                        v.read_yielded = true
+                        break
+                    }
+                    // A bulk writer often needs a scheduling turn to refill
+                    // the PTY. Keep that gap inside the current frame budget.
+                    step_timeout = if deadline_ns != 0u64 && total >= 1024u64 {
+                        std.time.nanos(100_000u64)
+                    } else { std.time.nanos(0u64) }
                 },
                 .Eof => {
                     v.eof = true
@@ -901,12 +915,54 @@ pub fn Vein.resize_with_pixels(
 /// Drain queued `vt.Event`s from `v.terminal` into body-level `Symptom`s, automatically
 /// sending any terminal `Event.Reply` payloads back to the child PTY and emitting
 /// `Symptom.Flatline` once when child termination is observed.
-pub fn Vein.drain(mut v: Vein) -> Vec<Symptom> needs { pty.PtySys, std.os.Libc } {
+priv fn Vein.drain(mut v: Vein) -> Vec<Symptom> needs { pty.PtySys, std.os.Libc } {
     let symptoms: Vec<Symptom> = Vec.new<Symptom>()
+    let _ = drain_replies(mut v, mut symptoms)
+    collect_exit(mut v, mut symptoms)
+    symptoms
+}
+
+/// A child may wait for a terminal reply before emitting its next request.
+/// Give that exchange a bounded chance to finish before the next paint.
+pub fn Vein.pump_batch(mut v: Vein, deadline: u64) -> (u64, Vec<Symptom>)
+    needs { pty.PtySys, std.os.Libc } {
+    let symptoms = Vec.new<Symptom>()
+    // The timer is the primary limit here. At 60 Hz a 256 KiB cap
+    // alone would throttle a continuously ready child to about 16 MB/s.
+    let limit = 8u64 * MAX_PUMP_BYTES
+    let total = 0u64
+    let wait = 0u64
+    loop {
+        // Drain events between chunks to keep replies and shell integration
+        // moving even when the child never stops writing.
+        let n = if wait == 0u64 { v.pump(deadline) } else {
+            v.pump_within(std.time.nanos(wait), deadline)
+        }
+        total += n
+        let answered = drain_replies(mut v, mut symptoms)
+        let now = std.perf.now_ns()
+        if v.read_yielded && !v.eof {
+            // A reaped child may still have unread bytes in the PTY. Only
+            // emit Flatline once we have read past the scheduling boundary.
+            if now >= deadline || total >= limit { return (total, move symptoms) }
+            wait = 0u64
+            continue
+        }
+        if !answered || v.eof || v.exit_status.is_some() || v.reply_failure.is_some()
+            || v.pending_out() > 0u64 || now >= deadline || total >= limit { break }
+        let remaining = deadline - now
+        wait = if remaining < 250_000u64 { remaining } else { 250_000u64 }
+    }
+    collect_exit(mut v, mut symptoms)
+    (total, move symptoms)
+}
+
+priv fn drain_replies(mut v: Vein, mut symptoms: Vec<Symptom>) -> bool needs { pty.PtySys, std.os.Libc } {
     let replies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
 
     drain_terminal_events(mut v.terminal, mut symptoms, mut replies)
 
+    let answered = !replies.is_empty()
     for reply in replies {
         // A reply is the terminal answering a query the child made, so it goes
         // through the same ordered queue as typed input. A `Vein` has no user to
@@ -921,6 +977,10 @@ pub fn Vein.drain(mut v: Vein) -> Vec<Symptom> needs { pty.PtySys, std.os.Libc }
         }
     }
 
+    answered
+}
+
+priv fn collect_exit(mut v: Vein, mut symptoms: Vec<Symptom>) needs { pty.PtySys } {
     if v.exit_status.is_none() {
         let opt_pty: Option<pty.Pty> = move v.pty
         match opt_pty {
@@ -940,8 +1000,6 @@ pub fn Vein.drain(mut v: Vein) -> Vec<Symptom> needs { pty.PtySys, std.os.Libc }
         v.exit_emitted = true
         symptoms.push(.Flatline(status))
     }
-
-    symptoms
 }
 
 /// Take the first failure to deliver a terminal reply since this was last
@@ -2912,4 +2970,28 @@ test "clot_bytes is the budget, and beats clot_lines when both are given" {
         j += 1u64
     }
     assert none.scrollback_len() == 0u64
+}
+
+test "expired UI budgets make progress and drain final output before Flatline" {
+    provide { pty.PtySys, std.os.Libc } {
+        let args = Vec.new<str>()
+        args.push("-c")
+        args.push("i=0; while [ $$i -lt 4096 ]; do printf '0123456789abcdef0123456789abcdef'; i=$$((i+1)); done; printf 'END'")
+        let m = ichor.marrow.Marrow { shell: "/bin/sh", shell_args: move args }
+        let v = Vein.spawn(m, 8u64, 80u64)?
+        let stop = std.perf.now_ns() + CHILD_DEADLINE_NS
+        let bytes = 0u64
+        let exits = 0u64
+        while exits == 0u64 && std.perf.now_ns() < stop {
+            let (n, events) = v.pump_batch(1u64)
+            bytes += n
+            for event in events {
+                if event is .Flatline(_) { exits += 1u64 }
+            }
+        }
+        assert bytes == 4096u64 * 32u64 + 3u64
+        assert exits == 1u64
+        assert v.drain().is_empty()
+        let _ = v.close()
+    }
 }

@@ -339,3 +339,31 @@ test "a command that cannot move keeps the argv[0] it was configured with" {
         assert o.inherit_only
     }
 }
+
+test "live recovery keeps directories and focus by session id without replaying text" {
+    let snap = example_snapshot()
+    snap.ids.push(7u64)
+    snap.layout = "saved layout"
+    let live = Vec.new<u64>()
+    live.push(7u64)
+    let saved: Option<Snapshot> = .Some(move snap)
+    let exact = live_snapshot(live, saved)
+    assert exact.layout == "saved layout"
+    assert exact.tabs[0].cwd == "/tmp/λ" && exact.tabs[0].text.is_empty()
+
+    live[0] = 2u64
+    live.push(7u64)
+    let changed = live_snapshot(live, saved)
+    assert changed.layout.is_empty() && changed.active == 1u64
+    assert changed.tabs[0].cwd.is_empty() && changed.tabs[1].cwd == "/tmp/λ"
+    assert changed.tabs[1].text.is_empty()
+    let legacy = live_snapshot(live, .Some(example_snapshot()))
+    assert legacy.active == 0u64 && legacy.tabs[0].cwd.is_empty()
+}
+
+test "tmux directory reports preserve whitespace and fall back on missing paths" {
+    assert tmux_directory("/tmp/project  \n", "/old") == "/tmp/project  "
+    assert tmux_directory("/tmp/project\n\n", "/old") == "/tmp/project\n"
+    assert tmux_directory("", "/old") == "/old"
+    assert tmux_directory("relative\n", "/old") == "/old"
+}

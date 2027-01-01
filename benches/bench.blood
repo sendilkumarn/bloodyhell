@@ -161,6 +161,14 @@ pub fn bench_render_cache_sync_idle(mut b: std.perf.Bencher) -> u64 {
 /// runs. The gap between this and the idle benchmark is what dirty tracking
 /// is worth.
 pub fn bench_render_cache_sync_after_one_line(mut b: std.perf.Bencher) -> u64 {
+    scroll_bench(mut b, false)
+}
+
+pub fn bench_render_cache_sync_full_motion(mut b: std.perf.Bencher) -> u64 {
+    scroll_bench(mut b, true)
+}
+
+priv fn scroll_bench(mut b: std.perf.Bencher, bleed: bool) -> u64 {
     let term: vt.Terminal = fresh_terminal()
     let pal: vt.Palette = ichor.serum.arterial().to_palette()
     // set_palette takes ownership, so the terminal gets its own copy and `pal`
@@ -169,7 +177,7 @@ pub fn bench_render_cache_sync_after_one_line(mut b: std.perf.Bencher) -> u64 {
     term.feed(sgr_payload().view_of())
 
     let cache: ichor.perfuse.PerfusionCache = ichor.perfuse.PerfusionCache.new()
-    let _ = cache.sync_and_clear(mut term, pal)
+    let _ = cache.sync_and_clear(mut term, pal, 0u64, bleed)
 
     let line: Vec<u8> = Vec.new<u8>()
     line.push_str("\x1b[33mwarn\x1b[0m something happened on this line\r\n")
@@ -177,7 +185,7 @@ pub fn bench_render_cache_sync_after_one_line(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         term.feed(line.view_of())
-        if cache.sync_and_clear(mut term, pal) {
+        if cache.sync_and_clear(mut term, pal, 0u64, bleed) {
             acc = acc.wrapping_add(1u64)
         }
     }

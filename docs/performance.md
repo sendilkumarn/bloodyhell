@@ -1,83 +1,76 @@
 # Performance
 
-The README said for a long time that performance had not been measured under
-load. It has now. `bench.blood` holds the benchmarks; run them with:
+## Compare running terminals
+
+Run the following command directly in each terminal, outside tmux or SSH.
+Use the same grid, font, and point size. Leave the window visible and avoid
+typing or resizing during the run. Python 3 and a POSIX terminal are required.
 
 ```sh
-blood bench                    # everything
-blood bench -k feed            # one path
-blood bench --save main        # record a baseline
-blood bench --compare main     # fail if it regressed
+python3 scripts/pty-bench.py --lines 32768 --samples 7
 ```
 
-Baselines land in `.blood/bench/`, which is not committed — they are specific
-to the machine that produced them, and comparing across machines is noise.
+Add `--output run.json` to save a report to a new file. The script enters the
+alternate screen, warms up the terminal, then times 100 consecutive cursor
+position requests. For each output workload it writes one warm-up batch and
+seven measured batches. A cursor report after each batch confirms that the
+terminal processed the preceding bytes. The script restores the screen and
+TTY settings on exit.
 
-## Results
+The following run used macOS 27.4 on arm64, Menlo 14, 103 columns and 31 rows.
+Both Ichor builds used Blood 0.0.28 with `--release`. Ghostty 1.4.0 ran with
+default config files disabled and window state restoration off. Check the
+reported dimensions because saved window geometry can override launch options.
 
-Apple M1, macOS 27.4, Blood 0.0.25, `-O3`, on a 50x160 grid. Each feed
-benchmark pushes 256 lines, around 20 KB, per iteration.
+| Metric | Ichor e8d75f3 | Ichor with batching and row reuse | Ghostty 1.4.0 |
+|---|---:|---:|---:|
+| Repeated query median, ms | 16.584 | 0.055 | 0.030 |
+| Repeated query p95, ms | 17.062 | 0.091 | 0.059 |
+| Plain output, MB/s | 7.59 | 14.04 | 229.62 |
+| Styled output, MB/s | 9.06 | 33.87 | 153.05 |
+| Wide and combining text, MB/s | 22.49 | 34.79 | 154.19 |
 
-| Benchmark | median | throughput |
-|---|---|---|
-| `feed_plain` | 10.4 us | 1.93 GB/s |
-| `feed_sgr` | 29.3 us | 524 MB/s |
-| `feed_wide` | 54.1 us | 455 MB/s |
-| `render_coalesce_viewport` | 210 us | — |
-| `render_cache_sync_after_one_line` | 248 us | — |
-| `render_cache_sync_idle` | **32 ns** | — |
-| `key_encode` | 24 ns | — |
+These are single-run results. Scheduling and system load affect throughput.
+Repeated requests benefit from handling a child's follow-up query within the
+same pump. A query after a long idle period can take longer. These measurements
+cover PTY transfer, parsing and replies. They cannot establish keyboard-to-screen
+latency, display refresh rate or GPU presentation time.
 
-## What the numbers say
+## Microbenchmarks
 
-**Parsing is not the bottleneck.** 20 KB of plain output parses in about ten
-microseconds. Building one frame costs twenty times that. Anything that gets
-slower here will get slower on the render side first.
+Run from the package root with the system compiler first on PATH.
 
-**The idle frame really does rebuild nothing.** The README has claimed that
-dirty-word tracking makes an idle frame free; at 32 ns against 210 us for a
-full rebuild, that is a factor of about 6,600, and the claim is now a
-measurement rather than a promise.
+```sh
+export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
+blood bench
+blood bench -k render
+blood bench --save main
+blood bench --compare main
+```
 
-**A scroll is a full rebuild, and that is correct.** Feeding one line into a
-full screen scrolls every row, so every row is dirty: 248 us, which is a full
-coalesce plus the feed. Dirty tracking buys idle frames, not scrolling ones.
-There is no bug here — the rows really did all move.
+Baselines live in `.blood/bench/` and are machine-specific. Repeat runs after
+warm-up, especially for plain text. The in-memory benchmarks use a 160-column,
+50-row terminal. One feed iteration contains 256 lines.
 
-**There is a lot of headroom.** A 60 Hz frame budget is 16.7 ms. A full rebuild
-at 210 us is 1.3% of it, so Ichor could rebuild the whole viewport about 79
-times per frame and still make the deadline. At this grid size rendering is
-nowhere near a limit.
+The median one-line scroll in this run fell from 206.4 µs to 7.6 µs. With
+per-cell animation tracking enabled the new benchmark measured 9.9 µs.
+The cache checks VT row identity and generation before moving styled runs,
+cell snapshots and animation timestamps. It rebuilds from the first changed
+row onward. Changes to palette, geometry, viewport offset or reverse video
+still require a full rebuild.
 
-**Styled and wide text cost what you would expect.** Colour roughly halves feed
-throughput, because every SGR escape is a state change the parser cannot skip.
-Wide and combining scalars cost about four times plain ASCII, because a wide
-cell occupies two columns and writes a spacer beside itself.
+## Scheduling and diagnostics
 
-**Keystroke encoding is irrelevant to latency** at 24 ns. If typing ever feels
-slow, it is not this.
+Ichor combines duplicate pump notifications within a dispatch batch. The UI
+shares a soft 5 ms read budget across panes. Each pane gets a first read even
+if the budget has expired. A bulk writer can refill the PTY briefly between
+reads. Event handling runs between chunks and preserves reply order. An
+individual read, parser call or OS wait can exceed the budget.
 
-## What these numbers do not cover
+Background shells continue processing output, notifications and terminal
+queries. Hidden tabs and zoomed-out siblings retain dirty rows for their next
+reveal. Hiding the quick terminal suspends its motion timer.
 
-This is the honest limit of the measurement. A `blood bench` function may not
-declare `needs`, so every benchmark here runs against a `vt.Terminal` in
-memory. None of the following is measured:
-
-- GPU submission and compositing
-- font rasterization and shaping
-- the PTY read path and its syscalls
-- actual on-screen frame time, which is what a user feels
-
-So this establishes that the emulator and the render-plan construction are
-fast, and that neither is a plausible bottleneck. For live on-screen telemetry
-inside a running window (real runner frame turns and PTY pump durations),
-toggle the built-in timing HUD with `Cmd+Shift+I` or launch with
-`ICHOR_STATS=1 ./ichor`. The HUD uses a fixed 64-sample ring buffer with zero
-per-frame heap allocations and zero overhead when closed.
-
-## Variance
-
-Most benchmarks are stable to within a fraction of a percent across runs.
-`feed_plain` is the exception: the first run in a session lands around 12-19 us
-and settles to about 10.4 us once warm. Quote the warm figure, and warm up
-before comparing.
+Press `Cmd+Shift+I` or launch with `ICHOR_STATS=1 ./ichor` to see the rolling
+64-sample HUD. It times runner turns and PTY pumps, including waits inside
+those turns. Use a display profiler to measure presentation deadlines.

@@ -290,8 +290,9 @@ Each packaging target lives in its own directory under `packaging/`:
 
 ## Building from source
 
-Requires the [Blood](https://github.com/anomalyco/blood) toolchain (pinned in
-[`.github/blood-toolchain.env`](.github/blood-toolchain.env)). On macOS, keep
+Requires the [Blood](https://github.com/anomalyco/blood) toolchain pinned in
+[`package.blood`](package.blood). CI uses the same version and release checksums
+from [`.github/blood-toolchain.env`](.github/blood-toolchain.env). On macOS, keep
 `/usr/bin` ahead of any Swift toolchain `clang` shim so Blood's store sandbox
 accepts `pkg/ui`'s C sources:
 
@@ -348,11 +349,11 @@ persisted, and a saved escape sequence is never interpreted on the next launch.
 
 ## Performance & diagnostics
 
-- **Microbenchmarks:** `blood bench` — `1.93 GB/s` plain feed, `210 us` full
-  viewport rebuild, `32 ns` idle frame, which is what confirms dirty-word
-  tracking makes a quiet frame free. See
-  [docs/performance.md](docs/performance.md) for what this does and does not
-  cover (GPU submission and on-screen frame time are not yet measured).
+- **Microbenchmarks** — `blood bench` measures parsing, keyboard encoding and
+  viewport preparation. A one-line scroll took 7.6 µs on a 160 × 50 grid.
+- **Live PTY benchmarks** — run `python3 scripts/pty-bench.py --lines 32768`
+  inside a terminal to measure output throughput and cursor-query round trips.
+  See [the benchmark method and Ghostty comparison](docs/performance.md).
 - **Live telemetry:** press `Cmd+Shift+I` or run `ICHOR_STATS=1 ichor` for a
   64-sample rolling frame/pump latency HUD. Zero overhead when closed.
 
