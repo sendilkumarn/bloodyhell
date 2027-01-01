@@ -100,6 +100,38 @@ ichor_build() {
         echo "lib: the build produced no ichor binary" >&2
         return 1
     fi
+    ichor_require_renderer "$1/ichor"
+}
+
+# Refuse a Linux binary built without pkg/ui's renderer.
+#
+# pkg/ui links wgpu-native as `optional=wgpu_native`: present only when its
+# headers were found, and the build succeeds either way. A binary without it
+# starts, answers --version, and then exits 2 the moment it tries to open a
+# window, saying only "ui linux: built without the wgpu-native v29 renderer".
+# Every Linux release up to and including 0.1.1 shipped exactly that, and
+# nothing in the pipeline noticed, because --version is all it ever checked.
+#
+# The externally visible difference is one NEEDED entry, so that is what this
+# looks at: the question "can this binary draw a window" answered against the
+# artifact rather than against the build log.
+ichor_require_renderer() {
+    [ "$(uname -s)" = Linux ] || return 0   # macOS draws through Metal
+
+    if ! command -v objdump >/dev/null 2>&1; then
+        echo "lib: no objdump on PATH; cannot confirm $1 has a renderer" >&2
+        echo "lib: install binutils rather than shipping an unchecked build" >&2
+        return 1
+    fi
+    if objdump -p "$1" | awk '/NEEDED/ { print $2 }' | grep -q '^libwgpu_native'; then
+        return 0
+    fi
+
+    echo "lib: $1 was built without pkg/ui's wgpu-native renderer" >&2
+    echo "lib: it would answer --version and then exit 2 without a window" >&2
+    echo "lib: run scripts/install-wgpu-native.sh, then build with" >&2
+    echo "lib: BLOOD_CC=\$PWD/scripts/wgpu-clang (docs/releasing.md)" >&2
+    return 1
 }
 
 # Homebrew addresses a tap by its repository name minus the `homebrew-` prefix:

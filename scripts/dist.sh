@@ -57,6 +57,19 @@ linux-*)
     cp ichor "$payload/ichor"
     chmod +x "$payload/ichor"
     cp LICENSE README.md "$payload/"
+
+    # The renderer travels with the binary, in the lib/ directory its rpath
+    # names ($ORIGIN/lib), so the tarball runs where it is unpacked and needs
+    # no LD_LIBRARY_PATH. Without it ichor answers --version and then exits 2
+    # without a window; ichor_build has already refused a build that has no
+    # renderer at all, so this only has to find what it linked.
+    wgpu=$(ldd ichor | awk '$1 ~ /^libwgpu_native/ { print $3 }' | head -1)
+    if [ -z "$wgpu" ] || [ ! -f "$wgpu" ]; then
+        echo "dist: cannot resolve libwgpu_native.so from the binary" >&2
+        exit 1
+    fi
+    mkdir -p "$payload/lib"
+    cp -L "$wgpu" "$payload/lib/"
     cp docs/images/ichor-icon.png "$payload/ichor-icon.png"
     cp packaging/ichor.desktop "$payload/ichor.desktop"
 

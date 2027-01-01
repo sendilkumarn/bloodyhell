@@ -176,6 +176,8 @@ store them, which is why its permissions are wider than `contents: write`.
 | `scripts/bundle.sh` | builds and ad-hoc signs `Ichor.app` |
 | `scripts/dmg.sh` | wraps the bundle in a drag-to-install disk image |
 | `scripts/appimage.sh` | builds the Linux AppImage with a pinned `appimagetool` |
+| `scripts/install-wgpu-native.sh` | installs the pinned wgpu-native the Linux renderer needs |
+| `scripts/wgpu-clang` | the `BLOOD_CC` wrapper that compiles the renderer in |
 | `scripts/glibc-floor.sh` | refuses a build that asks the host for too new a glibc |
 | `scripts/dist.sh` | every artifact for the host platform, plus checksums |
 | `scripts/homebrew-formula.sh` | renders the formula from a published `SHA256SUMS.txt` |
@@ -192,10 +194,11 @@ for windowing and text — `libwayland-client`, `libxcb`, `libfontconfig`,
 `libfreetype`, `libharfbuzz` — is on the
 [AppImage excludelist](https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist),
 meaning it has to come from the host or rendering breaks. `scripts/appimage.sh`
-bundles only the direct dependencies that are safe to carry, such as
-`libxkbcommon` and `libdbus-1`. What the AppImage buys is one executable file,
-a desktop entry and an icon — not portability across distributions with no
-graphics stack.
+bundles only the direct dependencies that are safe to carry — `libxkbcommon`,
+`libdbus-1` and `libwgpu_native.so`, the renderer, which is most of the
+AppImage's size — and still needs the host for the rest. What the AppImage
+buys is one executable file, a desktop entry and an icon — not portability
+across distributions with no graphics stack.
 
 It is named `Ichor-<version>-<arch>.AppImage` while every other artifact is
 named `ichor-<version>-<platform>`, and the difference is deliberate. The
@@ -209,7 +212,9 @@ entry.
 
 Ichor's Linux binaries are built inside a container of the oldest Ubuntu LTS
 release still in standard support, currently `ubuntu:22.04` (glibc 2.35), named
-in `ichor.yml` and `release.yml`.
+in `ichor.yml` and `release.yml`. That release ships Clang 14, below both
+Blood's floor of 16 and `pkg/ui`'s of 19, so `setup-blood` installs LLVM 19
+from apt.llvm.org on top of it.
 
 This is not a preference. A dynamically linked binary can only ask for the
 glibc it was linked against, and glibc is forward- but not backward-compatible:
@@ -241,3 +246,55 @@ ecosystem reads `uses:`, not `container.image`. It is named by tag rather than
 digest on purpose — what the build depends on is the Ubuntu series, and the tag
 is what keeps it on that series' latest patched build, exactly as the unpinned
 `apt-get install` in `setup-blood` does for everything else it needs.
+
+## The renderer
+
+`pkg/ui` draws through [wgpu-native](https://github.com/gfx-rs/wgpu-native) on
+Linux, and links it as `optional=wgpu_native`: **present only when its headers
+were found at compile time, absent otherwise, and the build succeeds either
+way.** A binary built without it starts, answers `--version`, runs every
+headless test, and then exits 2 the moment it tries to open a window, saying
+only:
+
+```
+ui linux: built without the wgpu-native v29 renderer; rebuild with
+webgpu/webgpu.h and webgpu/wgpu.h on the include path.
+```
+
+Every Linux release up to and including 0.1.1 shipped exactly that. Nothing
+caught it: the release confirmed `ichor --version`, which answers fine without
+a renderer, and the catalog's first report was a glibc crash that happened
+earlier and hid it.
+
+So the build installs wgpu-native and points Clang at it:
+
+```sh
+./scripts/install-wgpu-native.sh                      # -> ~/.local/wgpu-native
+BLOOD_CC=$PWD/scripts/wgpu-clang ./scripts/dist.sh
+```
+
+Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages, so
+the include and library paths cannot arrive through the environment — hence the
+wrapper, which also passes `-DUI_LINUX_HAS_WGPU=1`. That define is what turns a
+missing header from a silent downgrade into a build error. `setup-blood` does
+both for every Linux job, so the rehearsal and the release build alike carry a
+renderer.
+
+Three things now refuse a renderer-less Linux build, at the artifact rather
+than the build log:
+
+| Check | Refuses |
+|---|---|
+| `ichor_require_renderer` in `scripts/lib.sh` | a binary with no `libwgpu_native` in its `NEEDED` entries; runs on every build |
+| `scripts/appimage.sh` | an AppDir the library did not travel into |
+| `scripts/dist.sh` | a tarball whose `lib/` the library cannot be resolved for |
+
+The library ships next to the binary — `lib/libwgpu_native.so` in the tarball,
+`usr/lib/` in the AppImage — and is found through the `$ORIGIN`-relative rpaths
+`scripts/wgpu-clang` sets, so neither artifact needs `LD_LIBRARY_PATH`.
+
+**At runtime this needs a Vulkan driver**, because the renderer requests a
+Vulkan adapter and nothing else. Without one it reports `ui wgpu: no Vulkan
+graphics adapter` and exits. On Debian and Ubuntu that is `libvulkan1` plus the
+driver for the GPU (`mesa-vulkan-drivers` covers Intel and AMD, and llvmpipe
+for software rendering).
