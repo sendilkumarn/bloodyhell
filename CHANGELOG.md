@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 - 2027-01-01
+
+- ci: test the artifact, not the build log (#77)
+- fix: install the renderer in the Homebrew formula too (#76)
+
+
 ## 0.1.2 - 2027-01-01
 
 **Linux: the window actually opens.** Every Linux build before this one,
