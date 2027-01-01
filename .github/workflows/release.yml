@@ -155,41 +155,9 @@ jobs:
 
       - uses: ./.github/actions/setup-blood
 
-      - name: Prepare locked dependencies
-        run: |
-          blood pkg fetch
-          git diff --exit-code -- package.lock
-          blood load . --frozen
-
-      - name: Check
-        run: blood check --frozen
-
-      - name: Build the release artifacts
-        env:
-          ICHOR_BUILD_FLAGS: --frozen
-        run: ./scripts/dist.sh
-
-      - name: Confirm the binary reports the version being released
-        run: |
-          set -euo pipefail
-          expected="ichor ${{ needs.resolve.outputs.version }}"
-          if [ "${{ matrix.platform }}" = macos-arm64 ]; then
-            got=$(./Ichor.app/Contents/MacOS/ichor --version)
-          else
-            got=$(./ichor --version)
-          fi
-          [ "$got" = "$expected" ] || {
-            echo "::error::binary says '$got', release is '$expected'"
-            exit 1
-          }
-
-          if [ "${{ matrix.platform }}" != macos-arm64 ]; then
-            # --version answers perfectly well without a renderer, so on its own
-            # it is no evidence that this binary can open a window. That is why
-            # 0.1.1 shipped: this step passed.
-            . ./scripts/lib.sh
-            ichor_require_renderer ./ichor
-          fi
+      - uses: ./.github/actions/package
+        with:
+          version: ${{ needs.resolve.outputs.version }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
