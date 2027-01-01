@@ -1,6 +1,6 @@
 Package {
     name: "ichor"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "ichor.main"
     ffi: Ffi {}
     deps: [Dep { name: "vt", source: .Blood }, Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "pty", source: .Blood, allow_ffi: true }, Dep { name: "regex", source: .Blood }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "ui.authority", source: .Blood }]
