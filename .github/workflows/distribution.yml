@@ -42,7 +42,7 @@ jobs:
         if: matrix.format == 'nix'
         run: |
           sudo apt-get install -y nix-bin
-          nix --extra-experimental-features 'nix-command flakes' build --no-write-lock-file ./packaging/nix
+          sudo env NIX_REMOTE=local nix --extra-experimental-features 'nix-command flakes' build --no-write-lock-file ./packaging/nix
       - name: Launch installed terminal
         run: |
           case ${{ matrix.format }} in
@@ -51,6 +51,7 @@ jobs:
             nix) app=(./result/bin/ichor) ;;
           esac
           "${app[@]}" --version
+          # shellcheck disable=SC2016
           timeout 60 dbus-run-session -- xvfb-run -a bash -euc '
             "$@" &
             pid=$!
