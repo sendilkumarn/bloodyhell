@@ -70,12 +70,22 @@ jobs:
     # reason. Dependabot would not bump a digest here in any case — its
     # github-actions ecosystem reads `uses:`, not `container.image`.
     container: ubuntu:22.04
+    defaults:
+      run:
+        # A container job's default shell is `sh`, not the `bash` a hosted
+        # runner gets — and dash has no `set -o pipefail`, so a step written
+        # for bash fails with "Illegal option -o pipefail" rather than running.
+        # Declare it, so the same step text means the same thing on every leg.
+        shell: bash
     timeout-minutes: 30
     steps:
       # A bare Ubuntu image carries no git, and without one actions/checkout
       # quietly falls back to a source tarball: no .git, and no dependency
       # fetch that needs it. setup-blood installs the rest.
       - name: Install git so actions/checkout can clone
+        # POSIX sh: this is the one step that runs before anything is
+        # installed, so it must not assume the image carries bash.
+        shell: sh
         run: |
           set -eu
           export DEBIAN_FRONTEND=noninteractive
@@ -114,6 +124,20 @@ jobs:
         env:
           ICHOR_BUILD_FLAGS: --frozen
         run: ./scripts/dist.sh
+
+      # release.yml confirms this before it publishes, so the rehearsal has to
+      # as well — written the same way, in the same shell, or it is not
+      # rehearsing the step that can fail.
+      - name: Confirm the binary reports the version in the tree
+        run: |
+          set -euo pipefail
+          . ./scripts/lib.sh
+          expected="ichor $(ichor_version .)"
+          got=$(./ichor --version)
+          [ "$got" = "$expected" ] || {
+            echo "::error::binary says '$got', the tree says '$expected'"
+            exit 1
+          }
 
       - name: Show what was built
         run: cat dist/SHA256SUMS-linux-x86_64.txt
