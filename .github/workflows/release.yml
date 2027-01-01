@@ -183,6 +183,14 @@ jobs:
             exit 1
           }
 
+          if [ "${{ matrix.platform }}" != macos-arm64 ]; then
+            # --version answers perfectly well without a renderer, so on its own
+            # it is no evidence that this binary can open a window. That is why
+            # 0.1.1 shipped: this step passed.
+            . ./scripts/lib.sh
+            ichor_require_renderer ./ichor
+          fi
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ichor-${{ matrix.platform }}

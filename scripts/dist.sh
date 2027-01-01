@@ -57,6 +57,26 @@ linux-*)
     cp ichor "$payload/ichor"
     chmod +x "$payload/ichor"
     cp LICENSE README.md "$payload/"
+
+    # The renderer travels with the binary so the tarball runs where it is
+    # unpacked. Without it ichor answers --version and then exits 2 without a
+    # window; ichor_build has already refused a build with no renderer at all,
+    # so this only has to find what it linked.
+    #
+    # The build links it from /usr/lib and records no rpath, which is right for
+    # the build machine and useless on anyone else's, so the copy in the
+    # tarball is repointed at its sibling lib/. patchelf rather than a link
+    # flag: Blood allows -Wl,-rpath only for system directories and refuses
+    # $ORIGIN outright, so this cannot be asked of the linker.
+    wgpu=$(ldd ichor | awk '$1 ~ /^libwgpu_native/ { print $3 }' | head -1)
+    if [ -z "$wgpu" ] || [ ! -f "$wgpu" ]; then
+        echo "dist: cannot resolve libwgpu_native.so from the binary" >&2
+        exit 1
+    fi
+    mkdir -p "$payload/lib"
+    cp -L "$wgpu" "$payload/lib/"
+    # shellcheck disable=SC2016 # $ORIGIN is for the loader, not the shell
+    ichor_set_rpath "$payload/ichor" '$ORIGIN/lib'
     cp docs/images/ichor-icon.png "$payload/ichor-icon.png"
     cp packaging/ichor.desktop "$payload/ichor.desktop"
 

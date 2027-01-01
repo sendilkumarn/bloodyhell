@@ -99,6 +99,22 @@ exec "$here/usr/bin/ichor" "$@"
 APPRUN
 chmod +x "$appdir/AppRun"
 
+# The renderer is the one bundled library the AppImage cannot open a window
+# without, and `optional=wgpu_native` means a build that missed it still
+# produces a working-looking binary. ichor_build already refused such a binary;
+# this confirms the library travelled with it rather than staying on the build
+# machine, where the NEEDED entry would point at nothing.
+if [ ! -f "$appdir/usr/lib/libwgpu_native.so" ]; then
+    echo "appimage: libwgpu_native.so is not in the AppDir; the AppImage would" >&2
+    echo "appimage: start, answer --version, and exit 2 without a window" >&2
+    exit 1
+fi
+# AppRun puts usr/lib on LD_LIBRARY_PATH already; this makes the executable
+# find the renderer on its own as well, so extracting the AppImage and running
+# usr/bin/ichor directly works too.
+# shellcheck disable=SC2016 # $ORIGIN is for the loader, not the shell
+ichor_set_rpath "$appdir/usr/bin/ichor" '$ORIGIN/../lib'
+
 # Before packaging, not after: an AppImage that asks the host for a glibc newer
 # than the oldest Ubuntu LTS in standard support does not start on
 # appimage.github.io's test system, and nothing else in the build would say so.

@@ -263,16 +263,19 @@ Every artifact carries signed build provenance, verifiable with
 | Platform | Artifact | Notes |
 |---|---|---|
 | macOS (Apple silicon) | `Ichor-<version>-macos-arm64.dmg` / `.zip` | Ad-hoc signed; strip quarantine with `xattr -dr com.apple.quarantine /Applications/Ichor.app` if downloaded via browser |
-| Linux `x86_64` | `Ichor-<version>-x86_64.AppImage` / `ichor-<version>-linux-x86_64.tar.gz` | `chmod +x` the AppImage |
-| Linux `arm64` | `Ichor-<version>-arm64.AppImage` / `ichor-<version>-linux-arm64.tar.gz` | `chmod +x` the AppImage |
+| Linux `x86_64` | `Ichor-<version>-x86_64.AppImage` / `ichor-<version>-linux-x86_64.tar.gz` | `chmod +x` the AppImage; both carry the renderer and need a Vulkan driver |
+| Linux `arm64` | `Ichor-<version>-arm64.AppImage` / `ichor-<version>-linux-arm64.tar.gz` | `chmod +x` the AppImage; both carry the renderer and need a Vulkan driver |
 
 *(There is no Intel Mac build because Blood does not publish a `macos-x86_64` toolchain.)*
 
-On Debian/Ubuntu, the standalone binary needs the host windowing and text stack:
+On Debian/Ubuntu, the standalone binary needs the host windowing and text
+stack, plus a Vulkan driver — Ichor draws through wgpu-native, which asks for a
+Vulkan adapter and nothing else:
 
 ```sh
 sudo apt install libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 \
-  libharfbuzz0b libfontconfig1 libfreetype6 libdbus-1-3
+  libharfbuzz0b libfontconfig1 libfreetype6 libdbus-1-3 \
+  libvulkan1 mesa-vulkan-drivers
 ```
 
 ### Native packaging (out of the box)
@@ -302,7 +305,27 @@ export PATH="/usr/bin:$HOME/.blood/bin:$PATH"
 ./ichor --version
 ```
 
-Tests and lints run headless — no desktop window needed:
+**On Linux, a build that is meant to open a window needs one more step.**
+`pkg/ui` draws through wgpu-native and links it only when its headers are on
+the include path; without them the build still succeeds, and the binary then
+answers `--version` and exits 2 instead of opening a window. Clang 19 or newer
+is required too:
+
+```sh
+sudo ./scripts/install-wgpu-native.sh     # -> /usr, beside the Wayland headers
+./build.sh build --frozen
+```
+
+It goes into a system prefix because that is where `pkg/ui`'s `__has_include`
+looks, the same as for the Wayland and XCB headers; a private prefix reached
+with `BLOOD_CC -I` is refused by Blood's store sandbox for a package that only
+depends on `ui`.
+
+`scripts/lib.sh` refuses to package a Linux binary without a renderer, so
+`scripts/dist.sh` will tell you if this step was missed. See
+[docs/releasing.md](docs/releasing.md#the-renderer).
+
+Tests and lints run headless — no desktop window needed, and no renderer:
 
 ```sh
 blood check --frozen

@@ -26,11 +26,11 @@ runs:
       if: runner.os == 'Linux' && inputs.deps == 'true'
       shell: bash
       env:
-        # Only used where the distribution's own Clang is too old for Blood,
-        # which today means the ubuntu:22.04 container the release artifacts
-        # are built in. Any version from 16 up will do; this one is pinned so
-        # every such build uses the same compiler.
-        LLVM_VERSION: '18'
+        # Only used where the distribution's own Clang is too old, which
+        # today means the ubuntu:22.04 container the release artifacts are
+        # built in (Clang 14). 19 because that is pkg/ui's stated Linux
+        # minimum; Blood's own floor is 16.
+        LLVM_VERSION: '19'
       run: |
         set -euo pipefail
         # A container job already runs as root and carries no sudo; a hosted
@@ -42,11 +42,12 @@ runs:
         $sudo apt-get install -y --no-install-recommends \
           clang lld tmux binutils libwayland-dev libxkbcommon-dev libxcb1-dev \
           libxcb-randr0-dev libharfbuzz-dev libfontconfig1-dev libfreetype-dev \
-          libdbus-1-dev desktop-file-utils file
+          libdbus-1-dev desktop-file-utils file unzip patchelf
 
         # Blood's backend emits opaque-pointer LLVM IR and refuses a Clang
-        # below 16. The Linux artifacts are built on the oldest Ubuntu LTS in
-        # standard support, for its glibc, and that release ships Clang 14 —
+        # below 16; pkg/ui asks for 19 or newer on Linux, so 19 is the floor
+        # that matters. The Linux artifacts are built on the oldest Ubuntu LTS
+        # in standard support, for its glibc, and that release ships Clang 14 —
         # so the old base gets a newer toolchain on top, which is the
         # combination AppImage's own best practices call for. A hosted
         # runner's Clang is already new enough and is left alone.
@@ -55,8 +56,8 @@ runs:
           clang_major=$(clang --version | sed -n '1s/.*version \([0-9][0-9]*\).*/\1/p')
           [ -n "$clang_major" ] || clang_major=0
         fi
-        if [ "$clang_major" -lt 16 ]; then
-          echo "Clang $clang_major is below 16; installing LLVM $LLVM_VERSION"
+        if [ "$clang_major" -lt 19 ]; then
+          echo "Clang $clang_major is below pkg/ui's minimum of 19; installing LLVM $LLVM_VERSION"
           $sudo apt-get install -y --no-install-recommends gnupg
           codename=$(. /etc/os-release && printf '%s' "$VERSION_CODENAME")
           curl --fail --silent --show-error --location --retry 3 \
@@ -120,6 +121,22 @@ runs:
 
         echo "version=$BLOOD_VERSION" >> "$GITHUB_OUTPUT"
         echo "platform=$platform" >> "$GITHUB_OUTPUT"
+
+    # pkg/ui links its renderer as `optional=wgpu_native`: present only when
+    # wgpu-native's headers are found, absent otherwise, and the build
+    # succeeds either way. Without this step every Linux build produces a
+    # binary that answers --version and then exits 2 without a window — which
+    # is what every Linux release up to 0.1.1 shipped.
+    - name: Install wgpu-native
+      if: runner.os == 'Linux' && inputs.deps == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Into /usr, next to the Wayland and XCB headers, because that is where
+        # pkg/ui's __has_include looks. A private prefix reached through
+        # BLOOD_CC -I is refused by Blood's store sandbox for a package that
+        # only depends on ui; the script says why at length.
+        "$GITHUB_WORKSPACE/scripts/install-wgpu-native.sh"
 
     - name: Verify the toolchain
       shell: bash

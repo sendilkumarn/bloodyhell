@@ -138,6 +138,11 @@ jobs:
             echo "::error::binary says '$got', the tree says '$expected'"
             exit 1
           }
+          # --version answers perfectly well without a renderer, so on its own
+          # it is no evidence that this binary can open a window. That is why
+          # 0.1.1 shipped: this step passed.
+          . ./scripts/lib.sh
+          ichor_require_renderer ./ichor
 
       - name: Show what was built
         run: cat dist/SHA256SUMS-linux-x86_64.txt
