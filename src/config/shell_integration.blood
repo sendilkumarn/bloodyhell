@@ -174,16 +174,17 @@ fi
 /// Fish `vendor_conf.d` shim: emit OSC 133 (A/C/D) + OSC 7 via fish events.
 pub fn fish_conf_script() -> str {
     "# ichor shell integration shim (fish)
-status is-interactive; or return
-function _ichor_prompt --on-event fish_prompt
-  printf '\\e]7;file://%s\\a' (string escape --style=url -- \"$$PWD\" | string replace -ai '%2F' '/')
-  printf '\\e]133;A\\a'
-end
-function _ichor_preexec --on-event fish_preexec
-  printf '\\e]133;C\\a'
-end
-function _ichor_postexec --on-event fish_postexec
-  printf '\\e]133;D;%d\\a' $$status
+if status is-interactive
+  function _ichor_prompt --on-event fish_prompt
+    printf '\\e]7;file://%s\\a' (string escape --style=url -- \"$$PWD\" | string replace -ai '%2F' '/')
+    printf '\\e]133;A\\a'
+  end
+  function _ichor_preexec --on-event fish_preexec
+    printf '\\e]133;C\\a'
+  end
+  function _ichor_postexec --on-event fish_postexec
+    printf '\\e]133;D;%d\\a' $$status
+  end
 end
 "
 }
@@ -497,8 +498,8 @@ test "every shim emits the OSC 133 lifecycle and an OSC 7 directory report" {
     assert fish.contains("--on-event fish_prompt")
     assert fish.contains("--on-event fish_preexec")
     assert fish.contains("--on-event fish_postexec")
-    // Fish has no interactive guard variable; it leaves instead.
-    assert fish.contains("status is-interactive")
+    // Register hooks only for interactive fish sessions.
+    assert fish.contains("if status is-interactive")
 }
 
 test "stage_if_enabled follows XDG_STATE_HOME, then HOME, and stages nothing without either" {
