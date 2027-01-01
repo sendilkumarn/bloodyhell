@@ -370,4 +370,15 @@ jobs:
           BODY
           sed -i 's/^          //' ../pr-body.md
 
-          gh pr create --title "ichor $version" --body-file ../pr-body.md
+          gh pr create \
+            --repo "$TAP_REPO" \
+            --head "$branch" \
+            --base main \
+            --title "ichor $version" \
+            --body-file ../pr-body.md
+
+          gh pr merge "$branch" \
+            --repo "$TAP_REPO" \
+            --auto \
+            --squash \
+            --delete-branch
