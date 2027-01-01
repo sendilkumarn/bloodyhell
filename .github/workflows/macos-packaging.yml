@@ -47,7 +47,8 @@ jobs:
         run: |
           set -euo pipefail
           codesign --verify --deep --strict --verbose=2 Ichor.app
-          codesign -dv Ichor.app 2>&1 | grep -q adhoc
+          details=$(codesign -dv Ichor.app 2>&1)
+          grep -q adhoc <<< "$details"
 
       - name: Verify the disk image mounts and carries a working app
         run: |

@@ -35,14 +35,21 @@ jobs:
 
       - name: Tag the version if it is new
         id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           . ./scripts/lib.sh
           version=$(ichor_version .)
 
           if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-            echo "v$version is already tagged; nothing to release."
-            echo "created=false" >> "$GITHUB_OUTPUT"
+            if [ "$(git rev-parse "refs/tags/v$version^{commit}")" = "$(git rev-parse HEAD)" ] &&
+               ! gh release view "v$version" >/dev/null 2>&1; then
+              echo "Retrying the unpublished tag at this commit."
+              echo "created=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "created=false" >> "$GITHUB_OUTPUT"
+            fi
             echo "version=$version" >> "$GITHUB_OUTPUT"
             exit 0
           fi
