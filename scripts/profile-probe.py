@@ -35,7 +35,9 @@ fi
 echo login >> "$HOME/events"
 PS1='$(type _ichor_precmd >/dev/null && echo integrated >> "$HOME/events")'
 ''')
-    write(home / "dots/.zshenv", 'echo env >> "$HOME/events"\n')
+    # Ubuntu's global compinit may prompt about shared runner directories.
+    # Run it in the test profile and ignore insecure completion paths.
+    write(home / "dots/.zshenv", 'skip_global_compinit=1\necho env >> "$HOME/events"\n')
     write(home / "dots/.zprofile", 'echo login >> "$HOME/events"\n')
     write(home / "dots/.zshrc", r'''
 if [[ -n $NESTED ]]; then echo nested >> "$HOME/events"; return; fi
@@ -45,7 +47,8 @@ user_prompt() {
     NESTED=1 /bin/zsh -ic true
     exit
 }
-autoload -Uz add-zsh-hook
+autoload -Uz add-zsh-hook compinit
+compinit -i -D
 add-zsh-hook precmd user_prompt
 ''')
     write(home / ".config/fish/config.fish", r'''
