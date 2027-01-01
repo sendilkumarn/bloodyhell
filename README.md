@@ -263,8 +263,8 @@ Every artifact carries signed build provenance, verifiable with
 | Platform | Artifact | Notes |
 |---|---|---|
 | macOS (Apple silicon) | `Ichor-<version>-macos-arm64.dmg` / `.zip` | Ad-hoc signed; strip quarantine with `xattr -dr com.apple.quarantine /Applications/Ichor.app` if downloaded via browser |
-| Linux `x86_64` | `ichor-<version>-linux-x86_64.AppImage` / `.tar.gz` | `chmod +x` the AppImage |
-| Linux `arm64` | `ichor-<version>-linux-arm64.AppImage` / `.tar.gz` | `chmod +x` the AppImage |
+| Linux `x86_64` | `Ichor-<version>-x86_64.AppImage` / `ichor-<version>-linux-x86_64.tar.gz` | `chmod +x` the AppImage |
+| Linux `arm64` | `Ichor-<version>-arm64.AppImage` / `ichor-<version>-linux-arm64.tar.gz` | `chmod +x` the AppImage |
 
 *(There is no Intel Mac build because Blood does not publish a `macos-x86_64` toolchain.)*
 

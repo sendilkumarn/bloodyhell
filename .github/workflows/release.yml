@@ -85,6 +85,22 @@ jobs:
     name: Build ${{ matrix.platform }}
     needs: resolve
     runs-on: ${{ matrix.runner }}
+    # Empty for macOS, which has no container and needs none; on Linux this is
+    # the oldest Ubuntu LTS still in standard support, which is what fixes the
+    # glibc floor of everything built here. A binary can only ask for the glibc
+    # it was linked against, and appimage.github.io tests AppImages on that
+    # oldest LTS, so a build on the runner's own 24.04 demands GLIBC_2.38 there
+    # and exits before it opens a window. A container, not the `ubuntu-22.04`
+    # runner label, because GitHub retires that label on 2027-04-17 while the
+    # image stays pullable. Raise it to the next LTS once 22.04 leaves standard
+    # support (April 2027), so the floor follows what the catalog tests on.
+    #
+    # A tag, not a digest, unlike every action pin here: what this depends on
+    # is the Ubuntu series, and the tag is how you stay on its latest patched
+    # build. The apt packages installed into it are unpinned for the same
+    # reason. Dependabot would not bump a digest here in any case — its
+    # github-actions ecosystem reads `uses:`, not `container.image`.
+    container: ${{ matrix.container }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -98,9 +114,23 @@ jobs:
             platform: macos-arm64
           - runner: ubuntu-24.04
             platform: linux-x86_64
+            container: ubuntu:22.04
           - runner: ubuntu-24.04-arm
             platform: linux-arm64
+            container: ubuntu:22.04
     steps:
+      # A bare Ubuntu image carries no git, and without one actions/checkout
+      # quietly falls back to a source tarball: no .git for the package.lock
+      # diff below, and no dependency fetch that needs it. setup-blood
+      # installs the rest.
+      - name: Install git so actions/checkout can clone
+        if: matrix.container != ''
+        run: |
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates curl git
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -183,9 +213,9 @@ jobs:
             "ichor-$version-macos-arm64.zip" \
             "Ichor-$version-macos-arm64.dmg" \
             "ichor-$version-linux-x86_64.tar.gz" \
-            "ichor-$version-linux-x86_64.AppImage" \
+            "Ichor-$version-x86_64.AppImage" \
             "ichor-$version-linux-arm64.tar.gz" \
-            "ichor-$version-linux-arm64.AppImage"; do
+            "Ichor-$version-arm64.AppImage"; do
             [ -f "dist/$want" ] || { echo "::error::missing artifact $want"; exit 1; }
           done
 

@@ -5,7 +5,7 @@
 #   ./scripts/dist.sh /tmp/out
 #
 # On macOS arm64:   Ichor-<v>-macos-arm64.dmg, ichor-<v>-macos-arm64.zip
-# On Linux:         ichor-<v>-linux-<arch>.tar.gz, ichor-<v>-linux-<arch>.AppImage
+# On Linux:         ichor-<v>-linux-<arch>.tar.gz, Ichor-<v>-<arch>.AppImage
 #
 # Each run also writes SHA256SUMS-<platform>.txt; the release workflow
 # concatenates the per-platform files into one SHA256SUMS.txt.
@@ -74,7 +74,7 @@ linux-*)
     echo "dist: built $tgz"
 
     "$root/scripts/appimage.sh" "$out" >/dev/null
-    echo "dist: built $out/ichor-$version-$platform.AppImage"
+    echo "dist: built $out/Ichor-$version-${platform#linux-}.AppImage"
     ;;
 *)
     echo "dist: nothing to build for $platform" >&2

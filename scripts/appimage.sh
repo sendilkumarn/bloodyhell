@@ -1,8 +1,13 @@
 #!/bin/sh
 # Build a single-file, double-clickable Ichor.AppImage on Linux.
 #
-#   ./scripts/appimage.sh         -> dist/ichor-<version>-linux-<arch>.AppImage
+#   ./scripts/appimage.sh         -> dist/Ichor-<version>-<arch>.AppImage
 #   ./scripts/appimage.sh /tmp/out
+#
+# The name is `Ichor-<version>-<arch>.AppImage`, not the `ichor-<version>-
+# linux-<arch>` the other artifacts use, because appimage.github.io's test
+# checks it: an AppImage must not carry `linux` in its name (they all are), and
+# a lowercase name marks a command line tool, which Ichor is not.
 #
 # What this does and does not bundle matters. Every library Ichor links for
 # windowing and text — libwayland-client, libxcb, libfontconfig, libfreetype,
@@ -30,7 +35,7 @@ esac
 
 version=$(ichor_version "$root")
 out=${1:-$root/dist}
-image="$out/ichor-$version-$platform.AppImage"
+image="$out/Ichor-$version-${platform#linux-}.AppImage"
 
 ichor_build "$root"
 cd "$root"
